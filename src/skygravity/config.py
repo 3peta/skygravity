@@ -36,6 +36,7 @@ class SkyGravityConfig:
     clause_pause_s: float = 0.32
     confirm_threshold: float = 0.65
     require_confirmations: bool = True
+    background_keyboard_fallback: bool = True
     exclude_apps: tuple[str, ...] = DEFAULT_EXCLUDE_APPS
     models: ModelRoutingConfig = field(default_factory=ModelRoutingConfig)
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
@@ -137,6 +138,8 @@ def load_config(path: str | Path | None = None, env: Mapping[str, str] | None = 
                 cfg.confirm_threshold = float(data["confirm_threshold"])
             if "require_confirmations" in data:
                 cfg.require_confirmations = bool(data["require_confirmations"])
+            if "background_keyboard_fallback" in data:
+                cfg.background_keyboard_fallback = bool(data["background_keyboard_fallback"])
             if "exclude_apps" in data:
                 cfg.exclude_apps = tuple(str(x) for x in data["exclude_apps"])
             if "gemini_base_url" in data:
@@ -169,6 +172,10 @@ def load_config(path: str | Path | None = None, env: Mapping[str, str] | None = 
     env_grounder = environ.get("SKYGRAVITY_GROUNDER_MODEL")
     if env_grounder:
         cfg.models.grounder_model = env_grounder
+
+    env_bg_kbd = environ.get("SKYGRAVITY_BG_KEYBOARD_FALLBACK")
+    if env_bg_kbd is not None and env_bg_kbd.strip():
+        cfg.background_keyboard_fallback = env_bg_kbd.strip().lower() not in {"0", "false", "no", "off"}
 
     env_exclude = environ.get("SKYGRAVITY_EXCLUDE_APPS")
     if env_exclude:

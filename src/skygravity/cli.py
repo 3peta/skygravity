@@ -19,7 +19,14 @@ from skygravity import __version__
 from skygravity.benchmarks import SUITES, run_benchmark_suite
 from skygravity.config import default_config_path, load_config
 from skygravity.core.contracts import ActionMode, BBoxPx, LiveEvent
-from skygravity.drivers import LinuxOmarchyDriver, MockOSDriver, create_os_driver
+from skygravity.drivers import (
+    CDPBrowserBridge,
+    LinuxOmarchyDriver,
+    MacOSDriver,
+    MockOSDriver,
+    create_os_driver,
+    detect_overlay_backend,
+)
 from skygravity.drivers.mock import _MockWidget
 from skygravity.perception.capture import compute_diff_box
 from skygravity.perception.scene_graph import SceneGraph
@@ -103,6 +110,7 @@ def run_doctor(platform: str = "auto") -> dict[str, Any]:
         has_hyprctl = bool(shutil.which("hyprctl"))
         has_grim = bool(shutil.which("grim"))
         has_ydotool = bool(shutil.which("ydotool"))
+        ydotool_ready, ydotool_detail = LinuxOmarchyDriver.check_ydotool_ready(os.environ)
         has_wtype = bool(shutil.which("wtype"))
         has_xdotool = bool(shutil.which("xdotool"))
         has_atspi = _has_module("gi")
@@ -111,14 +119,30 @@ def run_doctor(platform: str = "auto") -> dict[str, Any]:
             {
                 "name": "linux_backend",
                 "ok": backend_name in {"hyprland", "wayland", "x11"},
-                "detail": f"backend={backend_name}, hyprctl={has_hyprctl}, grim={has_grim}, ydotool={has_ydotool}, wtype={has_wtype}, xdotool={has_xdotool}",
+                "detail": (
+                    f"backend={backend_name}, hyprctl={has_hyprctl}, grim={has_grim}, "
+                    f"ydotool={has_ydotool}, ydotool_ready={ydotool_ready}, wtype={has_wtype}, xdotool={has_xdotool}"
+                ),
                 "fix": (
                     ""
-                    if (backend_name == "hyprland" and has_grim and (has_ydotool or has_wtype))
-                    else "On Omarchy/Arch Hyprland: sudo pacman -S grim ydotool wtype python-gobject at-spi2-core && sudo systemctl enable --now ydotool"
+                    if (backend_name == "hyprland" and has_grim and (ydotool_ready or has_wtype))
+                    else "On Omarchy/Arch Hyprland: sudo pacman -S grim ydotool wtype python-gobject at-spi2-core && sudo usermod -aG input $USER && systemctl --user enable --now ydotool"
                 ),
             }
         )
+        if backend_name in {"hyprland", "wayland"}:
+            checks.append(
+                {
+                    "name": "ydotool_runtime",
+                    "ok": ydotool_ready,
+                    "detail": ydotool_detail,
+                    "fix": (
+                        ""
+                        if ydotool_ready
+                        else "Run: sudo usermod -aG input $USER && systemctl --user enable --now ydotool (then re-login; wtype keyboard/scroll fallback still works)."
+                    ),
+                }
+            )
         checks.append(
             {
                 "name": "at_spi2",
@@ -127,30 +151,75 @@ def run_doctor(platform: str = "auto") -> dict[str, Any]:
                 "fix": "" if has_atspi else "On Arch/Omarchy: sudo pacman -S python-gobject at-spi2-core",
             }
         )
+        a11y_env = os.environ.get("ACCESSIBILITY_ENABLED") == "1"
+        checks.append(
+            {
+                "name": "browser_accessibility",
+                "ok": a11y_env,
+                "detail": (
+                    "ACCESSIBILITY_ENABLED=1 set"
+                    if a11y_env
+                    else "ACCESSIBILITY_ENABLED not set (Chrome/Electron DOM nodes may be hidden from AT-SPI2)"
+                ),
+                "fix": (
+                    ""
+                    if a11y_env
+                    else "Set ACCESSIBILITY_ENABLED=1 (e.g. in ~/.config/uwsm/env.d/) or launch Chrome with --force-renderer-accessibility for full DOM SceneGraph nodes."
+                ),
+            }
+        )
     elif selected in {"macos", "darwin"}:
         has_quartz = _has_module("Quartz")
         has_as = _has_module("ApplicationServices")
         has_osa = bool(shutil.which("osascript"))
+        perms = MacOSDriver.check_accessibility_permissions()
+        ax_trusted = perms["ax_trusted"]
+        screen_rec = perms["screen_recording"]
+        perms_blocked = (ax_trusted is False) or (screen_rec is False)
         checks.append(
             {
                 "name": "macos_backend",
-                "ok": has_osa or (has_quartz and has_as),
-                "detail": f"Quartz={has_quartz}, ApplicationServices={has_as}, osascript={has_osa}",
-                "fix": (
-                    "Grant Accessibility & Screen Recording permissions in System Settings > Privacy & Security."
-                    if (has_quartz and has_as)
-                    else "pip install 'skygravity[macos]' and grant Accessibility & Screen Recording permissions."
+                "ok": (has_osa or (has_quartz and has_as)) and not perms_blocked,
+                "detail": (
+                    f"Quartz={has_quartz}, ApplicationServices={has_as}, osascript={has_osa}, "
+                    f"ax_trusted={ax_trusted}, screen_recording={screen_rec}"
                 ),
+                "fix": (
+                    ""
+                    if (has_quartz and has_as and ax_trusted is True and screen_rec is True)
+                    else (
+                        "Grant Accessibility & Screen Recording permissions in System Settings > Privacy & Security."
+                        if (has_quartz and has_as)
+                        else "pip install 'skygravity[macos]' and grant Accessibility & Screen Recording permissions."
+                    )
+                ),
+            }
+        )
+        checks.append(
+            {
+                "name": "browser_accessibility",
+                "ok": True if ax_trusted is not False else False,
+                "detail": "Chrome/Electron expose AXWebArea once Accessibility is granted (or with --force-renderer-accessibility)",
+                "fix": "" if ax_trusted is not False else "Grant Accessibility permission in System Settings > Privacy & Security.",
             }
         )
     elif selected in {"windows", "win32"}:
         has_ps = bool(shutil.which("powershell") or shutil.which("pwsh"))
+        has_win32 = sys.platform == "win32"
         checks.append(
             {
                 "name": "windows_backend",
                 "ok": has_ps,
-                "detail": f"powershell={has_ps}",
+                "detail": f"powershell={has_ps}, win32_ctypes={has_win32}",
                 "fix": "" if has_ps else "Ensure PowerShell with UIAutomationClient is available on PATH.",
+            }
+        )
+        checks.append(
+            {
+                "name": "browser_accessibility",
+                "ok": True,
+                "detail": "Chromium/Edge UIA DOM tree activates automatically on UIA queries (or via --force-renderer-accessibility)",
+                "fix": "",
             }
         )
     elif selected == "mock":
@@ -160,6 +229,31 @@ def run_doctor(platform: str = "auto") -> dict[str, Any]:
                 "ok": True,
                 "detail": "MockOSDriver ready (1920x1080 offline simulation)",
                 "fix": "",
+            }
+        )
+
+    if selected != "mock":
+        cdp = CDPBrowserBridge(env=os.environ, timeout_s=0.15)
+        cdp_ok, cdp_detail, _ = cdp.probe(force=True)
+        checks.append(
+            {
+                "name": "cdp_bridge",
+                "ok": cdp_ok,
+                "detail": cdp_detail,
+                "fix": (
+                    ""
+                    if cdp_ok
+                    else "Optional Tier 0.5 DOM bridge: launch Chrome/Chromium with --remote-debugging-port=9222 (or set SKYGRAVITY_CDP_URL)."
+                ),
+            }
+        )
+        ov = detect_overlay_backend(platform=selected, env=os.environ)
+        checks.append(
+            {
+                "name": "overlay_hud",
+                "ok": bool(ov["available"]),
+                "detail": f"backend={ov['backend']}, click_through={ov['click_through']}; {ov['detail']}",
+                "fix": "" if ov["available"] else str(ov["detail"]),
             }
         )
 

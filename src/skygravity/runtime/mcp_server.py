@@ -6,10 +6,11 @@ import asyncio
 import dataclasses
 import json
 import sys
+from pathlib import Path
 from typing import Any
 
 from skygravity import __version__
-from skygravity.core.contracts import ActionMode
+from skygravity.core.contracts import ActionMode, BBoxPx
 from skygravity.runtime.orchestrator import SkyGravityOrchestrator
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
@@ -17,15 +18,35 @@ MCP_PROTOCOL_VERSION = "2024-11-05"
 MCP_TOOLS: tuple[dict[str, Any], ...] = (
     {
         "name": "sky_observe",
-        "description": "Capture the current Live UI Scene Graph snapshot, dHash, and optional screen frame.",
+        "description": "Capture the current Live UI Scene Graph snapshot, dHash, and optional screen/cropped frame.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "include_image": {
                     "type": "boolean",
-                    "description": "Include base64 JPEG screen frame when true.",
+                    "description": "Include JPEG image via MCP image content block when true (without duplicating base64 in JSON text).",
                     "default": False,
-                }
+                },
+                "node_id": {
+                    "type": "string",
+                    "description": "Optional SceneGraph node ID (#e_...) to crop the captured frame to that node/window.",
+                },
+                "region": {
+                    "type": "array",
+                    "items": {"type": "integer"},
+                    "minItems": 4,
+                    "maxItems": 4,
+                    "description": "Optional [x, y, width, height] crop rectangle in logical screen pixels.",
+                },
+                "save_image_path": {
+                    "type": "string",
+                    "description": "Optional file path to save the captured/cropped JPEG on disk (avoids returning base64 in context when include_image is false).",
+                },
+                "inline_image_b64": {
+                    "type": "boolean",
+                    "description": "Legacy opt-in: also embed data_b64 inside the JSON text payload.",
+                    "default": False,
+                },
             },
         },
     },
@@ -184,7 +205,25 @@ class SkyGravityMCPServer:
 
         if name == "sky_observe":
             include_image = bool(args.get("include_image", False))
-            obs, delta = await self.orchestrator.observe(include_frame=include_image)
+            inline_image_b64 = bool(args.get("inline_image_b64", False))
+            node_id_arg = str(args["node_id"]).strip() if args.get("node_id") else None
+            save_path_arg = str(args["save_image_path"]).strip() if args.get("save_image_path") else None
+            parsed_region: BBoxPx | None = None
+            raw_region = args.get("region")
+            if isinstance(raw_region, (list, tuple)) and len(raw_region) == 4:
+                try:
+                    rx, ry, rw, rh = (int(raw_region[0]), int(raw_region[1]), int(raw_region[2]), int(raw_region[3]))
+                    if rw > 0 and rh > 0:
+                        parsed_region = BBoxPx(rx, ry, rw, rh)
+                except (TypeError, ValueError):
+                    parsed_region = None
+
+            need_frame = include_image or inline_image_b64 or bool(save_path_arg)
+            obs, delta = await self.orchestrator.observe(
+                include_frame=need_frame,
+                region=parsed_region,
+                node_id=node_id_arg,
+            )
             payload: dict[str, Any] = {
                 "ok": True,
                 "scene_revision": obs.scene_revision,
@@ -198,21 +237,35 @@ class SkyGravityMCPServer:
                 "delta": delta.to_wire_dict(),
             }
             extra: list[dict[str, Any]] = []
-            if include_image and obs.frame is not None:
-                b64_img = obs.frame.b64()
-                payload["image"] = {
+            if need_frame and obs.frame is not None:
+                img_meta: dict[str, Any] = {
                     "mime_type": obs.frame.mime_type,
                     "width": obs.frame.width,
                     "height": obs.frame.height,
-                    "data_b64": b64_img,
                 }
-                extra.append(
-                    {
-                        "type": "image",
-                        "data": b64_img,
-                        "mimeType": obs.frame.mime_type,
-                    }
-                )
+                if obs.frame.crop_box is not None:
+                    cb = obs.frame.crop_box
+                    img_meta["crop_box"] = [cb.x, cb.y, cb.w, cb.h]
+                if save_path_arg:
+                    out_path = Path(save_path_arg).expanduser()
+                    out_path.parent.mkdir(parents=True, exist_ok=True)
+                    out_path.write_bytes(obs.frame.jpeg_bytes)
+                    img_meta["saved_path"] = str(out_path)
+                b64_img: str | None = None
+                if inline_image_b64:
+                    b64_img = obs.frame.b64()
+                    img_meta["data_b64"] = b64_img
+                payload["image"] = img_meta
+                if include_image:
+                    if b64_img is None:
+                        b64_img = obs.frame.b64()
+                    extra.append(
+                        {
+                            "type": "image",
+                            "data": b64_img,
+                            "mimeType": obs.frame.mime_type,
+                        }
+                    )
             return self._tool_result(payload, extra_content=extra)
 
         if name == "sky_diff":

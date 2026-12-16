@@ -381,6 +381,7 @@ class SceneGraph:
                 window_title=raw.window_title or eff_win,
                 app_name=raw.app_name or eff_app,
                 pid=raw.pid,
+                window_id=raw.window_id,
                 native_handle=raw.native_handle,
             )
             built_nodes.append(node)

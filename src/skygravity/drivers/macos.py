@@ -24,6 +24,7 @@ from skygravity.core.contracts import (
     clean_ui_text,
 )
 from ._utils import compute_dhash, encode_jpeg, mask_excluded_rects, matches_excluded_app
+from .cdp_bridge import CDPBrowserBridge, CDPNodeHandle
 from .mock import DoubleEscDetector, PhysicalTakeoverDetector
 
 SKY_USER_DATA_TAG = 0x534B5947
@@ -290,11 +291,18 @@ class MacOSDriver:
         deadband_px: float = 14.0,
         esc_window_s: float = 1.0,
         capture_provider: Callable[[BBoxPx | None, Sequence[str]], Image.Image] | None = None,
+        cdp_bridge: CDPBrowserBridge | None = None,
     ) -> None:
         self._run = subprocess_runner or _default_subprocess_runner
         self._jxa_timeout_s = max(0.1, float(jxa_timeout_s))
         self._capture_provider = capture_provider
         self._cg = _load_coregraphics()
+        if cdp_bridge is not None:
+            self._cdp: CDPBrowserBridge | None = cdp_bridge
+        elif subprocess_runner is None:
+            self._cdp = CDPBrowserBridge()
+        else:
+            self._cdp = None
 
         self._frame_seq = 0
         self._held_keys: set[str] = set()
@@ -472,6 +480,17 @@ class MacOSDriver:
         exclude_apps: Sequence[str] = (),
         max_nodes: int = 250,
     ) -> list[RawAXNode]:
+        # Tier 0.5 CDP DOM bridge for Chromium/Electron browsers when reachable
+        if self._cdp is not None:
+            active = self.get_active_window()
+            if not matches_excluded_app(
+                (str(active.get("app_name") or ""), str(active.get("window_title") or "")),
+                exclude_apps,
+            ):
+                cdp_nodes = self._cdp.read_dom_nodes(active_window=active, max_nodes=max_nodes)
+                if cdp_nodes:
+                    return cdp_nodes
+
         # Prefer PyObjC AXUIElement when available on macOS
         if ApplicationServices is not None and AppKit is not None:
             nodes = self._read_ax_tree_pyobjc(exclude_apps=exclude_apps, max_nodes=max_nodes)
@@ -536,18 +555,111 @@ class MacOSDriver:
             crop_box=crop_box,
         )
 
+    @staticmethod
+    def check_accessibility_permissions() -> dict[str, Any]:
+        """Inspect real macOS Accessibility & Screen Recording trust flags when running on Darwin."""
+        ax_trusted: bool | None = None
+        screen_recording: bool | None = None
+        if sys.platform == "darwin":
+            if ApplicationServices is not None and hasattr(ApplicationServices, "AXIsProcessTrusted"):
+                try:
+                    ax_trusted = bool(ApplicationServices.AXIsProcessTrusted())
+                except Exception:
+                    ax_trusted = None
+            if Quartz is not None and hasattr(Quartz, "CGPreflightScreenCaptureAccess"):
+                try:
+                    screen_recording = bool(Quartz.CGPreflightScreenCaptureAccess())
+                except Exception:
+                    screen_recording = None
+        return {
+            "ax_trusted": ax_trusted,
+            "screen_recording": screen_recording,
+        }
+
+    def _focus_window_cursorless(self, pid: int = 0, app_name: str = "") -> tuple[bool, str]:
+        """Activate a macOS app/window without moving the physical cursor."""
+        if AppKit is not None and pid > 0:
+            try:
+                app_cls = getattr(AppKit, "NSRunningApplication", None)
+                if app_cls is not None:
+                    running = app_cls.runningApplicationWithProcessIdentifier_(int(pid))
+                    if running is not None:
+                        opts = int(getattr(AppKit, "NSApplicationActivateIgnoringOtherApps", 1 << 1))
+                        if bool(running.activateWithOptions_(opts)):
+                            return (True, f"AppKit activate pid={pid}")
+            except Exception:
+                pass
+
+        clean_app = (app_name or "").strip()
+        if pid <= 0 and not clean_app:
+            return (False, "Missing pid or app_name for macOS cursorless focus")
+
+        if pid > 0:
+            jxa = (
+                'var se=Application("System Events");'
+                f'var ps=se.processes.whose({{unixId:{int(pid)}}});'
+                'if(ps.length){ps[0].frontmost=true;JSON.stringify({ok:true,detail:"jxa_frontmost_pid"});}'
+                'else{JSON.stringify({ok:false,detail:"process_not_found"});}'
+            )
+        else:
+            jxa = (
+                'var se=Application("System Events");'
+                f'var ps=se.processes.whose({{name:{json.dumps(clean_app)}}});'
+                'if(ps.length){ps[0].frontmost=true;JSON.stringify({ok:true,detail:"jxa_frontmost_app"});}'
+                'else{JSON.stringify({ok:false,detail:"process_not_found"});}'
+            )
+        try:
+            res = self._run(
+                ["osascript", "-l", "JavaScript", "-e", jxa],
+                timeout=self._jxa_timeout_s,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                parsed = json.loads(res.stdout.strip().splitlines()[-1])
+                return (bool(parsed.get("ok")), str(parsed.get("detail") or ""))
+            return (False, (res.stderr or "").strip() or "JXA focus failed")
+        except Exception as exc:
+            return (False, str(exc))
+
     def act_background(self, node: SceneNode, command: Command) -> tuple[bool, str]:
-        """Cursorless AX actuation via PyObjC AXUIElement or targeted JXA."""
+        """Cursorless CDP / AX actuation via PyObjC AXUIElement or targeted JXA."""
+        if isinstance(node.native_handle, CDPNodeHandle) and self._cdp is not None:
+            return self._cdp.act_node(node, command)
+        if (
+            command.verb == "focus"
+            and (node.raw_role == "AXWindow" or node.role == "window")
+            and (node.pid > 0 or node.app_name)
+        ):
+            ok_win, msg_win = self._focus_window_cursorless(pid=node.pid, app_name=node.app_name)
+            if ok_win:
+                return (True, msg_win)
+
         if ApplicationServices is not None and node.native_handle is not None:
             ok, msg = self._act_background_pyobjc(node.native_handle, command)
             if ok:
                 return (True, msg)
 
-        return self._act_background_jxa(node, command)
+        ok_jxa, msg_jxa = self._act_background_jxa(node, command)
+        if not ok_jxa and command.verb == "focus" and (node.pid > 0 or node.app_name):
+            ok_win, msg_win = self._focus_window_cursorless(pid=node.pid, app_name=node.app_name)
+            if ok_win:
+                return (True, msg_win)
+        return (ok_jxa, msg_jxa)
 
     def act_drive(self, command: Command) -> tuple[bool, str]:
         """Synthetic input tagged with kCGEventSourceUserData = SKY_USER_DATA_TAG."""
         verb = command.verb
+        if verb == "focus":
+            meta_raw_role = str(command.meta.get("raw_role") or "")
+            meta_role = str(command.meta.get("role") or "")
+            meta_pid = int(command.meta.get("pid") or 0)
+            meta_app = str(command.meta.get("app_name") or "")
+            if (
+                (meta_raw_role == "AXWindow" or meta_role == "window" or (command.x is None and command.y is None))
+                and (meta_pid > 0 or meta_app)
+            ):
+                ok_focus, focus_msg = self._focus_window_cursorless(pid=meta_pid, app_name=meta_app)
+                if ok_focus:
+                    return (True, focus_msg)
         if verb in {"move", "click", "double", "scroll", "focus"}:
             x = command.x
             y = command.y

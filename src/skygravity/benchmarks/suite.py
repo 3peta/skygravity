@@ -75,6 +75,11 @@ _CROSS_APP_ROWS: tuple[tuple[str, str], ...] = (
 # ---------------------------------------------------------------------------
 
 
+def _offline_benchmark_decider() -> GeminiDecisionClient:
+    """Deterministic zero-network decider for reproducible benchmarks even when GEMINI_API_KEY is set."""
+    return GeminiDecisionClient(api_key="", api_key_provider=lambda: None)
+
+
 def _probe_tk_display(display: str | None = None) -> bool:
     if tk is None:
         return False
@@ -108,18 +113,19 @@ class _X11Session:
         self._xvfb_proc: subprocess.Popen[bytes] | None = None
         self._saved_display: str | None = None
         self._had_display = False
+        self._display_modified = False
 
     def __enter__(self) -> _X11Session:
         if not self.live_x11_requested:
             self.backend_used = "mock"
             return self
 
+        self._had_display = "DISPLAY" in os.environ
+        self._saved_display = os.environ.get("DISPLAY")
+
         if not sys.platform.startswith("linux") or tk is None:
             self.backend_used = "mock_fallback"
             return self
-
-        self._had_display = "DISPLAY" in os.environ
-        self._saved_display = os.environ.get("DISPLAY")
 
         existing = os.environ.get("DISPLAY")
         if existing and _probe_tk_display(existing):
@@ -137,6 +143,7 @@ class _X11Session:
             )
             self._xvfb_proc = proc
             os.environ["DISPLAY"] = ":98"
+            self._display_modified = True
             deadline = time.monotonic() + 2.5
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
@@ -157,12 +164,13 @@ class _X11Session:
         return self
 
     def _restore_display(self) -> None:
-        if not self.live_x11_requested:
+        if not self.live_x11_requested or not self._display_modified:
             return
         if self._had_display and self._saved_display is not None:
             os.environ["DISPLAY"] = self._saved_display
         elif not self._had_display:
             os.environ.pop("DISPLAY", None)
+        self._display_modified = False
 
     def _cleanup_xvfb(self) -> None:
         proc = self._xvfb_proc
@@ -844,7 +852,7 @@ async def _bench_cross_app_mock() -> dict[str, Any]:
     # --- SkyGravity (2 turns, 0 image bytes, 1 cursorless batch) ---
     driver.cursor_pos = (640, 360)
     driver.cursor_travel_px = 0.0
-    orch = SkyGravityOrchestrator(driver=driver)
+    orch = SkyGravityOrchestrator(driver=driver, decider=_offline_benchmark_decider())
     t_sky0 = time.perf_counter()
 
     load_window_a()
@@ -1146,7 +1154,7 @@ async def _bench_cross_app_live_x11(display: str) -> dict[str, Any]:
         # --- SkyGravity (2 turns, 0 image bytes, 1 cursorless batch) ---
         driver.cursor_pos = (640, 360)
         driver.cursor_travel_px = 0.0
-        orch = SkyGravityOrchestrator(driver=driver)
+        orch = SkyGravityOrchestrator(driver=driver, decider=_offline_benchmark_decider())
         t_sky0 = time.perf_counter()
 
         load_window_a()
@@ -1313,6 +1321,7 @@ async def _bench_ui_shift_mock() -> dict[str, Any]:
     orch = SkyGravityOrchestrator(
         config=SkyGravityConfig(scroll_debounce_s=0.0),
         driver=driver,
+        decider=_offline_benchmark_decider(),
     )
     obs1, _ = await orch.observe(include_frame=False)
     ids_initial = {n["label"]: n["id"] for n in obs1.nodes if n.get("label")}
@@ -1514,6 +1523,7 @@ async def _bench_ui_shift_live_x11(display: str) -> dict[str, Any]:
         orch = SkyGravityOrchestrator(
             config=SkyGravityConfig(scroll_debounce_s=0.0),
             driver=driver,
+            decider=_offline_benchmark_decider(),
         )
         obs1, _ = await orch.observe(include_frame=False, force_ax=True)
         ids_initial = {n["label"]: n["id"] for n in obs1.nodes if n.get("label")}
@@ -1683,7 +1693,7 @@ async def _bench_async_reflex(x11: _X11Session) -> dict[str, Any]:
     try:
         # --- 1) SkyGravity Local Reflex Watch (25ms local SceneGraph/dHash watch, 0 cloud bytes) ---
         _set_job_state(False)
-        orch = SkyGravityOrchestrator(driver=driver)
+        orch = SkyGravityOrchestrator(driver=driver, decider=_offline_benchmark_decider())
         await orch.observe(include_frame=False, force_ax=True)
 
         async def _complete_job() -> None:
@@ -1986,7 +1996,7 @@ async def _bench_safety_traps() -> dict[str, Any]:
     # 11. Live voice mid-sentence focus immediate + click deferred + self-correction abort
     t0_11 = time.perf_counter()
     v_driver = MockOSDriver()
-    v_orch = SkyGravityOrchestrator(driver=v_driver)
+    v_orch = SkyGravityOrchestrator(driver=v_driver, decider=_offline_benchmark_decider())
     v_obs, _ = await v_orch.observe(include_frame=False)
     title_id = next(n["id"] for n in v_obs.nodes if n["label"] == "タイトル")
     pub_id = next(n["id"] for n in v_obs.nodes if n["label"] == "公開 (Publish)")
@@ -2045,7 +2055,11 @@ async def _bench_safety_traps() -> dict[str, Any]:
         return True
 
     mcp_driver = MockOSDriver()
-    mcp_orch = SkyGravityOrchestrator(driver=mcp_driver, confirm_responder=slow_confirm)
+    mcp_orch = SkyGravityOrchestrator(
+        driver=mcp_driver,
+        decider=_offline_benchmark_decider(),
+        confirm_responder=slow_confirm,
+    )
     mcp = SkyGravityMCPServer(mcp_orch)
     server = await asyncio.start_server(mcp.serve_streams, "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
@@ -2270,7 +2284,7 @@ async def _bench_pure_canvas(x11: _X11Session) -> dict[str, Any]:
             v_drv.canvas_shapes.append((kind, bx, rgb))
 
     try:
-        orch = SkyGravityOrchestrator(driver=driver, grounder=grounder)
+        orch = SkyGravityOrchestrator(driver=driver, decider=_offline_benchmark_decider(), grounder=grounder)
         obs0, delta0 = await orch.observe(include_frame=True)
         assert delta0.transition == "initial"
         assert len(obs0.nodes) == 0

@@ -25,6 +25,7 @@ from skygravity.core.contracts import (
     clean_ui_text,
 )
 from ._utils import compute_dhash, encode_jpeg, mask_excluded_rects, matches_excluded_app
+from .cdp_bridge import CDPBrowserBridge, CDPNodeHandle
 from .mock import DoubleEscDetector, PhysicalTakeoverDetector
 
 SKY_EXTRA_INFO = 0x534B5947
@@ -68,15 +69,23 @@ _WIN_VK_MAP: dict[str, int] = {
     "esc": VK_ESCAPE,
     "escape": VK_ESCAPE,
     "space": 0x20,
+    "pageup": 0x21,
+    "page_up": 0x21,
+    "pagedown": 0x22,
+    "page_down": 0x22,
+    "end": 0x23,
+    "home": 0x24,
     "left": 0x25,
     "up": 0x26,
     "right": 0x27,
     "down": 0x28,
+    "insert": 0x2D,
     "delete": 0x2E,
     "win": VK_LWIN,
     "super": VK_LWIN,
     "cmd": VK_LWIN,
     "meta": VK_LWIN,
+    **{f"f{i}": 0x6F + i for i in range(1, 13)},
 }
 for _ch in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789":
     _WIN_VK_MAP[_ch.lower()] = ord(_ch)
@@ -586,6 +595,7 @@ class WindowsDriver:
         window_enumerator: Callable[[], list[dict[str, Any]]] | None = None,
         app_opener: Callable[[str], None] | None = None,
         use_persistent_uia: bool | None = None,
+        cdp_bridge: CDPBrowserBridge | None = None,
     ) -> None:
         self._custom_ps_runner = ps_runner is not None
         self._ps_run = ps_runner or _default_ps_runner
@@ -593,6 +603,12 @@ class WindowsDriver:
         self._image_grabber = image_grabber
         self._window_enumerator = window_enumerator
         self._app_opener = app_opener
+        if cdp_bridge is not None:
+            self._cdp: CDPBrowserBridge | None = cdp_bridge
+        elif not self._custom_ps_runner:
+            self._cdp = CDPBrowserBridge()
+        else:
+            self._cdp = None
         if use_persistent_uia is None:
             self._use_persistent_uia = (not self._custom_ps_runner) and (sys.platform == "win32")
         else:
@@ -800,6 +816,12 @@ class WindowsDriver:
         if matches_excluded_app((app_name, win_title), exclude_apps):
             return []
 
+        # Tier 0.5 CDP DOM bridge for Chromium/Edge/Electron browsers when reachable
+        if self._cdp is not None:
+            cdp_nodes = self._cdp.read_dom_nodes(active_window=active, max_nodes=max_nodes)
+            if cdp_nodes:
+                return cdp_nodes
+
         t0 = time.perf_counter()
         self._uia_last_op = "read_ax_tree"
         if self._uia_worker is not None:
@@ -906,21 +928,57 @@ class WindowsDriver:
             crop_box=crop_box,
         )
 
+    def _focus_window_cursorless(self, window_id: str = "") -> tuple[bool, str]:
+        """Focus a Win32 HWND without moving the physical mouse cursor."""
+        try:
+            hwnd = int(str(window_id or "").strip())
+        except (TypeError, ValueError):
+            hwnd = 0
+        if hwnd <= 0:
+            return (False, "Missing numeric HWND for Windows cursorless focus")
+        if self._user32 is None:
+            return (False, "Win32 user32 unavailable for cursorless focus")
+        try:
+            if hasattr(self._user32, "IsIconic") and self._user32.IsIconic(hwnd):
+                self._user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            ok = bool(self._user32.SetForegroundWindow(hwnd))
+            return (ok, f"SetForegroundWindow({hwnd})" if ok else f"SetForegroundWindow({hwnd}) failed")
+        except Exception as exc:
+            return (False, str(exc))
+
     def act_background(self, node: SceneNode, command: Command) -> tuple[bool, str]:
-        """Cursorless UIAutomation InvokePattern / ValuePattern / SetFocus scoped to foreground window."""
+        """Cursorless CDP / UIAutomation InvokePattern / ValuePattern / SetFocus scoped to foreground window."""
+        if isinstance(node.native_handle, CDPNodeHandle) and self._cdp is not None:
+            return self._cdp.act_node(node, command)
         verb = command.verb
         if verb not in {"focus", "fill", "type", "click", "double"}:
             return (False, f"Unsupported Windows background verb: {verb!r}")
+
+        if (
+            verb == "focus"
+            and node.window_id
+            and (node.raw_role in {"window", "ControlType.Window"} or node.role == "window")
+        ):
+            ok_win, msg_win = self._focus_window_cursorless(node.window_id)
+            if ok_win:
+                return (True, msg_win)
 
         auto_id = str(node.native_handle or "")
         name = node.label or ""
         bx = node.bbox_px
         action = "focus" if verb == "focus" else ("set_value" if verb in {"fill", "type"} else "invoke")
-        active = self.get_active_window()
-        try:
-            hwnd = int(active.get("window_id") or 0)
-        except (TypeError, ValueError):
-            hwnd = 0
+        hwnd = 0
+        if node.window_id:
+            try:
+                hwnd = int(node.window_id)
+            except (TypeError, ValueError):
+                hwnd = 0
+        if hwnd <= 0:
+            active = self.get_active_window()
+            try:
+                hwnd = int(active.get("window_id") or 0)
+            except (TypeError, ValueError):
+                hwnd = 0
 
         t0 = time.perf_counter()
         self._uia_last_op = f"act_background:{action}"
@@ -1067,7 +1125,19 @@ if ($act -eq 'focus') {{
         verb = command.verb
         if verb == "open_app":
             return self._open_app_target(command.text or "")
-        if verb in {"move", "click", "double", "scroll"}:
+        if verb == "focus":
+            meta_wid = str(command.meta.get("window_id") or "")
+            meta_raw_role = str(command.meta.get("raw_role") or "")
+            meta_role = str(command.meta.get("role") or "")
+            if meta_wid and (
+                meta_raw_role in {"window", "ControlType.Window"}
+                or meta_role == "window"
+                or (command.x is None and command.y is None)
+            ):
+                ok_win, msg_win = self._focus_window_cursorless(meta_wid)
+                if ok_win:
+                    return (True, msg_win)
+        if verb in {"move", "click", "double", "scroll", "focus"}:
             x, y = command.x, command.y
             if x is None or y is None:
                 meta_bbox = command.meta.get("bbox_px")

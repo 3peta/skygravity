@@ -17,6 +17,7 @@ from skygravity.core.contracts import (
     MUTATING_VERBS,
     ActionEnvelope,
     ActionMode,
+    BBoxPx,
     Command,
     DecisionAnswer,
     DecisionQuestion,
@@ -237,6 +238,8 @@ class SkyGravityOrchestrator:
         include_frame: bool = False,
         *,
         force_ax: bool = False,
+        region: BBoxPx | None = None,
+        node_id: str | None = None,
     ) -> tuple[Observation, SceneDelta]:
         """Capture frame + AX tree (respecting PIDQueryLimiter) and ingest SceneDelta."""
         t0 = time.perf_counter()
@@ -303,8 +306,34 @@ class SkyGravityOrchestrator:
         if len(self.metrics["observe_latencies_ms"]) > 128:
             del self.metrics["observe_latencies_ms"][:-128]
 
+        out_frame: Frame | None = None
+        if include_frame:
+            crop_target = region
+            if crop_target is None and node_id:
+                nid = str(node_id).strip()
+                if nid.startswith("#"):
+                    nid = nid[1:]
+                target_node = self.scene_graph.get_node(nid)
+                if target_node is not None:
+                    crop_target = target_node.bbox_px
+            if crop_target is not None:
+                scale_x = frame.width / float(max(1, screen_size[0]))
+                scale_y = frame.height / float(max(1, screen_size[1]))
+                if abs(scale_x - 1.0) > 0.02 or abs(scale_y - 1.0) > 0.02:
+                    scaled_box = BBoxPx(
+                        int(round(crop_target.x * scale_x)),
+                        int(round(crop_target.y * scale_y)),
+                        max(1, int(round(crop_target.w * scale_x))),
+                        max(1, int(round(crop_target.h * scale_y))),
+                    )
+                else:
+                    scaled_box = crop_target
+                out_frame = crop_frame(frame, scaled_box, pad=0)
+            else:
+                out_frame = frame
+
         obs = self.scene_graph.snapshot(
-            frame=frame if include_frame else None,
+            frame=out_frame,
             dhash=frame.dhash,
         )
         return (obs, delta)
@@ -553,6 +582,12 @@ class SkyGravityOrchestrator:
             cmd.y = resolved.y
             if target_node is not None:
                 cmd.meta["bbox_px"] = target_node.bbox_px
+                cmd.meta["window_id"] = target_node.window_id
+                cmd.meta["app_name"] = target_node.app_name
+                cmd.meta["window_title"] = target_node.window_title
+                cmd.meta["pid"] = target_node.pid
+                cmd.meta["role"] = target_node.role
+                cmd.meta["raw_role"] = target_node.raw_role
             if resolved.via == "vision_grounder":
                 self.metrics["grounder_fallback_count"] += 1
 
@@ -780,6 +815,10 @@ class SkyGravityOrchestrator:
                 prev_focused = self.scene_graph.focused_id
 
                 bg_node = target_node if target_node is not None else focused_node
+                is_cursorless_kbd = (
+                    cmd.verb == "press"
+                    or (cmd.verb == "scroll" and cmd.x is None and cmd.y is None)
+                )
                 use_background = (
                     envelope.mode == ActionMode.BACKGROUND
                     and bg_node is not None
@@ -800,9 +839,21 @@ class SkyGravityOrchestrator:
                     assert bg_node is not None
                     ok, msg = self.driver.act_background(bg_node, cmd)
                     tier_used = "tier1_ax_bg"
+                    if not ok and self.config.background_keyboard_fallback and is_cursorless_kbd:
+                        ok_kbd, msg_kbd = self.driver.act_drive(cmd)
+                        if ok_kbd:
+                            ok, msg = ok_kbd, msg_kbd
+                            tier_used = "tier2_bg_kbd"
                 elif use_drive:
                     ok, msg = self.driver.act_drive(cmd)
                     tier_used = "tier3_drive"
+                elif (
+                    envelope.mode == ActionMode.BACKGROUND
+                    and self.config.background_keyboard_fallback
+                    and is_cursorless_kbd
+                ):
+                    ok, msg = self.driver.act_drive(cmd)
+                    tier_used = "tier2_bg_kbd"
                 else:
                     return self._record_outcome_metrics(
                         ExecOutcome(
@@ -811,7 +862,7 @@ class SkyGravityOrchestrator:
                             status="error",
                             detail=(
                                 "Target cannot be executed in background mode without an AX node "
-                                "(switch to drive mode for visual-only canvas targets)"
+                                "(hint: retry with mode='drive' for visual/non-AX targets, or enable browser CDP/accessibility)"
                             ),
                             new_scene_revision=self.scene_graph.rev,
                         ),
@@ -821,6 +872,15 @@ class SkyGravityOrchestrator:
                 last_msg = msg
                 last_tier = tier_used
                 if not ok:
+                    if (
+                        envelope.mode == ActionMode.BACKGROUND
+                        and tier_used == "tier1_ax_bg"
+                        and "hint:" not in msg
+                    ):
+                        msg = (
+                            f"{msg} (hint: retry with mode='drive' for non-AX windows, "
+                            "or enable browser CDP/accessibility)"
+                        )
                     return self._record_outcome_metrics(
                         ExecOutcome(
                             ok=False,

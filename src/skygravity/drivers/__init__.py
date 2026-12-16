@@ -6,10 +6,11 @@ import sys
 from typing import Any
 
 from skygravity.core.contracts import OSDriver
+from .cdp_bridge import CDPBrowserBridge, CDPNodeHandle
 from .linux_omarchy import LinuxOmarchyDriver
 from .macos import MacOSDriver
 from .mock import DoubleEscDetector, MockOSDriver, PhysicalTakeoverDetector
-from .overlay import OverlayAnnotation, OverlayHUD
+from .overlay import OverlayAnnotation, OverlayHUD, detect_overlay_backend
 from .windows import WindowsDriver
 
 
@@ -38,12 +39,15 @@ def create_os_driver(platform: str | None = None, **kwargs: Any) -> OSDriver:
 
 
 __all__ = [
+    "CDPBrowserBridge",
+    "CDPNodeHandle",
     "DoubleEscDetector",
     "LinuxOmarchyDriver",
     "MacOSDriver",
     "MockOSDriver",
     "OverlayAnnotation",
     "OverlayHUD",
+    "detect_overlay_backend",
     "PhysicalTakeoverDetector",
     "WindowsDriver",
     "create_os_driver",

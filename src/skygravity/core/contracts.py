@@ -111,6 +111,7 @@ class SceneNode:
     window_title: str = ""
     app_name: str = ""
     pid: int = 0
+    window_id: str = ""
     native_handle: Any = field(default=None, repr=False)
 
     def to_wire_dict(self) -> dict[str, Any]:

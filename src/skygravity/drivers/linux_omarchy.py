@@ -23,6 +23,7 @@ from skygravity.core.contracts import (
     clean_ui_text,
 )
 from ._utils import compute_dhash, encode_jpeg, mask_excluded_rects, matches_excluded_app
+from .cdp_bridge import CDPBrowserBridge, CDPNodeHandle
 from .mock import DoubleEscDetector, PhysicalTakeoverDetector
 
 try:  # pragma: no cover - optional GI / AT-SPI2 bindings
@@ -150,17 +151,25 @@ class LinuxOmarchyDriver:
         which_fn: Callable[[str], str | None] | None = None,
         deadband_px: float = 14.0,
         esc_window_s: float = 1.0,
+        cdp_bridge: CDPBrowserBridge | None = None,
     ) -> None:
         self._env = dict(os.environ if env is None else env)
         self._custom_runner = subprocess_runner is not None
         self._run = subprocess_runner or _default_subprocess_runner
         self._which = which_fn or shutil.which
         self.backend = self.detect_backend(self._env)
+        if cdp_bridge is not None:
+            self._cdp: CDPBrowserBridge | None = cdp_bridge
+        elif not self._custom_runner:
+            self._cdp = CDPBrowserBridge(env=self._env)
+        else:
+            self._cdp = None
 
         self._frame_seq = 0
         self._held_keys: set[str] = set()
         self._mouse_down = False
         self._kill_latched = False
+        self._hypr_lua_dispatch = False
         self._excluded_cache_key: tuple[str, ...] | None = None
         self._excluded_cache_ts: float = 0.0
         self._excluded_cache_rects: list[BBoxPx] = []
@@ -396,6 +405,12 @@ class LinuxOmarchyDriver:
         ):
             return []
 
+        # 0. Try Tier 0.5 CDP DOM bridge for Chromium/Electron browsers when reachable
+        if self._cdp is not None:
+            cdp_nodes = self._cdp.read_dom_nodes(active_window=active, max_nodes=max_nodes)
+            if cdp_nodes:
+                return cdp_nodes
+
         # 1. Try AT-SPI2 accessible tree when available
         if Atspi is not None:
             atspi_nodes = self._read_atspi_tree(
@@ -491,8 +506,98 @@ class LinuxOmarchyDriver:
             crop_box=crop_box,
         )
 
+    @staticmethod
+    def check_ydotool_ready(
+        env: Mapping[str, str] | None = None,
+        which_fn: Callable[[str], str | None] | None = None,
+    ) -> tuple[bool, str]:
+        """Verify not just that `ydotool` exists on PATH, but that ydotoold/uinput is usable."""
+        which = which_fn or shutil.which
+        if not which("ydotool"):
+            return (False, "ydotool binary not installed")
+        environ = os.environ if env is None else env
+        candidates: list[str] = []
+        if environ.get("YDOTOOL_SOCKET"):
+            candidates.append(str(environ["YDOTOOL_SOCKET"]))
+        try:
+            uid = os.getuid()
+            candidates.append(f"/run/user/{uid}/.ydotool_socket")
+        except AttributeError:
+            pass
+        candidates.append("/tmp/.ydotool_socket")
+
+        for sock in candidates:
+            if sock and os.path.exists(sock):
+                if os.access(sock, os.R_OK | os.W_OK):
+                    return (True, f"ydotool socket ready ({sock})")
+                return (False, f"ydotool socket exists but is not writable ({sock})")
+
+        if os.path.exists("/dev/uinput") and os.access("/dev/uinput", os.R_OK | os.W_OK):
+            return (True, "ydotool ready (/dev/uinput writable)")
+
+        return (
+            False,
+            "ydotool installed, but ydotoold socket is unavailable and /dev/uinput is not writable "
+            "(run: sudo usermod -aG input $USER && systemctl --user enable --now ydotool, then re-login)",
+        )
+
+    def _hypr_dispatch(
+        self,
+        lua_expr: str,
+        legacy_args: Sequence[str],
+        *,
+        timeout: float = 0.8,
+    ) -> subprocess.CompletedProcess[Any]:
+        """Run a Hyprland dispatcher supporting both classic syntax and Omarchy Lua (`hl.dsp.*`)."""
+        legacy_cmd = ["hyprctl", "dispatch", *legacy_args]
+        lua_cmd = ["hyprctl", "dispatch", lua_expr]
+        if self._hypr_lua_dispatch:
+            res = self._run_cmd(lua_cmd, timeout=timeout)
+            if res.returncode == 0:
+                return res
+            return self._run_cmd(legacy_cmd, timeout=timeout)
+
+        res = self._run_cmd(legacy_cmd, timeout=timeout)
+        if res.returncode == 0:
+            return res
+        res_lua = self._run_cmd(lua_cmd, timeout=timeout)
+        if res_lua.returncode == 0:
+            self._hypr_lua_dispatch = True
+            return res_lua
+        return res
+
+    def _focus_hypr_window(self, window_id: str = "", app_name: str = "") -> tuple[bool, str]:
+        """Focus a Hyprland window cursorlessly via `focuswindow` / `hl.dsp.focus`."""
+        wid = (window_id or "").strip()
+        app = (app_name or "").strip()
+        if wid:
+            selector = f"address:{wid}"
+        elif app:
+            selector = f"class:{app}"
+        else:
+            return (False, "Missing window_id or app_name for Hyprland focus")
+        lua_expr = f"hl.dsp.focus({{ window = {json.dumps(selector)} }})"
+        res = self._hypr_dispatch(lua_expr, ["focuswindow", selector], timeout=0.8)
+        if res.returncode == 0:
+            return (True, f"hyprland focus {selector}")
+        err = (
+            res.stderr.decode("utf-8", "replace")
+            if isinstance(res.stderr, bytes)
+            else str(res.stderr or "")
+        ).strip()
+        return (False, err or f"hyprland focus failed for {selector}")
+
     def act_background(self, node: SceneNode, command: Command) -> tuple[bool, str]:
-        """Cursorless AT-SPI2 Action / EditableText execution."""
+        """Cursorless CDP / AT-SPI2 Action / EditableText execution with Hyprland window-focus fast path."""
+        if isinstance(node.native_handle, CDPNodeHandle) and self._cdp is not None:
+            return self._cdp.act_node(node, command)
+        if (
+            command.verb == "focus"
+            and self.backend == "hyprland"
+            and (node.window_id or node.app_name)
+            and (Atspi is None or node.native_handle is None or node.raw_role == "hypr_client")
+        ):
+            return self._focus_hypr_window(window_id=node.window_id, app_name=node.app_name)
         if Atspi is None or node.native_handle is None:
             return (False, "AT-SPI2 native handle unavailable for cursorless background execution")
         return self._act_atspi(node.native_handle, command)
@@ -520,12 +625,13 @@ class LinuxOmarchyDriver:
                 except Exception as exc:
                     return (False, f"xdg-open failed: {exc}")
             if self.backend == "hyprland":
-                res = self._run_cmd(["hyprctl", "dispatch", "exec", f"xdg-open {shlex.quote(app)}"], timeout=1.0)
+                cmd_str = f"xdg-open {shlex.quote(app)}"
+                res = self._hypr_dispatch(f"hl.dsp.exec_cmd({json.dumps(cmd_str)})", ["exec", cmd_str], timeout=1.0)
                 return (res.returncode == 0, f"hyprctl exec xdg-open {app}")
             return (False, f"No URL opener (xdg-open) available on backend {self.backend}")
 
         if self.backend == "hyprland":
-            res = self._run_cmd(["hyprctl", "dispatch", "exec", app], timeout=1.0)
+            res = self._hypr_dispatch(f"hl.dsp.exec_cmd({json.dumps(app)})", ["exec", app], timeout=1.0)
             return (res.returncode == 0, f"hyprctl exec {app}")
 
         if self.backend in {"x11", "wayland"}:
@@ -558,6 +664,13 @@ class LinuxOmarchyDriver:
     def act_drive(self, command: Command) -> tuple[bool, str]:
         """Execute Drive-tier synthetic input on Hyprland/Wayland or X11."""
         verb = command.verb
+        if verb == "focus" and self.backend == "hyprland":
+            wid = str(command.meta.get("window_id") or "")
+            app = str(command.meta.get("app_name") or "")
+            if wid or app:
+                ok_focus, focus_msg = self._focus_hypr_window(window_id=wid, app_name=app)
+                if ok_focus:
+                    return (True, focus_msg)
         if verb in {"move", "click", "double", "scroll", "focus"}:
             x, y = command.x, command.y
             if x is None or y is None:
@@ -755,7 +868,11 @@ class LinuxOmarchyDriver:
 
     def _move_cursor(self, x: int, y: int) -> None:
         if self.backend == "hyprland":
-            self._run_cmd(["hyprctl", "dispatch", "movecursor", str(x), str(y)], timeout=0.5)
+            self._hypr_dispatch(
+                f"hl.dsp.cursor.move({int(x)}, {int(y)})",
+                ["movecursor", str(x), str(y)],
+                timeout=0.5,
+            )
         elif self.backend == "wayland" and self._which("ydotool"):
             self._run_cmd(["ydotool", "mousemove", "--absolute", "-x", str(x), "-y", str(y)], timeout=0.5)
         elif self.backend == "x11" and self._which("xdotool"):
@@ -778,9 +895,32 @@ class LinuxOmarchyDriver:
             self._mouse_down = False
 
     def _scroll(self, dx: int, dy: int) -> tuple[bool, str]:
-        if self.backend in {"hyprland", "wayland"} and self._which("ydotool"):
-            res = self._run_cmd(["ydotool", "mousemove", "-w", "--", str(dx), str(dy)], timeout=0.8)
-            return (res.returncode == 0, f"ydotool scroll ({dx}, {dy})")
+        if self.backend in {"hyprland", "wayland"}:
+            if self._which("ydotool"):
+                res = self._run_cmd(["ydotool", "mousemove", "-w", "--", str(dx), str(dy)], timeout=0.8)
+                if res.returncode == 0:
+                    return (True, f"ydotool scroll ({dx}, {dy})")
+            # Fallback to wtype keyboard scrolling when ydotoold is unavailable or lacks /dev/uinput permission
+            if self._which("wtype"):
+                if dy != 0:
+                    if abs(dy) >= 3:
+                        key = "Page_Up" if dy > 0 else "Page_Down"
+                        repeats = max(1, min(5, abs(dy) // 3))
+                    else:
+                        key = "Up" if dy > 0 else "Down"
+                        repeats = abs(dy)
+                elif dx != 0:
+                    key = "Left" if dx < 0 else "Right"
+                    repeats = max(1, min(10, abs(dx)))
+                else:
+                    return (True, "wtype scroll noop (0, 0)")
+                args = ["wtype"]
+                for _ in range(repeats):
+                    args.extend(["-k", key])
+                res = self._run_cmd(args, timeout=0.8)
+                if res.returncode == 0:
+                    return (True, f"wtype scroll fallback ({key} x{repeats})")
+            return (False, f"Scroll failed on {self.backend} (ydotool/wtype unavailable)")
         if self.backend == "x11" and self._which("xdotool"):
             btn = "4" if dy > 0 else "5"
             res = self._run_cmd(["xdotool", "click", "--repeat", str(max(1, abs(dy))), btn], timeout=0.8)
