@@ -11,7 +11,11 @@ fi
 
 "${INSTALL_DIR}/venv/bin/pip" install --upgrade pip
 if [ -f "pyproject.toml" ]; then
-    "${INSTALL_DIR}/venv/bin/pip" install -e .
+    if ! "${INSTALL_DIR}/venv/bin/pip" install -e ".[live,macos]"; then
+        echo "Warning: optional live/macos extras failed to install; falling back to base package."
+        echo "Tip: if sounddevice needs PortAudio, run: brew install portaudio"
+        "${INSTALL_DIR}/venv/bin/pip" install -e .
+    fi
 fi
 
 echo "Running skygravity doctor..."

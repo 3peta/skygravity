@@ -17,7 +17,15 @@ if (!(Test-Path $VenvPath)) {
 
 & "$VenvPath\Scripts\python.exe" -m pip install --upgrade pip
 if (Test-Path "pyproject.toml") {
-    & "$VenvPath\Scripts\python.exe" -m pip install -e .
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    & "$VenvPath\Scripts\python.exe" -m pip install -e ".[live]"
+    $pipExit = $LASTEXITCODE
+    $ErrorActionPreference = $prevPref
+    if ($pipExit -ne 0) {
+        Write-Warning "Optional live extras failed; falling back to base package..."
+        & "$VenvPath\Scripts\python.exe" -m pip install -e .
+    }
 }
 
 Write-Host "Running skygravity doctor..."

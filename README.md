@@ -88,9 +88,17 @@ skygravity bench --suite all
 skygravity bench --suite all --live-x11 --json
 ```
 
-音声・UI 監視セッションの開始：
+音声・UI 監視セッションの開始（全二重マイク会話＋4Hz 画面 JSON 差分プッシュ）：
 ```bash
+# 標準モード（ヘッドホン推奨・バージイン割り込み対応）
 skygravity run
+
+# ノートPC内蔵スピーカー向け（再生中のスピーカー回り込みを抑制）
+skygravity run --half-duplex
+
+# Push-to-Talk モード / 音声なしモード
+skygravity run --ptt
+skygravity run --no-audio
 ```
 
 MCP サーバーモードの起動：

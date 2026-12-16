@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 import shutil
+import signal
 import statistics
 import sys
 import time
@@ -17,12 +18,14 @@ from typing import Any, Sequence
 from skygravity import __version__
 from skygravity.benchmarks import SUITES, run_benchmark_suite
 from skygravity.config import default_config_path, load_config
-from skygravity.core.contracts import ActionMode, BBoxPx
+from skygravity.core.contracts import ActionMode, BBoxPx, LiveEvent
 from skygravity.drivers import LinuxOmarchyDriver, MockOSDriver, create_os_driver
 from skygravity.drivers.mock import _MockWidget
 from skygravity.perception.capture import compute_diff_box
 from skygravity.perception.scene_graph import SceneGraph
 from skygravity.providers.gemini_live import GeminiLiveClient, LiveSessionConfig
+from skygravity.runtime.audio_io import create_audio_backend, detect_audio_backend
+from skygravity.runtime.live_runner import LiveRunnerConfig, LiveSessionRunner
 from skygravity.runtime.mcp_server import SkyGravityMCPServer
 from skygravity.runtime.orchestrator import SkyGravityOrchestrator
 
@@ -159,6 +162,21 @@ def run_doctor(platform: str = "auto") -> dict[str, Any]:
                 "fix": "",
             }
         )
+
+    audio_sys_plat = (
+        "darwin"
+        if selected in {"macos", "darwin"}
+        else ("win32" if selected in {"windows", "win32"} else ("linux" if selected in {"linux", "omarchy", "hyprland", "wayland", "x11"} else None))
+    )
+    audio_diag = detect_audio_backend(sys_platform=audio_sys_plat)
+    checks.append(
+        {
+            "name": "audio_io",
+            "ok": bool(audio_diag["ok"]),
+            "detail": f"backend={audio_diag['backend']}; {audio_diag['detail']}",
+            "fix": str(audio_diag["fix"]),
+        }
+    )
 
     return {
         "ok": all(c["ok"] for c in checks if c["name"] in {"python", "Pillow"}),
@@ -318,7 +336,15 @@ def _mcp_config_snippet() -> dict[str, Any]:
     }
 
 
-async def _run_interactive_live(orch: SkyGravityOrchestrator) -> int:
+async def _run_interactive_live(
+    orch: SkyGravityOrchestrator,
+    *,
+    audio_backend: str = "auto",
+    no_audio: bool = False,
+    half_duplex: bool = False,
+    ptt: bool = False,
+    delta_hz: float = 4.0,
+) -> int:
     api_key = orch.config.gemini_api_key()
     if not api_key:
         print(
@@ -326,6 +352,21 @@ async def _run_interactive_live(orch: SkyGravityOrchestrator) -> int:
             file=sys.stderr,
         )
         return 1
+
+    if orch.confirm_responder is None and sys.stdin.isatty():
+        confirm_lock = asyncio.Lock()
+
+        async def _terminal_confirm(cmd_id: str, summary: str, reason: str) -> bool:
+            _ = cmd_id
+            async with confirm_lock:
+                prompt = f"\n[CONFIRM] {summary} ({reason}) [y/N]: "
+                try:
+                    ans = await asyncio.to_thread(input, prompt)
+                except (EOFError, KeyboardInterrupt):
+                    return False
+                return ans.strip().lower() in {"y", "yes"}
+
+        orch.confirm_responder = _terminal_confirm
 
     live_cfg = LiveSessionConfig(
         model=orch.config.models.live_model,
@@ -336,21 +377,42 @@ async def _run_interactive_live(orch: SkyGravityOrchestrator) -> int:
         api_key=api_key,
         base_url=orch.config.gemini_base_url,
     )
-    orch.live_client = client
-    await client.connect()
+    audio = create_audio_backend("null" if no_audio else audio_backend)
+    runner_cfg = LiveRunnerConfig(
+        delta_hz=delta_hz,
+        half_duplex=half_duplex,
+        push_to_talk=ptt,
+    )
+
+    def _on_event(ev: LiveEvent) -> None:
+        if ev.kind == "transcript_in" and ev.text:
+            print(f"[You] {ev.text}", flush=True)
+        elif ev.kind == "transcript_out" and ev.text:
+            print(f"[SkyGravity] {ev.text}", flush=True)
+        elif ev.kind == "error" and ev.text:
+            print(f"[Error] {ev.text}", file=sys.stderr, flush=True)
+
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, getattr(signal, "SIGTERM", None)):
+        if sig is None:
+            continue
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except (NotImplementedError, RuntimeError, ValueError):
+            pass
+
+    runner = LiveSessionRunner(
+        orch=orch,
+        client=client,
+        audio=audio,
+        cfg=runner_cfg,
+        on_event=_on_event,
+    )
     try:
-        obs, _ = await orch.observe(include_frame=True)
-        await client.send_text_command(
-            "Session started. Observe UI Scene Graph and assist the user.",
-            scene_json=json.dumps({"app": obs.app_name, "window": obs.window_title, "nodes": obs.nodes}, ensure_ascii=False),
-            frame=obs.frame,
-        )
-        async for ev in client.events():
-            await orch.handle_live_event(ev)
-            if ev.kind == "closed":
-                break
-    finally:
-        await client.close()
+        await runner.run(stop_event=stop_event)
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        stop_event.set()
     return 0
 
 
@@ -412,6 +474,16 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=["auto", "macos", "windows", "linux", "mock"],
         help="Target OS driver platform",
     )
+    p_run.add_argument(
+        "--audio-backend",
+        default="auto",
+        choices=["auto", "sounddevice", "subprocess", "null"],
+        help="Physical audio I/O backend",
+    )
+    p_run.add_argument("--no-audio", action="store_true", help="Disable physical mic/speaker audio I/O")
+    p_run.add_argument("--half-duplex", action="store_true", help="Skip mic streaming while speaker is playing")
+    p_run.add_argument("--ptt", action="store_true", help="Enable push-to-talk mode")
+    p_run.add_argument("--delta-hz", type=float, default=4.0, help="Local UI SceneDelta poll rate in Hz")
     p_run.add_argument("--json", action="store_true", help="Output JSON outcomes for --text")
     return parser
 
@@ -549,7 +621,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                     print(f"[{item['status']}] {item['tier_used']} -> {item['detail']}")
             return 0 if all_ok else 1
 
-        return asyncio.run(_run_interactive_live(orch))
+        try:
+            return asyncio.run(
+                _run_interactive_live(
+                    orch,
+                    audio_backend=args.audio_backend,
+                    no_audio=args.no_audio,
+                    half_duplex=args.half_duplex,
+                    ptt=args.ptt,
+                    delta_hz=args.delta_hz,
+                )
+            )
+        except KeyboardInterrupt:
+            return 0
 
     return 2
 

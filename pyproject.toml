@@ -14,9 +14,13 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+audio = [
+    "sounddevice>=0.4.6",
+]
 live = [
     "websockets>=12.0",
     "wsproto>=1.2.0",
+    "sounddevice>=0.4.6",
 ]
 macos = [
     "pyobjc-framework-Cocoa>=10.0; sys_platform == 'darwin'",
