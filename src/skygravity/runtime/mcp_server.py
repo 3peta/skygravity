@@ -16,6 +16,7 @@ from PIL import Image
 
 from skygravity import __version__
 from skygravity.core.contracts import ActionMode, BBoxPx
+from skygravity.perception.page_profiles import sanitize_page_url
 from skygravity.runtime.orchestrator import SkyGravityOrchestrator
 
 _ALLOWED_CAPTURE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png"})
@@ -319,6 +320,11 @@ class SkyGravityMCPServer:
                 "nodes": obs.nodes,
                 "delta": delta.to_wire_dict(),
             }
+            if obs.page_key:
+                payload["page_key"] = obs.page_key
+            sanitized_url = sanitize_page_url(obs.page_url)
+            if sanitized_url:
+                payload["page_url"] = sanitized_url
             extra: list[dict[str, Any]] = []
             if need_frame and obs.frame is not None:
                 img_meta: dict[str, Any] = {

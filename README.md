@@ -121,6 +121,13 @@ MCP サーバーモードの起動：
 skygravity mcp
 ```
 
+ページプロファイルキャッシュ（`PageProfileStore` — セマンティックアンカー学習・自動自己修復・実行戦略最適化・URL クエリ除外のプライバシー保護）の管理：
+```bash
+skygravity profiles list --json
+skygravity profiles inspect "web:example.com/portal/course/*/top"
+skygravity profiles clear --key "web:example.com/portal/course/*/top"
+```
+
 ---
 
 ## 📊 再現ベンチマークスイート (`skygravity bench --suite all --live-x11`)

@@ -260,6 +260,7 @@ class SceneGraph:
         self.nodes: dict[str, SceneNode] = {}
         self.app_name: str = ""
         self.window_title: str = ""
+        self.page_url: str = ""
         self.focused_id: str | None = None
         self.screen_size: tuple[int, int] = (0, 0)
 
@@ -334,6 +335,7 @@ class SceneGraph:
 
         raw_app = next((r.app_name for r in raw_nodes if r.app_name), "")
         raw_win = next((r.window_title for r in raw_nodes if r.window_title), "")
+        raw_page_url = next((r.page_url for r in raw_nodes if r.page_url), "")
         eff_app = app_name or raw_app or self.app_name
         eff_win = window_title or raw_win or self.window_title
 
@@ -383,6 +385,8 @@ class SceneGraph:
                 pid=raw.pid,
                 window_id=raw.window_id,
                 native_handle=raw.native_handle,
+                automation_id=raw.automation_id,
+                page_url=raw.page_url,
             )
             built_nodes.append(node)
 
@@ -408,6 +412,10 @@ class SceneGraph:
         self.nodes = new_nodes
         self.app_name = eff_app
         self.window_title = eff_win
+        if raw_page_url:
+            self.page_url = raw_page_url
+        elif app_switched:
+            self.page_url = ""
         self.focused_id = new_focused_id
 
         added, updated, removed = self._compute_wire_diff(self._last_emitted_wire, new_nodes)
@@ -608,6 +616,7 @@ class SceneGraph:
             focused_id=self.focused_id,
             nodes=[node.to_wire_dict() for node in self.nodes.values()],
             frame=frame,
+            page_url=self.page_url,
         )
 
     def _find_target_id(self, command: Command, nodes: dict[str, SceneNode]) -> str | None:

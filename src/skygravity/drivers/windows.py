@@ -256,7 +256,8 @@ function Get-TargetRootWindow([long]$hwnd) {
   return $fg
 }
 
-function Invoke-ReadTree([long]$hwnd, [int]$maxNodes) {
+function Invoke-ReadTree([long]$hwnd, [int]$maxNodes, [int]$timeBudgetMs = 1600) {
+  $sw = [System.Diagnostics.Stopwatch]::StartNew()
   $fg = Get-TargetRootWindow $hwnd
   if ($fg -eq $null) { $fg = [System.Windows.Automation.AutomationElement]::RootElement }
   $items = New-Object System.Collections.ArrayList
@@ -264,17 +265,25 @@ function Invoke-ReadTree([long]$hwnd, [int]$maxNodes) {
   $stack = New-Object System.Collections.Stack
   $stack.Push(@($fg, 0))
   $visited = 0
+  $truncated = $false
   $maxVisited = [Math]::Max(1500, $maxNodes * 8)
   while ($stack.Count -gt 0 -and $items.Count -lt $maxNodes -and $visited -lt $maxVisited) {
+    if ($sw.ElapsedMilliseconds -ge $timeBudgetMs) {
+      $truncated = $true
+      break
+    }
     $pair = $stack.Pop()
     $el = $pair[0]; $depth = $pair[1]
     if ($el -eq $null -or $depth -gt 24) { continue }
     $visited++
     try {
       $c = $el.Current
+      $ctName = $c.ControlType.ProgrammaticName
+      if ($depth -gt 1 -and [bool]$c.IsOffscreen -and $ctName -ne "ControlType.Document" -and $ctName -ne "ControlType.Pane" -and $ctName -ne "ControlType.Window") {
+        continue
+      }
       $r = $c.BoundingRectangle
       if ($r.Width -gt 0 -and $r.Height -gt 0 -and -not [double]::IsInfinity($r.X) -and -not [double]::IsInfinity($r.Y)) {
-        $ctName = $c.ControlType.ProgrammaticName
         $elName = [string]$c.Name
         $elAid = [string]$c.AutomationId
         $elFocus = [bool]$c.HasKeyboardFocus
@@ -301,13 +310,22 @@ function Invoke-ReadTree([long]$hwnd, [int]$maxNodes) {
         }
       }
       $child = $walker.GetFirstChild($el)
-      $children = @()
-      while ($child -ne $null) { $children += $child; $child = $walker.GetNextSibling($child) }
-      [array]::Reverse($children)
+      $children = New-Object System.Collections.ArrayList
+      while ($child -ne $null) {
+        [void]$children.Add($child)
+        $child = $walker.GetNextSibling($child)
+      }
+      $children.Reverse()
       foreach ($ch in $children) { $stack.Push(@($ch, ($depth + 1))) }
     } catch {}
   }
-  return @{ ok = $true; elements = @($items) }
+  return @{
+    ok = $true
+    elements = @($items)
+    truncated = $truncated
+    elapsed_ms = [int]$sw.ElapsedMilliseconds
+    visited = $visited
+  }
 }
 
 function Find-BestMatch($cand, [int]$tx, [int]$ty) {
@@ -327,28 +345,104 @@ function Find-BestMatch($cand, [int]$tx, [int]$ty) {
   return $best
 }
 
+function Test-BelongsToWindow($el, [long]$hwnd, [int]$rootPid) {
+  if ($el -eq $null) { return $false }
+  $cur = $el
+  $seenPidMatch = $false
+  $hop = 0
+  while ($hop -lt 30 -and $cur -ne $null) {
+    try {
+      $c = $cur.Current
+      $curHwnd = [long]$c.NativeWindowHandle
+      if ($hwnd -gt 0 -and $curHwnd -eq $hwnd) { return $true }
+      if ($rootPid -gt 0 -and [int]$c.ProcessId -eq $rootPid) { $seenPidMatch = $true }
+      $cur = [System.Windows.Automation.TreeWalker]::RawViewWalker.GetParent($cur)
+    } catch {
+      break
+    }
+    $hop++
+  }
+  if ($seenPidMatch -and ($hwnd -le 0 -or $cur -ne $null)) { return $true }
+  return $false
+}
+
 function Invoke-ActBg($req) {
   $hwnd = [long]($req.hwnd)
   $scopeRoot = Get-TargetRootWindow $hwnd
   if ($scopeRoot -eq $null) {
     return @{ ok = $false; detail = "foreground_window_not_found" }
   }
+  $rootPid = 0
+  try { $rootPid = [int]$scopeRoot.Current.ProcessId } catch {}
   $aid = [string]($req.automation_id)
   $nm = [string]($req.name)
   $tx = [int]($req.x)
   $ty = [int]($req.y)
+  $cx = [int]($req.cx)
+  $cy = [int]($req.cy)
   $target = $null
 
-  if ($aid) {
+  # Step 0: O(1) FromPoint(cx, cy) resolution scoped to target window
+  if ($cx -gt 0 -or $cy -gt 0) {
+    try {
+      $ptEl = [System.Windows.Automation.AutomationElement]::FromPoint((New-Object System.Windows.Point($cx, $cy)))
+      if ($ptEl -ne $null -and (Test-BelongsToWindow $ptEl $hwnd $rootPid)) {
+        $target = $ptEl
+      }
+    } catch {}
+  }
+
+  # Step 1: AutomationIdProperty fallback
+  if ($target -eq $null -and $aid) {
     $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, $aid)
     $cand = $scopeRoot.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
     $target = Find-BestMatch $cand $tx $ty
   }
+
+  # Step 2: Exact NameProperty fallback
   if ($target -eq $null -and $nm) {
     $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $nm)
     $cand = $scopeRoot.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
     $target = Find-BestMatch $cand $tx $ty
   }
+
+  # Step 3: Normalized-whitespace fuzzy Name match within 400ms budget
+  if ($target -eq $null -and $nm) {
+    $normTarget = ($nm -replace '\s+', ' ').Trim()
+    if ($normTarget) {
+      $fuzzySw = [System.Diagnostics.Stopwatch]::StartNew()
+      $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+      $stack = New-Object System.Collections.Stack
+      $stack.Push($scopeRoot)
+      $bestFuzzy = $null
+      $bestDist = [double]::PositiveInfinity
+      while ($stack.Count -gt 0 -and $fuzzySw.ElapsedMilliseconds -lt 400) {
+        $el = $stack.Pop()
+        if ($el -eq $null) { continue }
+        try {
+          $elNorm = ([string]$el.Current.Name -replace '\s+', ' ').Trim()
+          if ($elNorm -and ($elNorm -eq $normTarget -or $elNorm.Contains($normTarget) -or $normTarget.Contains($elNorm))) {
+            $r = $el.Current.BoundingRectangle
+            $dist = if (-not [double]::IsInfinity($r.X) -and -not [double]::IsInfinity($r.Y)) { [Math]::Abs($r.X - $tx) + [Math]::Abs($r.Y - $ty) } else { 1000000.0 }
+            if ($dist -lt $bestDist) {
+              $bestDist = $dist
+              $bestFuzzy = $el
+            }
+          }
+          $child = $walker.GetFirstChild($el)
+          $children = New-Object System.Collections.ArrayList
+          while ($child -ne $null) {
+            [void]$children.Add($child)
+            $child = $walker.GetNextSibling($child)
+          }
+          $children.Reverse()
+          foreach ($ch in $children) { $stack.Push($ch) }
+        } catch {}
+      }
+      $target = $bestFuzzy
+    }
+  }
+
   if ($target -eq $null) {
     return @{ ok = $false; detail = "element_not_found_in_foreground_window" }
   }
@@ -358,33 +452,51 @@ function Invoke-ActBg($req) {
     $target.SetFocus()
     return @{ ok = $true; detail = "focused" }
   } elseif ($act -eq "set_value" -or $act -eq "append_value") {
-    $vp = $null
-    if ($target.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
-      $nextVal = [string]($req.text)
-      if ($act -eq "append_value") {
-        $curVal = ""
-        try { if ($vp.Current.Value -ne $null) { $curVal = [string]$vp.Current.Value } } catch {}
-        $nextVal = $curVal + $nextVal
+    $cur = $target
+    for ($up = 0; $up -le 2 -and $cur -ne $null; $up++) {
+      $vp = $null
+      if ($cur.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
+        $nextVal = [string]($req.text)
+        if ($act -eq "append_value") {
+          $curVal = ""
+          try { if ($vp.Current.Value -ne $null) { $curVal = [string]$vp.Current.Value } } catch {}
+          $nextVal = $curVal + $nextVal
+        }
+        $vp.SetValue($nextVal)
+        return @{ ok = $true; detail = $(if ($act -eq "append_value") { "value_appended" } else { "value_set" }) }
       }
-      $vp.SetValue($nextVal)
-      return @{ ok = $true; detail = $(if ($act -eq "append_value") { "value_appended" } else { "value_set" }) }
+      try { $cur = [System.Windows.Automation.TreeWalker]::RawViewWalker.GetParent($cur) } catch { break }
     }
     return @{ ok = $false; detail = "ValuePattern_unsupported" }
   } else {
-    $ip = $null
-    if ($target.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$ip)) {
-      $ip.Invoke()
-      return @{ ok = $true; detail = "invoked" }
-    }
-    $tp = $null
-    if ($target.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$tp)) {
-      $tp.Toggle()
-      return @{ ok = $true; detail = "toggled" }
-    }
-    $sp = $null
-    if ($target.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$sp)) {
-      $sp.Select()
-      return @{ ok = $true; detail = "selected" }
+    $cur = $target
+    for ($up = 0; $up -le 3 -and $cur -ne $null; $up++) {
+      $ip = $null
+      if ($cur.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$ip)) {
+        $ip.Invoke()
+        return @{ ok = $true; detail = "invoked" }
+      }
+      $tp = $null
+      if ($cur.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$tp)) {
+        $tp.Toggle()
+        return @{ ok = $true; detail = "toggled" }
+      }
+      $sp = $null
+      if ($cur.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$sp)) {
+        $sp.Select()
+        return @{ ok = $true; detail = "selected" }
+      }
+      $ep = $null
+      if ($cur.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$ep)) {
+        if ($ep.Current.ExpandCollapseState -eq [System.Windows.Automation.ExpandCollapseState]::Collapsed) {
+          $ep.Expand()
+          return @{ ok = $true; detail = "expanded" }
+        } else {
+          $ep.Collapse()
+          return @{ ok = $true; detail = "collapsed" }
+        }
+      }
+      try { $cur = [System.Windows.Automation.TreeWalker]::RawViewWalker.GetParent($cur) } catch { break }
     }
     return @{ ok = $false; detail = "InvokePattern_unsupported" }
   }
@@ -403,7 +515,11 @@ while ($true) {
     if ($op -eq "read_tree") {
       $maxN = [int]($req.max_nodes)
       if ($maxN -le 0) { $maxN = 250 }
-      $resp = Invoke-ReadTree ([long]($req.hwnd)) $maxN
+      $budgetMs = 1600
+      if ($null -ne $req.time_budget_ms -and [int]($req.time_budget_ms) -gt 0) {
+        $budgetMs = [int]($req.time_budget_ms)
+      }
+      $resp = Invoke-ReadTree ([long]($req.hwnd)) $maxN $budgetMs
     } elseif ($op -eq "act_bg") {
       $resp = Invoke-ActBg $req
     } elseif ($op -eq "ping") {
@@ -594,7 +710,7 @@ class WindowsDriver:
     def __init__(
         self,
         ps_runner: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
-        ps_timeout_s: float = 2.0,
+        ps_timeout_s: float = 3.0,
         deadband_px: float = 14.0,
         esc_window_s: float = 1.0,
         image_grabber: Callable[[tuple[int, int, int, int] | None], Image.Image] | None = None,
@@ -626,6 +742,7 @@ class WindowsDriver:
         self._uia_last_ms: float = 0.0
         self._uia_last_node_count: int = 0
         self._uia_last_error: str = ""
+        self._uia_last_truncated: bool = False
 
         self._user32 = None
         self._gdi32 = None
@@ -664,6 +781,7 @@ class WindowsDriver:
             "last_op": self._uia_last_op,
             "last_ms": round(self._uia_last_ms, 2),
             "last_node_count": self._uia_last_node_count,
+            "last_truncated": self._uia_last_truncated,
             "last_error": self._uia_last_error,
         }
 
@@ -830,10 +948,16 @@ class WindowsDriver:
 
         t0 = time.perf_counter()
         self._uia_last_op = "read_ax_tree"
+        self._uia_last_truncated = False
         if self._uia_worker is not None:
             try:
                 resp = self._uia_worker.request(
-                    {"op": "read_tree", "hwnd": hwnd, "max_nodes": max(1, int(max_nodes))},
+                    {
+                        "op": "read_tree",
+                        "hwnd": hwnd,
+                        "max_nodes": max(1, int(max_nodes)),
+                        "time_budget_ms": max(400, int(self._ps_timeout_s * 650)),
+                    },
                     timeout_s=self._ps_timeout_s,
                 )
                 self._uia_last_ms = (time.perf_counter() - t0) * 1000.0
@@ -841,6 +965,7 @@ class WindowsDriver:
                     self._uia_last_error = str(resp.get("detail") or "worker_error")
                     self._uia_last_node_count = 0
                     return []
+                self._uia_last_truncated = bool(resp.get("truncated", False))
                 nodes = self.parse_uia_json(
                     json.dumps(resp.get("elements") or [], ensure_ascii=False),
                     window_id=win_id,
@@ -969,9 +1094,10 @@ class WindowsDriver:
             if ok_win:
                 return (True, msg_win)
 
-        auto_id = str(node.native_handle or "")
+        auto_id = str(node.native_handle or node.automation_id or "")
         name = node.label or ""
         bx = node.bbox_px
+        cx, cy = bx.center
         if verb == "focus":
             action = "focus"
         elif verb == "fill":
@@ -1006,6 +1132,8 @@ class WindowsDriver:
                         "name": name,
                         "x": int(bx.x),
                         "y": int(bx.y),
+                        "cx": int(cx),
+                        "cy": int(cy),
                         "text": command.text or "",
                     },
                     timeout_s=self._ps_timeout_s,

@@ -306,6 +306,8 @@ class SkyGravityConfig:
     require_confirmations: bool = True
     background_keyboard_fallback: bool = True
     exclude_apps: tuple[str, ...] = DEFAULT_EXCLUDE_APPS
+    enable_page_cache: bool = True
+    page_cache_path: str = ""
     models: ModelRoutingConfig = field(default_factory=ModelRoutingConfig)
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
     endpoints: EndpointsConfig = field(default_factory=EndpointsConfig)
@@ -454,6 +456,10 @@ def load_config(path: str | Path | None = None, env: Mapping[str, str] | None = 
                 cfg.background_keyboard_fallback = bool(data["background_keyboard_fallback"])
             if "exclude_apps" in data:
                 cfg.exclude_apps = tuple(str(x) for x in data["exclude_apps"])
+            if "enable_page_cache" in data:
+                cfg.enable_page_cache = bool(data["enable_page_cache"])
+            if "page_cache_path" in data:
+                cfg.page_cache_path = str(data["page_cache_path"] or "")
             if "gemini_base_url" in data:
                 cfg.gemini_base_url = str(data["gemini_base_url"])
 
@@ -534,6 +540,14 @@ def load_config(path: str | Path | None = None, env: Mapping[str, str] | None = 
         apps = [a.strip() for a in env_exclude.split(",") if a.strip()]
         if apps:
             cfg.exclude_apps = tuple(apps)
+
+    env_page_cache = environ.get("SKYGRAVITY_PAGE_CACHE")
+    if env_page_cache is not None and env_page_cache.strip():
+        cfg.enable_page_cache = env_page_cache.strip().lower() not in {"0", "false", "no", "off"}
+
+    env_page_cache_path = environ.get("SKYGRAVITY_PAGE_CACHE_PATH")
+    if env_page_cache_path is not None and env_page_cache_path.strip():
+        cfg.page_cache_path = env_page_cache_path.strip()
 
     if cfg.default_mode not in ActionMode.ALL:
         cfg.default_mode = "background"

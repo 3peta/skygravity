@@ -29,6 +29,7 @@ from skygravity.drivers import (
 )
 from skygravity.drivers.mock import _MockWidget
 from skygravity.perception.capture import compute_diff_box
+from skygravity.perception.page_profiles import PageProfileStore
 from skygravity.perception.scene_graph import SceneGraph
 from skygravity.providers.factory import create_live_client
 from skygravity.providers.gemini_live import LiveSessionConfig
@@ -609,6 +610,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--ptt", action="store_true", help="Enable push-to-talk mode")
     p_run.add_argument("--delta-hz", type=float, default=4.0, help="Local UI SceneDelta poll rate in Hz")
     p_run.add_argument("--json", action="store_true", help="Output JSON outcomes for --text or --goal")
+
+    p_prof = sub.add_parser("profiles", help="List, inspect, or clear cached Per-Page Profiles")
+    p_prof.add_argument(
+        "action",
+        choices=["list", "inspect", "clear"],
+        help="Profile action (list, inspect, clear)",
+    )
+    p_prof.add_argument("page_key", nargs="?", default="", help="Target page_key for inspect")
+    p_prof.add_argument("--key", default="", help="Target page_key for clear or inspect")
+    p_prof.add_argument("--cache-path", default="", help="Optional path to page_profiles.json")
+    p_prof.add_argument("--json", action="store_true", help="Output JSON")
     return parser
 
 
@@ -774,6 +786,96 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             )
         except KeyboardInterrupt:
+            return 0
+
+    if args.subcommand == "profiles":
+        cfg = load_config()
+        cache_path = (args.cache_path or "").strip() or (cfg.page_cache_path or None)
+        store = PageProfileStore(path=cache_path, enabled=cfg.enable_page_cache)
+        target_key = (args.key or args.page_key or "").strip()
+
+        if args.action == "list":
+            items = store.list_profiles()
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "ok": True,
+                            "enabled": store.enabled,
+                            "path": str(store.path),
+                            "count": len(items),
+                            "profiles": items,
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+            else:
+                print(f"SkyGravity Page Profiles ({len(items)}) — {store.path}")
+                for item in items:
+                    print(
+                        f"  - {item['page_key']} | mode={item['preferred_mode'] or 'auto'} "
+                        f"| anchors={item['anchor_count']} | visits={item['visit_count']}"
+                    )
+            return 0
+
+        if args.action == "inspect":
+            if not target_key:
+                err_payload = {"ok": False, "error": "page_key is required for inspect"}
+                if args.json:
+                    print(json.dumps(err_payload, ensure_ascii=False, indent=2))
+                else:
+                    print("Error: page_key is required for inspect", file=sys.stderr)
+                return 2
+            prof = store.get(target_key)
+            if prof is None:
+                err_payload = {"ok": False, "error": f"Profile not found: {target_key}"}
+                if args.json:
+                    print(json.dumps(err_payload, ensure_ascii=False, indent=2))
+                else:
+                    print(f"Profile not found: {target_key}", file=sys.stderr)
+                return 1
+            if args.json:
+                print(
+                    json.dumps(
+                        {"ok": True, "profile": prof.to_dict()},
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+            else:
+                print(json.dumps(prof.to_dict(), ensure_ascii=False, indent=2))
+            return 0
+
+        if args.action == "clear":
+            if target_key:
+                deleted = store.delete(target_key)
+                if args.json:
+                    print(
+                        json.dumps(
+                            {
+                                "ok": True,
+                                "deleted": deleted,
+                                "page_key": target_key,
+                            },
+                            ensure_ascii=False,
+                            indent=2,
+                        )
+                    )
+                else:
+                    print(f"{'Deleted' if deleted else 'Not found'}: {target_key}")
+                return 0
+            cleared = store.clear()
+            if args.json:
+                print(
+                    json.dumps(
+                        {"ok": True, "cleared": cleared},
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+            else:
+                print(f"Cleared {cleared} cached page profile(s).")
             return 0
 
     return 2

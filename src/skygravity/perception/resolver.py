@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import hashlib
+import inspect
 import re
 import time
 from dataclasses import dataclass
@@ -17,6 +18,7 @@ from skygravity.core.contracts import (
     SceneNode,
     clean_ui_text,
 )
+from skygravity.perception.page_profiles import PageProfileStore, normalize_page_key
 from skygravity.perception.scene_graph import SceneGraph, classify_node_risk
 
 _ORDINAL_PATTERNS: list[tuple[re.Pattern[str], int]] = [
@@ -199,17 +201,19 @@ def _score_node(
 
 
 class TargetResolver:
-    """3-tier target resolver: SceneGraph exact/fuzzy -> Decision API choice -> Vision grounder."""
+    """3-tier target resolver: SceneGraph/PageCache -> Decision API choice -> Vision grounder."""
 
     def __init__(
         self,
         scene_graph: SceneGraph,
         decider: Any = None,
         grounder: Any = None,
+        page_profiles: PageProfileStore | None = None,
     ) -> None:
         self.scene_graph = scene_graph
         self.decider = decider
         self.grounder = grounder
+        self.page_profiles = page_profiles
 
     @staticmethod
     def _latency_ms(start_perf: float) -> float:
@@ -243,6 +247,30 @@ class TargetResolver:
         if not clean_query:
             return None
 
+        page_key = normalize_page_key(
+            self.scene_graph.page_url,
+            self.scene_graph.app_name,
+            self.scene_graph.window_title,
+        )
+
+        # Tier 1a.5: Page Profile Anchor Cache (0 ms / 0 tokens)
+        if self.page_profiles is not None and page_key:
+            cached_node = self.page_profiles.lookup_anchor(
+                page_key,
+                clean_query,
+                self.scene_graph.nodes,
+            )
+            if cached_node is not None:
+                cx, cy = cached_node.bbox_px.center
+                return ResolvedTarget(
+                    node=cached_node,
+                    x=cx,
+                    y=cy,
+                    label=cached_node.label,
+                    via="page_profile_cache",
+                    latency_ms=self._latency_ms(t0),
+                )
+
         # Tier 1b: Local fuzzy + role + ordinal matching
         core_q, ordinal, role_hint = _parse_query_hints(clean_query)
         full_q = clean_query.lower()
@@ -266,6 +294,8 @@ class TargetResolver:
                 elif 0 <= ordinal < len(ordered):
                     picked = ordered[ordinal]
                 if picked is not None:
+                    if self.page_profiles is not None and page_key:
+                        self.page_profiles.record_anchor(page_key, clean_query, picked)
                     cx, cy = picked.bbox_px.center
                     return ResolvedTarget(
                         node=picked,
@@ -279,6 +309,8 @@ class TargetResolver:
                 scored.sort(key=lambda item: item[0], reverse=True)
                 best_score, best_node = scored[0]
                 if best_score >= 0.65:
+                    if self.page_profiles is not None and page_key:
+                        self.page_profiles.record_anchor(page_key, clean_query, best_node)
                     cx, cy = best_node.bbox_px.center
                     return ResolvedTarget(
                         node=best_node,
@@ -289,56 +321,80 @@ class TargetResolver:
                         latency_ms=self._latency_ms(t0),
                     )
 
-        # Tier 2: Decider choice over numbered visible nodes
+        # Tier 2: Decider choice over numbered visible nodes with meaningful text
         if self.decider is not None and self.scene_graph.nodes:
-            candidates = list(self.scene_graph.nodes.values())[:40]
-            options = [
-                f"{idx}: [{node.id}] ({node.role}) {node.label or node.value or '<unlabeled>'}"
-                for idx, node in enumerate(candidates, 1)
-            ]
-            question = DecisionQuestion(
-                name="pick",
-                kind="choice",
-                prompt=f"Select the UI element that best matches query {clean_query!r}.",
-                options=options,
-            )
-            raw_answer = await self.decider.decide([question])
-            answer: DecisionAnswer | None = None
-            if isinstance(raw_answer, DecisionAnswer):
-                answer = raw_answer
-            elif isinstance(raw_answer, (list, tuple)) and raw_answer:
-                first = raw_answer[0]
-                if isinstance(first, DecisionAnswer):
-                    answer = first
+            candidates = [
+                node
+                for node in self.scene_graph.nodes.values()
+                if bool(clean_ui_text(node.label) or clean_ui_text(node.value) or clean_ui_text(node.help_text))
+            ][:40]
+            if candidates:
+                none_option = "0: NONE (no visible element matches)"
+                candidate_options = [
+                    f"{idx}: [{node.id}] ({node.role}) {clean_ui_text(node.label) or clean_ui_text(node.value) or clean_ui_text(node.help_text)}"
+                    for idx, node in enumerate(candidates, 1)
+                ]
+                options = [none_option, *candidate_options]
+                question = DecisionQuestion(
+                    name="pick",
+                    kind="choice",
+                    prompt=(
+                        f"Select the UI element that best matches query {clean_query!r}, "
+                        "or choose '0: NONE (no visible element matches)' if none clearly match."
+                    ),
+                    options=options,
+                )
+                maybe_answer = self.decider.decide([question])
+                raw_answer = await maybe_answer if inspect.isawaitable(maybe_answer) else maybe_answer
+                answer: DecisionAnswer | None = None
+                if isinstance(raw_answer, DecisionAnswer):
+                    answer = raw_answer
+                elif isinstance(raw_answer, (list, tuple)) and raw_answer:
+                    first = raw_answer[0]
+                    if isinstance(first, DecisionAnswer):
+                        answer = first
 
-            if answer is not None and answer.choice:
-                choice_str = str(answer.choice).strip()
-                chosen: SceneNode | None = None
-                for node in candidates:
-                    if f"[{node.id}]" in choice_str or choice_str == node.id:
-                        chosen = node
-                        break
-                if chosen is None:
-                    for opt, node in zip(options, candidates):
-                        if choice_str == opt:
-                            chosen = node
-                            break
-                if chosen is None:
-                    m_num = re.match(r"^\s*(\d+)(?:\s*:.*)?$", choice_str)
-                    if m_num:
-                        idx = int(m_num.group(1)) - 1
-                        if 0 <= idx < len(candidates):
-                            chosen = candidates[idx]
-                if chosen is not None:
-                    cx, cy = chosen.bbox_px.center
-                    return ResolvedTarget(
-                        node=chosen,
-                        x=cx,
-                        y=cy,
-                        label=chosen.label,
-                        via="decider_choice",
-                        latency_ms=self._latency_ms(t0),
+                if answer is not None and answer.choice:
+                    choice_str = str(answer.choice).strip()
+                    choice_upper = choice_str.upper()
+                    is_none_choice = (
+                        choice_str.startswith("0")
+                        or "NONE" in choice_upper
                     )
+                    prob = float(answer.probability)
+                    low_confidence = (
+                        prob < 0.55
+                        or (answer.via == "offline_heuristic" and prob < 0.65)
+                    )
+                    if not is_none_choice and not low_confidence:
+                        chosen: SceneNode | None = None
+                        for node in candidates:
+                            if f"[{node.id}]" in choice_str or choice_str == node.id:
+                                chosen = node
+                                break
+                        if chosen is None:
+                            for opt, node in zip(candidate_options, candidates):
+                                if choice_str == opt:
+                                    chosen = node
+                                    break
+                        if chosen is None:
+                            m_num = re.match(r"^\s*(\d+)(?:\s*:.*)?$", choice_str)
+                            if m_num:
+                                idx = int(m_num.group(1)) - 1
+                                if 0 <= idx < len(candidates):
+                                    chosen = candidates[idx]
+                        if chosen is not None:
+                            if self.page_profiles is not None and page_key:
+                                self.page_profiles.record_anchor(page_key, clean_query, chosen)
+                            cx, cy = chosen.bbox_px.center
+                            return ResolvedTarget(
+                                node=chosen,
+                                x=cx,
+                                y=cy,
+                                label=chosen.label,
+                                via="decider_choice",
+                                latency_ms=self._latency_ms(t0),
+                            )
 
         # Tier 3: Vision grounder fallback
         if self.grounder is not None and frame is not None:

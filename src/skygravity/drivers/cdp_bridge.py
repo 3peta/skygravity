@@ -73,6 +73,8 @@ _CDP_ROLE_MAP: dict[str, str] = {
 _DOM_EXTRACT_JS = r"""
 (() => {
   const maxNodes = __MAX_NODES__;
+  const rootSelector = __ROOT_SELECTOR__;
+  const excludeSelectors = __EXCLUDE_SELECTORS__;
   const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
   const vh = window.innerHeight || document.documentElement.clientHeight || 720;
   const chromeTop = Math.max(0, (window.outerHeight || vh) - vh);
@@ -102,9 +104,18 @@ _DOM_EXTRACT_JS = r"""
     'canvas'
   ].join(',');
 
+  let scopeRoot = document;
+  if (rootSelector) {
+    try {
+      scopeRoot = document.querySelector(rootSelector) || document;
+    } catch (_) {
+      scopeRoot = document;
+    }
+  }
+
   const seen = new Set();
   const usedRefs = new Set();
-  const els = document.querySelectorAll(selector);
+  const els = scopeRoot.querySelectorAll(selector);
   const nodes = [];
   const active = document.activeElement;
 
@@ -112,6 +123,17 @@ _DOM_EXTRACT_JS = r"""
     const el = els[i];
     if (seen.has(el)) continue;
     seen.add(el);
+    if (Array.isArray(excludeSelectors) && excludeSelectors.length > 0) {
+      let excluded = false;
+      for (let k = 0; k < excludeSelectors.length; k++) {
+        const exSel = excludeSelectors[k];
+        if (!exSel) continue;
+        try {
+          if (el.closest(exSel)) { excluded = true; break; }
+        } catch (_) {}
+      }
+      if (excluded) continue;
+    }
     const r = el.getBoundingClientRect();
     if (!r || r.width < 2 || r.height < 2) continue;
     if (r.bottom < 0 || r.right < 0 || r.top > vh || r.left > vw) continue;
@@ -474,6 +496,23 @@ class CDPBrowserBridge:
         self._cached_at: float | None = None
         self.last_ws_url: str = ""
         self.last_error: str = ""
+        self._root_selector: str = ""
+        self._exclude_selectors: tuple[str, ...] = ()
+        self._scope_resolver: Callable[[str], tuple[str, Sequence[str]]] | None = None
+
+    def set_page_scope(
+        self,
+        root_selector: str = "",
+        exclude_selectors: Sequence[str] = (),
+    ) -> None:
+        self._root_selector = str(root_selector or "").strip()
+        self._exclude_selectors = tuple(str(s).strip() for s in exclude_selectors if str(s).strip())
+
+    def set_scope_resolver(
+        self,
+        resolver: Callable[[str], tuple[str, Sequence[str]]] | None,
+    ) -> None:
+        self._scope_resolver = resolver
 
     @property
     def enabled(self) -> bool:
@@ -583,6 +622,8 @@ class CDPBrowserBridge:
         *,
         active_window: Mapping[str, Any],
         max_nodes: int = 200,
+        root_selector: str | None = None,
+        exclude_selectors: Sequence[str] | None = None,
     ) -> list[RawAXNode]:
         """Extract visible DOM nodes from the active Chromium tab as RawAXNodes."""
         app_name = str(active_window.get("app_name") or "")
@@ -601,7 +642,27 @@ class CDPBrowserBridge:
             return []
         self.last_ws_url = ws_url
 
-        expr = _DOM_EXTRACT_JS.replace("__MAX_NODES__", str(max(1, int(max_nodes))))
+        eff_root = self._root_selector if root_selector is None else str(root_selector or "").strip()
+        eff_excludes = (
+            list(self._exclude_selectors)
+            if exclude_selectors is None
+            else [str(s).strip() for s in exclude_selectors if str(s).strip()]
+        )
+        if not eff_root and not eff_excludes and self._scope_resolver is not None:
+            target_url = str(target.get("url") or "")
+            if target_url:
+                try:
+                    res_root, res_excludes = self._scope_resolver(target_url)
+                    eff_root = str(res_root or "").strip()
+                    eff_excludes = [str(s).strip() for s in res_excludes if str(s).strip()]
+                except Exception:
+                    pass
+
+        expr = (
+            _DOM_EXTRACT_JS.replace("__MAX_NODES__", str(max(1, int(max_nodes))))
+            .replace("__ROOT_SELECTOR__", json.dumps(eff_root))
+            .replace("__EXCLUDE_SELECTORS__", json.dumps(eff_excludes))
+        )
         try:
             data = self._eval_js(ws_url, expr, max(0.8, self.timeout_s * 3.0))
         except Exception as exc:
@@ -629,6 +690,7 @@ class CDPBrowserBridge:
         win_id = str(active_window.get("window_id") or target.get("id") or "cdp_tab")
         pid = int(active_window.get("pid") or 0)
         page_title = clean_ui_text(str(data.get("title") or win_title))
+        page_url = str(data.get("url") or "")
 
         out: list[RawAXNode] = []
         for idx, item in enumerate(raw_items[:max_nodes]):
@@ -671,6 +733,7 @@ class CDPBrowserBridge:
                         automation_id=aid,
                         raw_role=raw_role,
                     ),
+                    page_url=page_url,
                 )
             )
         return out

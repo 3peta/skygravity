@@ -7,6 +7,13 @@ from .capture import (
     crop_frame,
     hamming_distance,
 )
+from .page_profiles import (
+    PageAnchor,
+    PageProfile,
+    PageProfileStore,
+    normalize_page_key,
+    sanitize_page_url,
+)
 from .resolver import (
     PIDQueryLimiter,
     ResolvedTarget,
@@ -24,6 +31,9 @@ __all__ = [
     "CANONICAL_ROLES",
     "FrameRingBuffer",
     "PIDQueryLimiter",
+    "PageAnchor",
+    "PageProfile",
+    "PageProfileStore",
     "ResolvedTarget",
     "SceneGraph",
     "TargetResolver",
@@ -34,4 +44,6 @@ __all__ = [
     "crop_frame",
     "hamming_distance",
     "make_stable_node_id",
+    "normalize_page_key",
+    "sanitize_page_url",
 ]

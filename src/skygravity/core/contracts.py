@@ -88,6 +88,7 @@ class RawAXNode:
     app_name: str = ""
     pid: int = 0
     native_handle: Any = None
+    page_url: str = ""
 
 
 @dataclass(slots=True)
@@ -113,6 +114,8 @@ class SceneNode:
     pid: int = 0
     window_id: str = ""
     native_handle: Any = field(default=None, repr=False)
+    automation_id: str = ""
+    page_url: str = ""
 
     def to_wire_dict(self) -> dict[str, Any]:
         """Compact JSON representation sent to Gemini Live / MCP clients."""
@@ -220,6 +223,8 @@ class Observation:
     focused_id: str | None = None
     nodes: list[dict[str, Any]] = field(default_factory=list)
     frame: Frame | None = None
+    page_url: str = ""
+    page_key: str = ""
 
 
 class ActionMode:

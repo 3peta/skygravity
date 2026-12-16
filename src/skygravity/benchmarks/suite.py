@@ -483,6 +483,7 @@ class _LiveX11TkDriver:
     """Real X11 OSDriver bridging `LinuxOmarchyDriver` (`ImageGrab.grab(xdisplay=...)` + `xdotool`) with live `tkinter` widgets."""
 
     platform_name: str = "linux"
+    _is_benchmark_driver: bool = True
 
     def __init__(self, display: str, width: int = 1280, height: int = 720) -> None:
         assert tk is not None
