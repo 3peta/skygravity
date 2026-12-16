@@ -491,8 +491,12 @@ class LinuxOmarchyDriver:
             if region is not None
             else None
         )
+        xdisp = self._env.get("DISPLAY") or None
         try:
-            return ImageGrab.grab(bbox=bbox).convert("RGB")
+            try:
+                return ImageGrab.grab(bbox=bbox, xdisplay=xdisp).convert("RGB")
+            except TypeError:
+                return ImageGrab.grab(bbox=bbox).convert("RGB")
         except Exception:
             return None
 
