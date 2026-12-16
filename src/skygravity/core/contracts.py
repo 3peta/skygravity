@@ -88,6 +88,7 @@ class RawAXNode:
     app_name: str = ""
     pid: int = 0
     native_handle: Any = None
+    page_url: str = ""
 
 
 @dataclass(slots=True)
@@ -113,6 +114,8 @@ class SceneNode:
     pid: int = 0
     window_id: str = ""
     native_handle: Any = field(default=None, repr=False)
+    automation_id: str = ""
+    page_url: str = ""
 
     def to_wire_dict(self) -> dict[str, Any]:
         """Compact JSON representation sent to Gemini Live / MCP clients."""
@@ -220,6 +223,8 @@ class Observation:
     focused_id: str | None = None
     nodes: list[dict[str, Any]] = field(default_factory=list)
     frame: Frame | None = None
+    page_url: str = ""
+    page_key: str = ""
 
 
 class ActionMode:
@@ -239,10 +244,39 @@ class SessionState:
     TERMINATED = "terminated"
 
 
+_ADDRESS_BAR_LABEL_MARKERS: tuple[str, ...] = (
+    "アドレス検索バー",
+    "アドレスバー",
+    "検索または url",
+    "url または検索",
+    "address and search bar",
+    "search or enter web address",
+    "search or enter address",
+    "search with google or enter address",
+    "address bar",
+    "omnibox",
+)
+
+_ADDRESS_BAR_AUTOMATION_IDS: frozenset[str] = frozenset(
+    {"view_1012", "addresseditbox", "urlbar-input", "omnibox"}
+)
+
+
+def is_browser_address_bar(label: str, automation_id: str = "") -> bool:
+    """Return True if UI metadata identifies a browser address/omnibox input."""
+    lbl = clean_ui_text(label).lower()
+    aid = clean_ui_text(automation_id).lower()
+    if aid and aid in _ADDRESS_BAR_AUTOMATION_IDS:
+        return True
+    if lbl:
+        return any(marker in lbl for marker in _ADDRESS_BAR_LABEL_MARKERS)
+    return False
+
+
 DRAW_VERBS = frozenset({"circle", "box", "label", "arrow", "step", "clear"})
 PREP_OR_READONLY_VERBS = DRAW_VERBS | frozenset({"focus", "move", "wait", "say"})
 POINTER_VERBS = frozenset({"click", "double", "move", "scroll"})
-MUTATING_VERBS = frozenset({"click", "double", "scroll", "type", "fill", "press", "open_app", "cli_bypass"})
+MUTATING_VERBS = frozenset({"click", "double", "scroll", "type", "fill", "press", "open_app", "navigate", "cli_bypass"})
 
 
 @dataclass(slots=True)
@@ -281,6 +315,8 @@ class ActionEnvelope:
     mode: str = ActionMode.BACKGROUND
     expected_dhash: int | None = None
     expected_effect: str = ""
+    expected_app: str = ""
+    expected_window: str = ""
 
 
 @dataclass(slots=True)

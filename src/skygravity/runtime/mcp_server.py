@@ -16,6 +16,7 @@ from PIL import Image
 
 from skygravity import __version__
 from skygravity.core.contracts import ActionMode, BBoxPx
+from skygravity.perception.page_profiles import sanitize_page_url
 from skygravity.runtime.orchestrator import SkyGravityOrchestrator
 
 _ALLOWED_CAPTURE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png"})
@@ -121,6 +122,20 @@ MCP_TOOLS: tuple[dict[str, Any], ...] = (
                     "description": "Legacy opt-in: also embed data_b64 inside the JSON text payload.",
                     "default": False,
                 },
+                "interactive_only": {
+                    "type": "boolean",
+                    "description": "When true, return only editable, focused, or interactive nodes to reduce payload size.",
+                    "default": False,
+                },
+                "filter_text": {
+                    "type": "string",
+                    "description": "Optional case-insensitive substring filter against node label, value, dialog, id, or role.",
+                },
+                "max_nodes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional positive cap on returned nodes (prioritizing focused and interactive nodes).",
+                },
             },
         },
     },
@@ -157,6 +172,14 @@ MCP_TOOLS: tuple[dict[str, Any], ...] = (
                     "type": "string",
                     "enum": ["dry_run", "guide", "background", "drive"],
                     "description": "Execution mode override.",
+                },
+                "expected_app": {
+                    "type": "string",
+                    "description": "Optional expected foreground app substring; aborts with focus_mismatch if focus moved elsewhere.",
+                },
+                "expected_window": {
+                    "type": "string",
+                    "description": "Optional expected foreground window title substring; aborts with focus_mismatch if focus moved elsewhere.",
                 },
             },
             "required": ["lines"],
@@ -302,11 +325,73 @@ class SkyGravityMCPServer:
                     parsed_region = None
 
             need_frame = include_image or inline_image_b64 or (validated_save_path is not None)
+            interactive_only = bool(args.get("interactive_only", False))
+            filter_text = str(args.get("filter_text") or "").strip().lower()
+            raw_max_nodes = args.get("max_nodes")
+            max_nodes_cap: int | None = None
+            if raw_max_nodes is not None:
+                try:
+                    parsed_cap = int(raw_max_nodes)
+                    if parsed_cap > 0:
+                        max_nodes_cap = parsed_cap
+                except (TypeError, ValueError):
+                    max_nodes_cap = None
+
             obs, delta = await self.orchestrator.observe(
                 include_frame=need_frame,
                 region=parsed_region,
                 node_id=node_id_arg,
             )
+
+            interactive_roles = frozenset(
+                {
+                    "button",
+                    "link",
+                    "textbox",
+                    "searchbox",
+                    "checkbox",
+                    "combobox",
+                    "menuitem",
+                    "tab",
+                    "radio",
+                    "slider",
+                }
+            )
+
+            def _is_interactive(n: dict[str, Any]) -> bool:
+                return bool(
+                    n.get("editable") is True
+                    or n.get("focused") is True
+                    or n.get("role") in interactive_roles
+                )
+
+            filtered_nodes = list(obs.nodes)
+            if interactive_only:
+                filtered_nodes = [n for n in filtered_nodes if _is_interactive(n)]
+            if filter_text:
+                filtered_nodes = [
+                    n
+                    for n in filtered_nodes
+                    if any(
+                        filter_text in str(n.get(field) or "").lower()
+                        for field in ("label", "value", "dialog", "id", "role")
+                    )
+                ]
+            if max_nodes_cap is not None and len(filtered_nodes) > max_nodes_cap:
+                ranked = sorted(
+                    enumerate(filtered_nodes),
+                    key=lambda item: (
+                        0
+                        if item[1].get("focused") is True
+                        else (1 if _is_interactive(item[1]) else 2),
+                        item[0],
+                    ),
+                )
+                kept_indices = {idx for idx, _ in ranked[:max_nodes_cap]}
+                filtered_nodes = [
+                    n for idx, n in enumerate(filtered_nodes) if idx in kept_indices
+                ]
+
             payload: dict[str, Any] = {
                 "ok": True,
                 "scene_revision": obs.scene_revision,
@@ -316,9 +401,16 @@ class SkyGravityMCPServer:
                 "window": obs.window_title,
                 "screen_size": [obs.screen_width, obs.screen_height],
                 "focused_id": obs.focused_id,
-                "nodes": obs.nodes,
+                "nodes": filtered_nodes,
+                "total_node_count": len(obs.nodes),
+                "returned_node_count": len(filtered_nodes),
                 "delta": delta.to_wire_dict(),
             }
+            if obs.page_key:
+                payload["page_key"] = obs.page_key
+            sanitized_url = sanitize_page_url(obs.page_url)
+            if sanitized_url:
+                payload["page_url"] = sanitized_url
             extra: list[dict[str, Any]] = []
             if need_frame and obs.frame is not None:
                 img_meta: dict[str, Any] = {
@@ -389,6 +481,8 @@ class SkyGravityMCPServer:
             scene_rev = args.get("scene_revision")
             parsed_rev = int(scene_rev) if scene_rev is not None else None
             mode_arg = str(args["mode"]) if args.get("mode") is not None else None
+            expected_app = str(args.get("expected_app") or "").strip()
+            expected_window = str(args.get("expected_window") or "").strip()
 
             act_task = asyncio.create_task(
                 self.orchestrator.execute_lines(
@@ -396,6 +490,8 @@ class SkyGravityMCPServer:
                     scene_revision=parsed_rev,
                     mode=mode_arg,
                     from_mcp=True,
+                    expected_app=expected_app,
+                    expected_window=expected_window,
                 )
             )
             self._cancellable_action_tasks.add(act_task)

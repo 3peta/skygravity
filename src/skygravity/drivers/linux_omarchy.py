@@ -719,6 +719,23 @@ class LinuxOmarchyDriver:
         if verb == "open_app":
             return self._open_app(command.text or "")
 
+        if verb == "navigate":
+            url = (command.text or "").strip()
+            if not url:
+                return (False, "navigate requires a URL")
+            ok_chord, msg_chord = self._press_keys(("ctrl", "l"), hold=False)
+            if not ok_chord:
+                return (False, f"navigate focus address bar failed: {msg_chord}")
+            time.sleep(0.03)
+            ok_txt, msg_txt = self._type_text(url)
+            if not ok_txt:
+                return (False, f"navigate type URL failed: {msg_txt}")
+            time.sleep(0.02)
+            ok_ent, msg_ent = self._press_keys(("enter",), hold=False)
+            if not ok_ent:
+                return (False, f"navigate submit failed: {msg_ent}")
+            return (True, f"navigated to {url}")
+
         return (False, f"Unsupported Linux drive verb: {verb!r}")
 
     def release_all_inputs(self) -> None:
@@ -741,6 +758,9 @@ class LinuxOmarchyDriver:
                 pass
         self._held_keys.clear()
         self._mouse_down = False
+
+    def seconds_since_human_input(self) -> float | None:
+        return None
 
     def poll_physical_takeover(self) -> bool:
         pos = self._get_cursor_pos()

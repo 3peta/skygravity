@@ -476,7 +476,7 @@ class ResolverAndLimiterTests(unittest.TestCase):
             async def decide(self, questions):
                 self.calls += 1
                 self.last_questions = questions
-                return [DecisionAnswer(name="pick", choice="2")]
+                return [DecisionAnswer(name="pick", choice="2", probability=0.9)]
 
         class MockGrounder:
             def __init__(self) -> None:

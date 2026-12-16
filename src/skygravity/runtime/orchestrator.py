@@ -31,9 +31,11 @@ from skygravity.core.contracts import (
     SceneNode,
     SessionState,
     VerifyVerdict,
+    clean_ui_text,
 )
 from skygravity.drivers import OverlayHUD, create_os_driver
 from skygravity.perception.capture import FrameRingBuffer, crop_frame, hamming_distance
+from skygravity.perception.page_profiles import PageProfileStore, normalize_page_key
 from skygravity.perception.resolver import PIDQueryLimiter, TargetResolver
 from skygravity.perception.scene_graph import SceneGraph
 from skygravity.providers.factory import create_decider, create_grounder, create_planner
@@ -53,9 +55,12 @@ class SkyGravityOrchestrator:
         live_client: Any = None,
         overlay: OverlayHUD | None = None,
         confirm_responder: Callable[[str, str, str], Awaitable[bool]] | None = None,
+        page_profiles: PageProfileStore | None = None,
     ) -> None:
         self.config: SkyGravityConfig = config or load_config()
         self.driver: OSDriver = driver or create_os_driver()
+        if hasattr(self.driver, "_cjk_clipboard_paste") and not self.config.cjk_clipboard_paste:
+            self.driver._cjk_clipboard_paste = False  # type: ignore[attr-defined]
 
         if decider is None:
             self.decider: Any = create_decider(self.config)
@@ -76,6 +81,28 @@ class SkyGravityOrchestrator:
         self.scene_graph: SceneGraph = SceneGraph()
         self.ring: FrameRingBuffer = FrameRingBuffer(capacity=16)
         platform_name = getattr(self.driver, "platform_name", "")
+        is_synthetic_driver = (
+            platform_name == "mock"
+            or bool(getattr(self.driver, "_custom_runner", False))
+            or bool(getattr(self.driver, "_custom_ps_runner", False))
+            or bool(getattr(self.driver, "_is_benchmark_driver", False))
+        )
+        if page_profiles is not None:
+            self.page_profiles: PageProfileStore = page_profiles
+        elif is_synthetic_driver:
+            self.page_profiles = PageProfileStore(
+                persist=False,
+                enabled=self.config.enable_page_cache,
+            )
+        else:
+            self.page_profiles = PageProfileStore(
+                path=self.config.page_cache_path or None,
+                enabled=self.config.enable_page_cache,
+            )
+        cdp = getattr(self.driver, "_cdp", None)
+        if cdp is not None and callable(getattr(cdp, "set_scope_resolver", None)):
+            cdp.set_scope_resolver(self._resolve_cdp_scope)
+
         self.pid_limiter: PIDQueryLimiter = PIDQueryLimiter(
             max_hz=0.0 if platform_name == "mock" else 4.0,
             timeout_s=2.5 if platform_name == "windows" else 0.15,
@@ -84,6 +111,7 @@ class SkyGravityOrchestrator:
             self.scene_graph,
             decider=self.decider,
             grounder=self.grounder,
+            page_profiles=self.page_profiles,
         )
         self.safety_gate: SafetyGate = SafetyGate(
             confirm_threshold=self.config.confirm_threshold,
@@ -111,6 +139,7 @@ class SkyGravityOrchestrator:
             "local_verify_count": 0,
             "decider_verify_count": 0,
             "grounder_fallback_count": 0,
+            "page_cache_hits": 0,
             "action_latencies_ms": [],
             "tier_counts": {},
             "interrupts_triggered": 0,
@@ -184,8 +213,30 @@ class SkyGravityOrchestrator:
             diag["uia"] = uia_fn()
         return diag
 
+    def _current_page_key(self) -> str:
+        return normalize_page_key(
+            self.scene_graph.page_url,
+            self.scene_graph.app_name,
+            self.scene_graph.window_title,
+        )
+
+    def _resolve_cdp_scope(self, page_url: str) -> tuple[str, tuple[str, ...]]:
+        if not self.page_profiles.enabled:
+            return ("", ())
+        key = normalize_page_key(
+            page_url,
+            self.scene_graph.app_name,
+            self.scene_graph.window_title,
+        )
+        prof = self.page_profiles.get(key) if key else None
+        if prof is None:
+            return ("", ())
+        return (prof.cdp_root_selector, tuple(prof.exclude_selectors))
+
     def status_summary(self) -> dict[str, Any]:
         """Return non-secret runtime status, scene metadata, and latency telemetry."""
+        page_key = self._current_page_key()
+        prof = self.page_profiles.get(page_key) if page_key else None
         return {
             "ok": True,
             "state": self.state,
@@ -194,6 +245,8 @@ class SkyGravityOrchestrator:
             "scene_revision": self.scene_graph.rev,
             "app": self.scene_graph.app_name,
             "window": self.scene_graph.window_title,
+            "page_key": page_key,
+            "page_profile": prof.to_summary_dict() if prof is not None else None,
             "focused_id": self.scene_graph.focused_id,
             "node_count": len(self.scene_graph.nodes),
             "metrics": dict(self.metrics),
@@ -239,6 +292,25 @@ class SkyGravityOrchestrator:
         pid = int(active_win.get("pid", 0) or 0)
         now_mono = time.monotonic()
 
+        active_app = str(active_win.get("app_name", "") or "")
+        active_title = str(active_win.get("window_title", "") or "")
+        cdp = getattr(self.driver, "_cdp", None)
+        if cdp is not None and callable(getattr(cdp, "set_page_scope", None)):
+            same_win = (
+                active_app == self.scene_graph.app_name
+                and active_title == self.scene_graph.window_title
+            )
+            pre_key = normalize_page_key(
+                self.scene_graph.page_url if same_win else "",
+                active_app,
+                active_title,
+            )
+            pre_prof = self.page_profiles.get(pre_key) if pre_key else None
+            if pre_prof is not None and (pre_prof.cdp_root_selector or pre_prof.exclude_selectors):
+                cdp.set_page_scope(pre_prof.cdp_root_selector, pre_prof.exclude_selectors)
+            else:
+                cdp.set_page_scope("", ())
+
         should_query_ax = False
         if pid == 0 or self.scene_graph.rev == 0:
             should_query_ax = True
@@ -269,12 +341,26 @@ class SkyGravityOrchestrator:
         delta = self.scene_graph.ingest_ax(
             raw_nodes,
             screen_size=screen_size,
-            app_name=str(active_win.get("app_name", "") or ""),
-            window_title=str(active_win.get("window_title", "") or ""),
+            app_name=active_app,
+            window_title=active_title,
             now=now_mono,
             scroll_debounce_s=self.config.scroll_debounce_s,
             canvas_dirty_rect=canvas_rect,
+            dhash=frame.dhash,
         )
+
+        page_key = self._current_page_key()
+        if page_key:
+            uia_truncated = bool(should_query_ax and getattr(self.driver, "_uia_last_truncated", False))
+            canvas_only = bool(
+                (should_query_ax and not raw_nodes and canvas_rect is not None)
+                or delta.transition == "canvas_updated"
+            )
+            self.page_profiles.record_observe(
+                page_key,
+                uia_truncated=uia_truncated,
+                canvas_only=canvas_only,
+            )
 
         if not delta.is_empty():
             self.delta_history.append(delta)
@@ -323,6 +409,8 @@ class SkyGravityOrchestrator:
             frame=out_frame,
             dhash=frame.dhash,
         )
+        obs.page_key = page_key
+        obs.page_url = self.scene_graph.page_url
         return (obs, delta)
 
     def diff_since(self, since_rev: int = 0) -> dict[str, Any]:
@@ -530,6 +618,63 @@ class SkyGravityOrchestrator:
                 t0,
             )
 
+        if envelope.expected_app or envelope.expected_window:
+            active = self.driver.get_active_window() or {}
+            act_app = str(active.get("app_name") or "")
+            act_win = str(active.get("window_title") or "")
+            if envelope.expected_app and envelope.expected_app.lower() not in f"{act_app} {act_win}".lower():
+                return self._record_outcome_metrics(
+                    ExecOutcome(
+                        ok=False,
+                        command_id=envelope.command_id,
+                        status="focus_mismatch",
+                        detail=(
+                            f"Active app {act_app!r} (window {act_win!r}) does not match "
+                            f"expected_app={envelope.expected_app!r}; aborting to avoid stealing focus"
+                        ),
+                        new_scene_revision=self.scene_graph.rev,
+                    ),
+                    t0,
+                )
+            if envelope.expected_window and envelope.expected_window.lower() not in act_win.lower():
+                return self._record_outcome_metrics(
+                    ExecOutcome(
+                        ok=False,
+                        command_id=envelope.command_id,
+                        status="focus_mismatch",
+                        detail=(
+                            f"Active window {act_win!r} does not match "
+                            f"expected_window={envelope.expected_window!r}; aborting to avoid stealing focus"
+                        ),
+                        new_scene_revision=self.scene_graph.rev,
+                    ),
+                    t0,
+                )
+
+        if (
+            envelope.mode == ActionMode.DRIVE
+            and self.config.pause_on_human_input
+            and envelope.command.verb in MUTATING_VERBS
+        ):
+            idle_fn = getattr(self.driver, "seconds_since_human_input", None)
+            if callable(idle_fn):
+                idle_s = idle_fn()
+                if idle_s is not None and 0.0 <= float(idle_s) < self.config.human_input_cooldown_s:
+                    return self._record_outcome_metrics(
+                        ExecOutcome(
+                            ok=False,
+                            command_id=envelope.command_id,
+                            status="human_active",
+                            detail=(
+                                f"Recent human input detected ({float(idle_s):.2f}s ago < "
+                                f"{self.config.human_input_cooldown_s:.2f}s cooldown); "
+                                "pausing drive action to avoid interrupting user typing"
+                            ),
+                            new_scene_revision=self.scene_graph.rev,
+                        ),
+                        t0,
+                    )
+
         stale_err = self._check_stale_scene(envelope)
         if stale_err is not None:
             return self._record_outcome_metrics(
@@ -582,6 +727,23 @@ class SkyGravityOrchestrator:
                 cmd.meta["raw_role"] = target_node.raw_role
             if resolved.via == "vision_grounder":
                 self.metrics["grounder_fallback_count"] += 1
+            elif resolved.via == "page_profile_cache":
+                self.metrics["page_cache_hits"] += 1
+
+        page_key = self._current_page_key()
+        page_profile = self.page_profiles.get(page_key) if page_key else None
+        if (
+            page_profile is not None
+            and target_node is not None
+            and page_profile.confirm_labels
+            and target_node.risk != "deny"
+        ):
+            target_lbl_l = clean_ui_text(target_node.label).lower()
+            if target_lbl_l and any(
+                (cl := clean_ui_text(lbl).lower()) and (cl == target_lbl_l or cl in target_lbl_l)
+                for lbl in page_profile.confirm_labels
+            ):
+                target_node = dataclasses.replace(target_node, risk="confirm")
 
         focused_node = (
             self.scene_graph.get_node(self.scene_graph.focused_id)
@@ -782,7 +944,7 @@ class SkyGravityOrchestrator:
             )
 
         # Mutating / UI execution ladder with up to 2 verification attempts
-        max_attempts = 2 if cmd.verb in MUTATING_VERBS else 1
+        max_attempts = 2 if (cmd.verb in MUTATING_VERBS and cmd.verb != "navigate") else 1
         last_msg = ""
         last_tier = ""
         last_verify: VerifyVerdict | None = None
@@ -815,7 +977,7 @@ class SkyGravityOrchestrator:
                     envelope.mode == ActionMode.BACKGROUND
                     and bg_node is not None
                     and bg_node.source == "ax"
-                    and cmd.verb != "open_app"
+                    and cmd.verb not in {"open_app", "navigate"}
                 )
                 use_drive = (
                     envelope.mode == ActionMode.DRIVE
@@ -827,7 +989,37 @@ class SkyGravityOrchestrator:
                     or (envelope.mode == ActionMode.BACKGROUND and cmd.verb == "open_app")
                 )
 
-                if use_background:
+                if cmd.verb == "navigate":
+                    cdp = getattr(self.driver, "_cdp", None)
+                    active_win = self.driver.get_active_window() or {}
+                    ok = False
+                    msg = ""
+                    tier_used = ""
+                    if cdp is not None and callable(getattr(cdp, "navigate", None)):
+                        ok, msg = cdp.navigate(cmd.text or "", active_window=active_win)
+                        tier_used = "tier0_5_cdp"
+                    if not ok:
+                        if (
+                            envelope.mode == ActionMode.DRIVE
+                            or getattr(self.driver, "platform_name", "") == "mock"
+                        ):
+                            ok, msg = self.driver.act_drive(cmd)
+                            tier_used = "tier3_drive"
+                        elif not tier_used:
+                            return self._record_outcome_metrics(
+                                ExecOutcome(
+                                    ok=False,
+                                    command_id=envelope.command_id,
+                                    status="error",
+                                    detail=(
+                                        "Cannot execute navigate in background mode without CDP "
+                                        "(hint: retry with mode='drive' or launch browser with --remote-debugging-port=9222)"
+                                    ),
+                                    new_scene_revision=self.scene_graph.rev,
+                                ),
+                                t0,
+                            )
+                elif use_background:
                     assert bg_node is not None
                     ok, msg = self.driver.act_background(bg_node, cmd)
                     tier_used = "tier1_ax_bg"
@@ -863,6 +1055,13 @@ class SkyGravityOrchestrator:
 
                 last_msg = msg
                 last_tier = tier_used
+                if page_key:
+                    self.page_profiles.record_act_outcome(
+                        page_key,
+                        tier_used=tier_used,
+                        ok=ok,
+                        detail=msg,
+                    )
                 if not ok:
                     if (
                         envelope.mode == ActionMode.BACKGROUND
@@ -884,6 +1083,9 @@ class SkyGravityOrchestrator:
                         ),
                         t0,
                     )
+
+                if cmd.verb in {"scroll", "navigate", "open_app"}:
+                    self.scene_graph.clear_visual_nodes()
 
                 post_obs, _ = await self.observe(include_frame=False, force_ax=True)
                 verify = self.scene_graph.verify_effect_locally(prev_nodes, prev_focused, cmd)
@@ -921,6 +1123,8 @@ class SkyGravityOrchestrator:
         mode: str | None = None,
         from_mcp: bool = False,
         expected_effect: str = "",
+        expected_app: str = "",
+        expected_window: str = "",
     ) -> list[ExecOutcome]:
         """Parse command lines via `parse_command_batch` and execute sequentially until failure."""
         try:
@@ -939,14 +1143,38 @@ class SkyGravityOrchestrator:
         eff_mode = mode if (mode and mode in ActionMode.ALL) else self.mode
         running_rev = self.scene_graph.rev if scene_revision is None else int(scene_revision)
         outcomes: list[ExecOutcome] = []
+        address_bar_focused = False
+        _ADDR_BAR_CHORDS = frozenset(
+            {
+                frozenset({"ctrl", "l"}),
+                frozenset({"control", "l"}),
+                frozenset({"cmd", "l"}),
+                frozenset({"command", "l"}),
+                frozenset({"alt", "d"}),
+                frozenset({"option", "d"}),
+                frozenset({"f6"}),
+            }
+        )
 
         for cmd in commands:
+            eff_cmd = cmd
+            if address_bar_focused and cmd.verb in {"type", "fill", "press"}:
+                if cmd.verb != "press" or frozenset(k.lower() for k in cmd.keys) in {
+                    frozenset({"enter"}),
+                    frozenset({"return"}),
+                }:
+                    eff_cmd = dataclasses.replace(
+                        cmd,
+                        meta={**cmd.meta, "address_bar_focused": True},
+                    )
             env = ActionEnvelope(
                 command_id=f"cmd_{uuid.uuid4().hex[:8]}",
                 scene_revision=running_rev,
-                command=cmd,
+                command=eff_cmd,
                 mode=eff_mode,
                 expected_effect=expected_effect,
+                expected_app=expected_app,
+                expected_window=expected_window,
             )
             outcome = await self.execute_envelope(env, from_mcp=from_mcp)
             outcomes.append(outcome)
@@ -954,6 +1182,15 @@ class SkyGravityOrchestrator:
                 break
             if outcome.new_scene_revision is not None:
                 running_rev = outcome.new_scene_revision
+
+            if cmd.verb == "press":
+                norm_keys = frozenset(k.lower() for k in cmd.keys)
+                if norm_keys in _ADDR_BAR_CHORDS:
+                    address_bar_focused = True
+                elif norm_keys in {frozenset({"enter"}), frozenset({"return"}), frozenset({"esc"}), frozenset({"escape"})}:
+                    address_bar_focused = False
+            elif cmd.verb in {"click", "double", "focus", "navigate", "open_app"}:
+                address_bar_focused = False
 
         return outcomes
 

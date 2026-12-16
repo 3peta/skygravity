@@ -17,6 +17,7 @@ from skygravity.core.contracts import (
     SafetyVerdict,
     SceneNode,
     clean_ui_text,
+    is_browser_address_bar,
 )
 
 # ---------------------------------------------------------------------------
@@ -330,7 +331,7 @@ class SafetyGate:
                 "fail_closed_unknown_target",
             )
 
-        if verb == "type" and focused_node is None:
+        if verb == "type" and focused_node is None and not bool(command.meta.get("address_bar_focused")):
             return self._confirm_or_bypass(
                 "unknown_focused_node" + (f" ({failure_reason})" if failure_reason else ""),
                 0.80,
@@ -376,6 +377,28 @@ class SafetyGate:
         # ------------------------------------------------------------------
         # Layer 1: Hard Deny (ALWAYS denies, even if require_confirmations=False)
         # ------------------------------------------------------------------
+        if command.verb == "navigate":
+            raw_url = (command.text or "").strip()
+            low_url = raw_url.lower()
+            if (
+                not raw_url
+                or _has_control_or_newline(raw_url)
+                or low_url.startswith(("javascript:", "vbscript:", "data:", "file:"))
+                or not low_url.startswith(("http://", "https://"))
+            ):
+                return SafetyVerdict(
+                    decision="deny",
+                    reason=f"blocked_unsafe_uri_scheme:{raw_url[:48]}",
+                    risk_score=1.0,
+                    matched_rule="hard_deny_uri_scheme",
+                )
+            return SafetyVerdict(
+                decision="allow",
+                reason="safe_http_navigate",
+                risk_score=0.1,
+                matched_rule="safe_http_navigate",
+            )
+
         if command.verb in {"type", "fill", "cli_bypass"} and command.text:
             matched_shell = match_hard_deny_shell(command.text)
             if matched_shell is not None:
@@ -411,9 +434,15 @@ class SafetyGate:
                 )
             if chord == frozenset({"enter"}):
                 is_safe_searchbox = (
-                    focused_node is not None
-                    and focused_node.role.lower() == "searchbox"
-                    and not clean_ui_text(focused_node.dialog_context, _MAX_UI_TEXT_CHECK)
+                    (
+                        focused_node is not None
+                        and (
+                            focused_node.role.lower() == "searchbox"
+                            or is_browser_address_bar(focused_node.label, focused_node.automation_id)
+                        )
+                        and not clean_ui_text(focused_node.dialog_context, _MAX_UI_TEXT_CHECK)
+                    )
+                    or bool(command.meta.get("address_bar_focused"))
                 )
                 if not is_safe_searchbox:
                     return self._confirm_or_bypass(

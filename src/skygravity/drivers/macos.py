@@ -309,6 +309,7 @@ class MacOSDriver:
         self._mouse_down = False
         self._esc_prev_down = False
         self._kill_latched = False
+        self._last_synthetic_mono: float = 0.0
 
         self.esc_detector = DoubleEscDetector(window_s=esc_window_s)
         self.takeover_detector = PhysicalTakeoverDetector(deadband_px=deadband_px)
@@ -726,6 +727,23 @@ class MacOSDriver:
             label = " ".join(cmd_args)
             return (res.returncode == 0, label if res.returncode == 0 else (res.stderr or "open failed"))
 
+        if verb == "navigate":
+            url = (command.text or "").strip()
+            if not url:
+                return (False, "navigate requires a URL")
+            ok_chord, msg_chord = self._post_key_chord(("cmd", "l"), hold=False)
+            if not ok_chord:
+                return (False, f"navigate focus address bar failed: {msg_chord}")
+            time.sleep(0.03)
+            ok_txt, msg_txt = self._post_unicode_text(url)
+            if not ok_txt:
+                return (False, f"navigate type URL failed: {msg_txt}")
+            time.sleep(0.02)
+            ok_ent, msg_ent = self._post_key_chord(("enter",), hold=False)
+            if not ok_ent:
+                return (False, f"navigate submit failed: {msg_ent}")
+            return (True, f"navigated to {url}")
+
         return (False, f"Unsupported drive verb: {verb!r}")
 
     def release_all_inputs(self) -> None:
@@ -753,6 +771,31 @@ class MacOSDriver:
                 pass
         self._held_keys.clear()
         self._mouse_down = False
+
+    def seconds_since_human_input(self) -> float | None:
+        if Quartz is None:
+            return None
+        try:
+            event_types = (
+                Quartz.kCGEventKeyDown,
+                Quartz.kCGEventMouseMoved,
+                Quartz.kCGEventLeftMouseDown,
+            )
+            elapsed_s = min(
+                float(
+                    Quartz.CGEventSourceSecondsSinceLastEventType(
+                        Quartz.kCGEventSourceStateHIDSystemState, ev_type
+                    )
+                )
+                for ev_type in event_types
+            )
+            if self._last_synthetic_mono > 0.0:
+                since_synth = time.monotonic() - self._last_synthetic_mono
+                if elapsed_s >= since_synth - 0.15:
+                    return None
+            return elapsed_s
+        except Exception:
+            return None
 
     def poll_physical_takeover(self) -> bool:
         if Quartz is None:
@@ -1070,6 +1113,7 @@ else {{
     ) -> None:
         if Quartz is None:
             return
+        self._last_synthetic_mono = time.monotonic()
         src = self._tagged_event_source()
         pt = (float(x), float(y))
         if kind == "move":
@@ -1088,6 +1132,7 @@ else {{
     def _post_scroll_event(self, dx: int, dy: int) -> None:
         if Quartz is None:
             return
+        self._last_synthetic_mono = time.monotonic()
         src = self._tagged_event_source()
         ev = Quartz.CGEventCreateScrollWheelEvent(
             src, Quartz.kCGScrollEventUnitLine, 2, int(dy), int(dx)
@@ -1107,6 +1152,7 @@ else {{
                 if hold:
                     self._held_keys.add(k)
             return (True, f"Simulated macOS chord {'+'.join(keys)}")
+        self._last_synthetic_mono = time.monotonic()
         src = self._tagged_event_source()
         codes = [_MAC_KEYCODES[k.lower()] for k in keys]
         mod_flags = 0
@@ -1135,6 +1181,7 @@ else {{
     def _post_unicode_text(self, text: str) -> tuple[bool, str]:
         if Quartz is None:
             return (True, f"Simulated typing {len(text)} chars")
+        self._last_synthetic_mono = time.monotonic()
         src = self._tagged_event_source()
         for ch in text:
             down = Quartz.CGEventCreateKeyboardEvent(src, 0, True)

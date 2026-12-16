@@ -306,6 +306,11 @@ class SkyGravityConfig:
     require_confirmations: bool = True
     background_keyboard_fallback: bool = True
     exclude_apps: tuple[str, ...] = DEFAULT_EXCLUDE_APPS
+    enable_page_cache: bool = True
+    page_cache_path: str = ""
+    pause_on_human_input: bool = True
+    human_input_cooldown_s: float = 1.2
+    cjk_clipboard_paste: bool = True
     models: ModelRoutingConfig = field(default_factory=ModelRoutingConfig)
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
     endpoints: EndpointsConfig = field(default_factory=EndpointsConfig)
@@ -454,6 +459,16 @@ def load_config(path: str | Path | None = None, env: Mapping[str, str] | None = 
                 cfg.background_keyboard_fallback = bool(data["background_keyboard_fallback"])
             if "exclude_apps" in data:
                 cfg.exclude_apps = tuple(str(x) for x in data["exclude_apps"])
+            if "enable_page_cache" in data:
+                cfg.enable_page_cache = bool(data["enable_page_cache"])
+            if "page_cache_path" in data:
+                cfg.page_cache_path = str(data["page_cache_path"] or "")
+            if "pause_on_human_input" in data:
+                cfg.pause_on_human_input = bool(data["pause_on_human_input"])
+            if "human_input_cooldown_s" in data:
+                cfg.human_input_cooldown_s = max(0.0, float(data["human_input_cooldown_s"]))
+            if "cjk_clipboard_paste" in data:
+                cfg.cjk_clipboard_paste = bool(data["cjk_clipboard_paste"])
             if "gemini_base_url" in data:
                 cfg.gemini_base_url = str(data["gemini_base_url"])
 
@@ -534,6 +549,29 @@ def load_config(path: str | Path | None = None, env: Mapping[str, str] | None = 
         apps = [a.strip() for a in env_exclude.split(",") if a.strip()]
         if apps:
             cfg.exclude_apps = tuple(apps)
+
+    env_page_cache = environ.get("SKYGRAVITY_PAGE_CACHE")
+    if env_page_cache is not None and env_page_cache.strip():
+        cfg.enable_page_cache = env_page_cache.strip().lower() not in {"0", "false", "no", "off"}
+
+    env_page_cache_path = environ.get("SKYGRAVITY_PAGE_CACHE_PATH")
+    if env_page_cache_path is not None and env_page_cache_path.strip():
+        cfg.page_cache_path = env_page_cache_path.strip()
+
+    env_pause_human = environ.get("SKYGRAVITY_PAUSE_ON_HUMAN_INPUT")
+    if env_pause_human is not None and env_pause_human.strip():
+        cfg.pause_on_human_input = env_pause_human.strip().lower() not in {"0", "false", "no", "off"}
+
+    env_human_cd = environ.get("SKYGRAVITY_HUMAN_INPUT_COOLDOWN_S")
+    if env_human_cd is not None and env_human_cd.strip():
+        try:
+            cfg.human_input_cooldown_s = max(0.0, float(env_human_cd.strip()))
+        except ValueError:
+            pass
+
+    env_cjk_paste = environ.get("SKYGRAVITY_CJK_CLIPBOARD_PASTE")
+    if env_cjk_paste is not None and env_cjk_paste.strip():
+        cfg.cjk_clipboard_paste = env_cjk_paste.strip().lower() not in {"0", "false", "no", "off"}
 
     if cfg.default_mode not in ActionMode.ALL:
         cfg.default_mode = "background"

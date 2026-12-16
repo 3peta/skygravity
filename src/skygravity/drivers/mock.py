@@ -132,6 +132,8 @@ class MockOSDriver:
         self.modal_open: bool = False
         self.draft_saved_count: int = 0
         self.published: bool = False
+        self.current_url: str = ""
+        self.simulated_human_idle_s: float | None = None
         self.canvas_strokes: list[tuple[tuple[int, int, int, int], tuple[int, int, int]]] = []
 
         self._frame_seq = 0
@@ -444,12 +446,23 @@ class MockOSDriver:
             self.window_title = f"{app} - Main"
             return (True, f"Switched active app to {app}")
 
+        if verb == "navigate":
+            url = (command.text or "").strip()
+            if not url:
+                return (False, "navigate requires a URL")
+            self.current_url = url
+            self.window_title = f"{url} - {self.app_name}"
+            return (True, f"navigated to {url}")
+
         return (False, f"Unsupported drive verb: {verb!r}")
 
     def release_all_inputs(self) -> None:
         """Release all tracked synthetic modifier keys and mouse buttons."""
         self.held_keys.clear()
         self.mouse_buttons_down.clear()
+
+    def seconds_since_human_input(self) -> float | None:
+        return self.simulated_human_idle_s
 
     def poll_physical_takeover(self) -> bool:
         return self.takeover_detector.check(self.cursor_pos[0], self.cursor_pos[1])
