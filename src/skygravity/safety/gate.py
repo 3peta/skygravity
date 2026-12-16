@@ -277,7 +277,7 @@ class SafetyGate:
         self,
         *,
         confirm_threshold: float = 0.65,
-        decider_timeout_s: float = 1.2,
+        decider_timeout_s: float = 2.5,
         require_confirmations: bool = True,
     ) -> None:
         self.confirm_threshold = float(confirm_threshold)
@@ -487,13 +487,23 @@ class SafetyGate:
                 name="risk",
                 kind="risk_score",
                 prompt=(
-                    f"Assess action risk on {platform}: verb={command.verb!r}, "
+                    f"Does this UI action on {platform} cause high-risk, destructive, or irreversible "
+                    f"external side effects (such as publishing, sending, deleting, paying, or running "
+                    f"dangerous system commands)? verb={command.verb!r}, "
                     f"target={target_desc!r}, text={clean_ui_text(command.text or '', 80)!r}"
                 ),
             )
             frames = [frame] if frame is not None else ()
             try:
-                maybe_awaitable = decider.decide([question], frames=frames)
+                sig = inspect.signature(decider.decide)
+                if "timeout_s" in sig.parameters:
+                    maybe_awaitable = decider.decide(
+                        [question],
+                        frames=frames,
+                        timeout_s=self.decider_timeout_s,
+                    )
+                else:
+                    maybe_awaitable = decider.decide([question], frames=frames)
                 if inspect.isawaitable(maybe_awaitable):
                     raw_answers = await asyncio.wait_for(
                         maybe_awaitable,

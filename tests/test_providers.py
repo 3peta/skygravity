@@ -9,6 +9,7 @@ import json
 import math
 import time
 import unittest
+import urllib.error
 from typing import Any
 
 import wsproto
@@ -352,11 +353,16 @@ class DeciderTests(unittest.IsolatedAsyncioTestCase):
         def fake_post(url: str, body: dict[str, Any], headers: dict[str, str], timeout_s: float) -> dict[str, Any]:
             calls.append((url, body))
             return {
-                "answers": [
-                    {"name": "is_safe", "noul": 0.0, "confidence": 0.99, "score": 1.0},
-                    {"name": "is_destructive", "probability": 1.0, "confidence": 0.98, "score": 0.99},
-                    {"name": "target", "probability": 0.87, "choice": "Save Draft"},
-                ]
+                "answers": {
+                    "is_safe": {"noul": 0.0, "confidence": 0.99, "type": "noul"},
+                    "is_destructive": {"noul": 1.0, "confidence": 0.98, "type": "noul"},
+                    "target": {
+                        "choice": "Save Draft",
+                        "probabilities": {"Save Draft": 0.87, "Send": 0.13},
+                        "confidence": 0.87,
+                        "type": "choice",
+                    },
+                }
             }
 
         client = GeminiDecisionClient(api_key="k", media_resolution="high", http_post=fake_post)
@@ -370,13 +376,16 @@ class DeciderTests(unittest.IsolatedAsyncioTestCase):
         ]
         answers = await client.decide(qs, frames=[frame], context_text="App=Notes")
 
-        # Single-request multi-question batching
+        # Single-request multi-question batching against /v1beta/decisions
         self.assertEqual(len(calls), 1)
         url, body = calls[0]
-        self.assertIn("gemini-decision-2:decide", url)
+        self.assertTrue(url.endswith("/decisions"))
+        self.assertEqual(body["model"], "gemini-decision-2")
         self.assertEqual(len(body["questions"]), 3)
-        self.assertEqual(body["mediaResolution"], "high")
-        self.assertEqual(body["input"]["parts"][1]["mediaResolution"]["level"], "MEDIA_RESOLUTION_HIGH")
+        self.assertEqual(body["questions"]["is_safe"]["type"], "noul")
+        self.assertEqual(body["questions"]["target"]["type"], "choice")
+        self.assertIn("Save Draft", body["questions"]["target"]["criteria"])
+        self.assertEqual(body["input"][1]["resolution"], "high")
 
         # Full [0.0, 1.0] inclusive range preserved (not clipped to 0.01..0.99)
         self.assertEqual(answers[0].probability, 0.0)
@@ -411,6 +420,46 @@ class DeciderTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(res_fb[0].via, "offline_heuristic")
         self.assertGreaterEqual(res_fb[0].probability, 0.90)
+        self.assertEqual(client_v1.last_diagnostic["status"], "fallback_heuristic")
+        self.assertEqual(client_v1.last_diagnostic["reason"], "timeout")
+
+    async def test_decider_diagnostics_http_404_fallback_and_dynamic_key(self) -> None:
+        no_key = GeminiDecisionClient(api_key="")
+        await no_key.decide([DecisionQuestion(name="q0", kind="yes_no", prompt="Safe?")])
+        self.assertEqual(no_key.last_diagnostic["reason"], "api_key_missing")
+
+        seen_headers: list[dict[str, str]] = []
+
+        def primary_404_fallback_ok(
+            url: str, body: dict[str, Any], headers: dict[str, str], timeout_s: float
+        ) -> dict[str, Any]:
+            seen_headers.append(dict(headers))
+            if url.endswith("/decisions"):
+                raise urllib.error.HTTPError(url, 404, "Not Found", hdrs=None, fp=None)  # type: ignore[arg-type]
+            return {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {"text": json.dumps({"answers": [{"name": "q0", "probability": 0.9, "choice": "yes", "reason": "ok"}]})}
+                            ]
+                        }
+                    }
+                ]
+            }
+
+        key_box = ["dynamic-secret-key"]
+        client = GeminiDecisionClient(
+            api_key="",
+            api_key_provider=lambda: key_box[0],
+            http_post=primary_404_fallback_ok,
+        )
+        ans = await client.decide([DecisionQuestion(name="q0", kind="yes_no", prompt="Visible?")], timeout_s=1.5)
+        self.assertEqual(ans[0].via, "gemini-3.5-flash-lite")
+        self.assertEqual(seen_headers[0].get("x-goog-api-key"), "dynamic-secret-key")
+        self.assertEqual(client.last_diagnostic["status"], "fallback_ok")
+        self.assertEqual(client.last_diagnostic["http_status"], 404)
+        self.assertEqual(client.last_diagnostic["used_model"], "gemini-3.5-flash-lite")
 
 
 class GrounderTests(unittest.IsolatedAsyncioTestCase):
@@ -453,6 +502,23 @@ class GrounderTests(unittest.IsolatedAsyncioTestCase):
         grounder = GeminiVisionGrounder(api_key="k", model="gemini-4-hydrogen", http_post=fake_post)
         frame = Frame(jpeg_bytes=b"jpg", width=1920, height=1080, timestamp=1.0, seq=1)
         self.assertIsNone(await grounder.locate("Nonexistent", frame))
+        self.assertEqual(grounder.last_diagnostic["status"], "not_found")
+        self.assertEqual(grounder.last_diagnostic["reason"], "model_reported_not_found")
+
+    async def test_grounder_diagnostics_missing_key_and_http_error(self) -> None:
+        frame = Frame(jpeg_bytes=b"jpg", width=800, height=600, timestamp=1.0, seq=1)
+        no_key = GeminiVisionGrounder(api_key="")
+        self.assertIsNone(await no_key.locate("OK", frame))
+        self.assertEqual(no_key.last_diagnostic["reason"], "api_key_missing")
+
+        def err_post(url: str, body: dict[str, Any], headers: dict[str, str], timeout_s: float) -> dict[str, Any]:
+            raise urllib.error.HTTPError(url, 404, "Not Found", hdrs=None, fp=None)  # type: ignore[arg-type]
+
+        g = GeminiVisionGrounder(api_key="", api_key_provider=lambda: "dyn-key", http_post=err_post)
+        self.assertIsNone(await g.locate("OK", frame))
+        self.assertEqual(g.last_diagnostic["status"], "error")
+        self.assertEqual(g.last_diagnostic["reason"], "http_404")
+        self.assertEqual(g.last_diagnostic["http_status"], 404)
 
 
 if __name__ == "__main__":

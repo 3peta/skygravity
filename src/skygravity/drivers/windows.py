@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import atexit
 import ctypes
 import json
 import math
+import os
+import queue
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Callable, Sequence
 
@@ -197,6 +201,366 @@ $items | ConvertTo-Json -Depth 4 -Compress
 """
 
 
+_WINDOWS_APP_ALIASES: dict[str, str] = {
+    "calculator": "calc.exe",
+    "calc": "calc.exe",
+    "notepad": "notepad.exe",
+    "paint": "mspaint.exe",
+    "explorer": "explorer.exe",
+    "file explorer": "explorer.exe",
+    "chrome": "chrome",
+    "google chrome": "chrome",
+    "edge": "msedge",
+    "microsoft edge": "msedge",
+    "powershell": "powershell.exe",
+    "terminal": "wt.exe",
+    "windows terminal": "wt.exe",
+    "cmd": "cmd.exe",
+    "command prompt": "cmd.exe",
+}
+
+_PS_PERSISTENT_UIA_WORKER = r"""
+$ErrorActionPreference = "Stop"
+[Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false)
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+$OutputEncoding = [Console]::OutputEncoding
+
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+
+function Get-TargetRootWindow([long]$hwnd) {
+  $fg = $null
+  if ($hwnd -gt 0) {
+    try {
+      $fg = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$hwnd)
+    } catch { $fg = $null }
+  }
+  if ($fg -eq $null) {
+    try {
+      $w = [System.Windows.Automation.AutomationElement]::FocusedElement
+      while ($w -ne $null -and $w.Current.ControlType -ne [System.Windows.Automation.ControlType]::Window) {
+        $w = [System.Windows.Automation.TreeWalker]::RawViewWalker.GetParent($w)
+      }
+      $fg = $w
+    } catch { $fg = $null }
+  }
+  return $fg
+}
+
+function Invoke-ReadTree([long]$hwnd, [int]$maxNodes) {
+  $fg = Get-TargetRootWindow $hwnd
+  if ($fg -eq $null) { $fg = [System.Windows.Automation.AutomationElement]::RootElement }
+  $items = New-Object System.Collections.ArrayList
+  $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+  $stack = New-Object System.Collections.Stack
+  $stack.Push(@($fg, 0))
+  $visited = 0
+  $maxVisited = [Math]::Max(1500, $maxNodes * 8)
+  while ($stack.Count -gt 0 -and $items.Count -lt $maxNodes -and $visited -lt $maxVisited) {
+    $pair = $stack.Pop()
+    $el = $pair[0]; $depth = $pair[1]
+    if ($el -eq $null -or $depth -gt 24) { continue }
+    $visited++
+    try {
+      $c = $el.Current
+      $r = $c.BoundingRectangle
+      if ($r.Width -gt 0 -and $r.Height -gt 0 -and -not [double]::IsInfinity($r.X) -and -not [double]::IsInfinity($r.Y)) {
+        $ctName = $c.ControlType.ProgrammaticName
+        $elName = [string]$c.Name
+        $elAid = [string]$c.AutomationId
+        $elFocus = [bool]$c.HasKeyboardFocus
+        $val = ""
+        if ($ctName -eq "ControlType.Edit" -or $ctName -eq "ControlType.Document" -or $ctName -eq "ControlType.ComboBox") {
+          $vp = $null
+          try {
+            if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
+              $val = [string]$vp.Current.Value
+            }
+          } catch {}
+        }
+        $isUnnamedContainer = ($depth -gt 0) -and (-not $elName) -and (-not $elAid) -and (-not $val) -and (-not $elFocus) -and ($ctName -eq "ControlType.Pane" -or $ctName -eq "ControlType.Group" -or $ctName -eq "ControlType.Custom")
+        if (-not $isUnnamedContainer) {
+          [void]$items.Add([PSCustomObject]@{
+            ControlType = $ctName
+            Name = $elName
+            AutomationId = $elAid
+            BoundingRectangle = @{ X = [int]$r.X; Y = [int]$r.Y; Width = [int]$r.Width; Height = [int]$r.Height }
+            IsEnabled = [bool]$c.IsEnabled
+            HasKeyboardFocus = $elFocus
+            Value = $val
+          })
+        }
+      }
+      $child = $walker.GetFirstChild($el)
+      $children = @()
+      while ($child -ne $null) { $children += $child; $child = $walker.GetNextSibling($child) }
+      [array]::Reverse($children)
+      foreach ($ch in $children) { $stack.Push(@($ch, ($depth + 1))) }
+    } catch {}
+  }
+  return @{ ok = $true; elements = @($items) }
+}
+
+function Find-BestMatch($cand, [int]$tx, [int]$ty) {
+  if ($cand -eq $null -or $cand.Count -eq 0) { return $null }
+  $best = $null
+  $bestDist = [double]::PositiveInfinity
+  foreach ($el in $cand) {
+    try {
+      $r = $el.Current.BoundingRectangle
+      if (-not [double]::IsInfinity($r.X) -and -not [double]::IsInfinity($r.Y)) {
+        $dist = [Math]::Abs($r.X - $tx) + [Math]::Abs($r.Y - $ty)
+        if ($dist -lt $bestDist) { $bestDist = $dist; $best = $el }
+      }
+    } catch {}
+  }
+  if ($best -eq $null) { return $cand[0] }
+  return $best
+}
+
+function Invoke-ActBg($req) {
+  $hwnd = [long]($req.hwnd)
+  $scopeRoot = Get-TargetRootWindow $hwnd
+  if ($scopeRoot -eq $null) {
+    return @{ ok = $false; detail = "foreground_window_not_found" }
+  }
+  $aid = [string]($req.automation_id)
+  $nm = [string]($req.name)
+  $tx = [int]($req.x)
+  $ty = [int]($req.y)
+  $target = $null
+
+  if ($aid) {
+    $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, $aid)
+    $cand = $scopeRoot.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
+    $target = Find-BestMatch $cand $tx $ty
+  }
+  if ($target -eq $null -and $nm) {
+    $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $nm)
+    $cand = $scopeRoot.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
+    $target = Find-BestMatch $cand $tx $ty
+  }
+  if ($target -eq $null) {
+    return @{ ok = $false; detail = "element_not_found_in_foreground_window" }
+  }
+
+  $act = [string]($req.action)
+  if ($act -eq "focus") {
+    $target.SetFocus()
+    return @{ ok = $true; detail = "focused" }
+  } elseif ($act -eq "set_value") {
+    $vp = $null
+    if ($target.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
+      $vp.SetValue([string]($req.text))
+      return @{ ok = $true; detail = "value_set" }
+    }
+    return @{ ok = $false; detail = "ValuePattern_unsupported" }
+  } else {
+    $ip = $null
+    if ($target.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$ip)) {
+      $ip.Invoke()
+      return @{ ok = $true; detail = "invoked" }
+    }
+    $tp = $null
+    if ($target.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$tp)) {
+      $tp.Toggle()
+      return @{ ok = $true; detail = "toggled" }
+    }
+    $sp = $null
+    if ($target.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$sp)) {
+      $sp.Select()
+      return @{ ok = $true; detail = "selected" }
+    }
+    return @{ ok = $false; detail = "InvokePattern_unsupported" }
+  }
+}
+
+[Console]::Out.WriteLine('{"ready":true}')
+[Console]::Out.Flush()
+
+while ($true) {
+  $line = [Console]::In.ReadLine()
+  if ($line -eq $null) { break }
+  if ([string]::IsNullOrWhiteSpace($line)) { continue }
+  try {
+    $req = $line | ConvertFrom-Json
+    $op = [string]($req.op)
+    if ($op -eq "read_tree") {
+      $maxN = [int]($req.max_nodes)
+      if ($maxN -le 0) { $maxN = 250 }
+      $resp = Invoke-ReadTree ([long]($req.hwnd)) $maxN
+    } elseif ($op -eq "act_bg") {
+      $resp = Invoke-ActBg $req
+    } elseif ($op -eq "ping") {
+      $resp = @{ ok = $true; pong = $true }
+    } else {
+      $resp = @{ ok = $false; detail = "unknown_op:$op" }
+    }
+  } catch {
+    $resp = @{ ok = $false; detail = $_.Exception.Message }
+  }
+  $jsonOut = $resp | ConvertTo-Json -Depth 5 -Compress
+  [Console]::Out.WriteLine($jsonOut)
+  [Console]::Out.Flush()
+}
+"""
+
+
+class _PersistentUIAWorker:
+    """Long-lived PowerShell UIAutomation worker eliminating per-call cold start overhead."""
+
+    def __init__(self, startup_timeout_s: float = 8.0) -> None:
+        self._startup_timeout_s = max(2.0, float(startup_timeout_s))
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen[str] | None = None
+        self._stdout_q: queue.Queue[str | None] = queue.Queue()
+        self._reader_thread: threading.Thread | None = None
+        self._ready = False
+        self.restart_count = 0
+        self.timeout_count = 0
+        atexit.register(self.close)
+
+    @property
+    def alive(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    @property
+    def ready(self) -> bool:
+        return self._ready and self.alive
+
+    def _drain_queue(self) -> None:
+        while True:
+            try:
+                self._stdout_q.get_nowait()
+            except queue.Empty:
+                break
+
+    def _start_locked(self) -> None:
+        self._stop_locked()
+        self._stdout_q = queue.Queue()
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.Popen(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", _PS_PERSISTENT_UIA_WORKER],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            creationflags=creationflags,
+        )
+        self._proc = proc
+        self.restart_count += 1
+
+        def _reader(p: subprocess.Popen[str], q: queue.Queue[str | None]) -> None:
+            try:
+                assert p.stdout is not None
+                for line in p.stdout:
+                    q.put(line)
+            except Exception:
+                pass
+            finally:
+                q.put(None)
+
+        t = threading.Thread(target=_reader, args=(proc, self._stdout_q), daemon=True)
+        t.start()
+        self._reader_thread = t
+
+        deadline = time.monotonic() + self._startup_timeout_s
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                self.timeout_count += 1
+                self._stop_locked()
+                raise TimeoutError(f"Persistent UIA worker startup timed out ({self._startup_timeout_s:.1f}s)")
+            try:
+                line = self._stdout_q.get(timeout=rem)
+            except queue.Empty as exc:
+                self.timeout_count += 1
+                self._stop_locked()
+                raise TimeoutError(f"Persistent UIA worker startup timed out ({self._startup_timeout_s:.1f}s)") from exc
+            if line is None:
+                stderr_txt = ""
+                try:
+                    if proc.stderr is not None:
+                        stderr_txt = proc.stderr.read().strip()
+                except Exception:
+                    pass
+                self._stop_locked()
+                raise RuntimeError(f"Persistent UIA worker exited during startup: {stderr_txt or 'eof'}")
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+                if isinstance(obj, dict) and obj.get("ready"):
+                    self._ready = True
+                    return
+            except json.JSONDecodeError:
+                continue
+
+    def _stop_locked(self) -> None:
+        self._ready = False
+        proc = self._proc
+        self._proc = None
+        if proc is not None:
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                proc.terminate()
+                proc.wait(timeout=0.5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    def close(self) -> None:
+        with self._lock:
+            self._stop_locked()
+
+    def request(self, payload: dict[str, Any], timeout_s: float = 2.0) -> dict[str, Any]:
+        with self._lock:
+            if not self.ready:
+                self._start_locked()
+            proc = self._proc
+            if proc is None or proc.stdin is None or proc.poll() is not None:
+                self._start_locked()
+                proc = self._proc
+            assert proc is not None and proc.stdin is not None
+
+            self._drain_queue()
+            raw_req = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
+            try:
+                proc.stdin.write(raw_req)
+                proc.stdin.flush()
+            except Exception:
+                self._start_locked()
+                proc = self._proc
+                assert proc is not None and proc.stdin is not None
+                proc.stdin.write(raw_req)
+                proc.stdin.flush()
+
+            try:
+                line = self._stdout_q.get(timeout=max(0.2, float(timeout_s)))
+            except queue.Empty as exc:
+                self.timeout_count += 1
+                self._stop_locked()
+                raise TimeoutError(f"Persistent UIA worker timed out after {timeout_s:.2f}s") from exc
+
+            if line is None:
+                self._stop_locked()
+                raise RuntimeError("Persistent UIA worker terminated unexpectedly")
+            parsed = json.loads(line.strip())
+            if not isinstance(parsed, dict):
+                raise ValueError("Persistent UIA worker returned non-dict JSON")
+            return parsed
+
+
 def _default_ps_runner(script: str, timeout: float = 1.5) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
@@ -208,23 +572,38 @@ def _default_ps_runner(script: str, timeout: float = 1.5) -> subprocess.Complete
 
 
 class WindowsDriver:
-    """Windows OSDriver using pure-Python ctypes Win32 + PowerShell UIAutomation."""
+    """Windows OSDriver using pure-Python ctypes Win32 + persistent PowerShell UIAutomation."""
 
     platform_name: str = "windows"
 
     def __init__(
         self,
         ps_runner: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
-        ps_timeout_s: float = 1.5,
+        ps_timeout_s: float = 2.0,
         deadband_px: float = 14.0,
         esc_window_s: float = 1.0,
         image_grabber: Callable[[tuple[int, int, int, int] | None], Image.Image] | None = None,
         window_enumerator: Callable[[], list[dict[str, Any]]] | None = None,
+        app_opener: Callable[[str], None] | None = None,
+        use_persistent_uia: bool | None = None,
     ) -> None:
+        self._custom_ps_runner = ps_runner is not None
         self._ps_run = ps_runner or _default_ps_runner
         self._ps_timeout_s = max(0.2, float(ps_timeout_s))
         self._image_grabber = image_grabber
         self._window_enumerator = window_enumerator
+        self._app_opener = app_opener
+        if use_persistent_uia is None:
+            self._use_persistent_uia = (not self._custom_ps_runner) and (sys.platform == "win32")
+        else:
+            self._use_persistent_uia = bool(use_persistent_uia)
+        self._uia_worker: _PersistentUIAWorker | None = (
+            _PersistentUIAWorker() if self._use_persistent_uia else None
+        )
+        self._uia_last_op: str = ""
+        self._uia_last_ms: float = 0.0
+        self._uia_last_node_count: int = 0
+        self._uia_last_error: str = ""
 
         self._user32 = None
         self._gdi32 = None
@@ -248,6 +627,23 @@ class WindowsDriver:
 
         self.esc_detector = DoubleEscDetector(window_s=esc_window_s)
         self.takeover_detector = PhysicalTakeoverDetector(deadband_px=deadband_px)
+
+    def close(self) -> None:
+        if self._uia_worker is not None:
+            self._uia_worker.close()
+
+    def uia_diagnostics(self) -> dict[str, Any]:
+        return {
+            "mode": "persistent_worker" if self._uia_worker is not None else "oneshot_ps_runner",
+            "worker_alive": self._uia_worker.alive if self._uia_worker is not None else False,
+            "worker_ready": self._uia_worker.ready if self._uia_worker is not None else False,
+            "restart_count": self._uia_worker.restart_count if self._uia_worker is not None else 0,
+            "timeout_count": self._uia_worker.timeout_count if self._uia_worker is not None else 0,
+            "last_op": self._uia_last_op,
+            "last_ms": round(self._uia_last_ms, 2),
+            "last_node_count": self._uia_last_node_count,
+            "last_error": self._uia_last_error,
+        }
 
     # --- Parsing helpers (exposed for unit tests) ---
 
@@ -397,15 +793,53 @@ class WindowsDriver:
         win_title = str(active.get("window_title") or "")
         win_id = str(active.get("window_id") or "win_0")
         pid = int(active.get("pid") or 0)
+        try:
+            hwnd = int(win_id)
+        except (TypeError, ValueError):
+            hwnd = 0
         if matches_excluded_app((app_name, win_title), exclude_apps):
             return []
+
+        t0 = time.perf_counter()
+        self._uia_last_op = "read_ax_tree"
+        if self._uia_worker is not None:
+            try:
+                resp = self._uia_worker.request(
+                    {"op": "read_tree", "hwnd": hwnd, "max_nodes": max(1, int(max_nodes))},
+                    timeout_s=self._ps_timeout_s,
+                )
+                self._uia_last_ms = (time.perf_counter() - t0) * 1000.0
+                if not resp.get("ok"):
+                    self._uia_last_error = str(resp.get("detail") or "worker_error")
+                    self._uia_last_node_count = 0
+                    return []
+                nodes = self.parse_uia_json(
+                    json.dumps(resp.get("elements") or [], ensure_ascii=False),
+                    window_id=win_id,
+                    app_name=app_name,
+                    window_title=win_title,
+                    pid=pid,
+                    exclude_apps=exclude_apps,
+                    max_nodes=max_nodes,
+                )
+                self._uia_last_node_count = len(nodes)
+                self._uia_last_error = ""
+                return nodes
+            except Exception as exc:
+                self._uia_last_ms = (time.perf_counter() - t0) * 1000.0
+                self._uia_last_node_count = 0
+                self._uia_last_error = f"{type(exc).__name__}: {exc}"
+                return []
 
         script = _PS_UIA_SCRIPT.replace("__MAX_NODES__", str(max(1, int(max_nodes))))
         try:
             res = self._ps_run(script, timeout=self._ps_timeout_s)
+            self._uia_last_ms = (time.perf_counter() - t0) * 1000.0
             if res.returncode != 0 or not res.stdout:
+                self._uia_last_error = (res.stderr or "").strip() or f"ps_exit_{res.returncode}"
+                self._uia_last_node_count = 0
                 return []
-            return self.parse_uia_json(
+            nodes = self.parse_uia_json(
                 res.stdout,
                 window_id=win_id,
                 app_name=app_name,
@@ -414,7 +848,13 @@ class WindowsDriver:
                 exclude_apps=exclude_apps,
                 max_nodes=max_nodes,
             )
-        except Exception:
+            self._uia_last_node_count = len(nodes)
+            self._uia_last_error = ""
+            return nodes
+        except Exception as exc:
+            self._uia_last_ms = (time.perf_counter() - t0) * 1000.0
+            self._uia_last_node_count = 0
+            self._uia_last_error = f"{type(exc).__name__}: {exc}"
             return []
 
     def capture_frame(
@@ -467,7 +907,7 @@ class WindowsDriver:
         )
 
     def act_background(self, node: SceneNode, command: Command) -> tuple[bool, str]:
-        """Cursorless UIAutomation InvokePattern / ValuePattern / SetFocus."""
+        """Cursorless UIAutomation InvokePattern / ValuePattern / SetFocus scoped to foreground window."""
         verb = command.verb
         if verb not in {"focus", "fill", "type", "click", "double"}:
             return (False, f"Unsupported Windows background verb: {verb!r}")
@@ -476,6 +916,39 @@ class WindowsDriver:
         name = node.label or ""
         bx = node.bbox_px
         action = "focus" if verb == "focus" else ("set_value" if verb in {"fill", "type"} else "invoke")
+        active = self.get_active_window()
+        try:
+            hwnd = int(active.get("window_id") or 0)
+        except (TypeError, ValueError):
+            hwnd = 0
+
+        t0 = time.perf_counter()
+        self._uia_last_op = f"act_background:{action}"
+        if self._uia_worker is not None:
+            try:
+                resp = self._uia_worker.request(
+                    {
+                        "op": "act_bg",
+                        "hwnd": hwnd,
+                        "action": action,
+                        "automation_id": auto_id,
+                        "name": name,
+                        "x": int(bx.x),
+                        "y": int(bx.y),
+                        "text": command.text or "",
+                    },
+                    timeout_s=self._ps_timeout_s,
+                )
+                self._uia_last_ms = (time.perf_counter() - t0) * 1000.0
+                ok = bool(resp.get("ok"))
+                detail = str(resp.get("detail") or "")
+                self._uia_last_error = "" if ok else detail
+                return (ok, detail)
+            except Exception as exc:
+                self._uia_last_ms = (time.perf_counter() - t0) * 1000.0
+                self._uia_last_error = f"{type(exc).__name__}: {exc}"
+                return (False, str(exc))
+
         text_literal = (command.text or "").replace("'", "''")
         auto_literal = auto_id.replace("'", "''")
         name_literal = name.replace("'", "''")
@@ -483,13 +956,26 @@ class WindowsDriver:
         script = f"""
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
-$root = [System.Windows.Automation.AutomationElement]::RootElement
+$scopeRoot = $null
+if ({hwnd} -gt 0) {{
+  try {{ $scopeRoot = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]{hwnd}) }} catch {{}}
+}}
+if ($scopeRoot -eq $null) {{
+  try {{
+    $w = [System.Windows.Automation.AutomationElement]::FocusedElement
+    while ($w -ne $null -and $w.Current.ControlType -ne [System.Windows.Automation.ControlType]::Window) {{
+      $w = [System.Windows.Automation.TreeWalker]::RawViewWalker.GetParent($w)
+    }}
+    $scopeRoot = $w
+  }} catch {{}}
+}}
+if ($scopeRoot -eq $null) {{ Write-Output '{{"ok":false,"detail":"foreground_window_not_found"}}'; exit 0 }}
 $target = $null
 $aid = '{auto_literal}'
 $nm = '{name_literal}'
 if ($aid) {{
   $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, $aid)
-  $cand = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
+  $cand = $scopeRoot.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
   foreach ($el in $cand) {{
     $r = $el.Current.BoundingRectangle
     if ([Math]::Abs($r.X - {bx.x}) -le 8 -and [Math]::Abs($r.Y - {bx.y}) -le 8) {{ $target = $el; break }}
@@ -498,9 +984,14 @@ if ($aid) {{
 }}
 if ($target -eq $null -and $nm) {{
   $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $nm)
-  $target = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
+  $cand = $scopeRoot.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
+  foreach ($el in $cand) {{
+    $r = $el.Current.BoundingRectangle
+    if ([Math]::Abs($r.X - {bx.x}) -le 16 -and [Math]::Abs($r.Y - {bx.y}) -le 16) {{ $target = $el; break }}
+  }}
+  if ($target -eq $null -and $cand.Count -gt 0) {{ $target = $cand[0] }}
 }}
-if ($target -eq $null) {{ Write-Output '{{"ok":false,"detail":"element_not_found"}}'; exit 0 }}
+if ($target -eq $null) {{ Write-Output '{{"ok":false,"detail":"element_not_found_in_foreground_window"}}'; exit 0 }}
 $act = '{action}'
 if ($act -eq 'focus') {{
   $target.SetFocus()
@@ -525,16 +1016,57 @@ if ($act -eq 'focus') {{
 """
         try:
             res = self._ps_run(script, timeout=self._ps_timeout_s)
+            self._uia_last_ms = (time.perf_counter() - t0) * 1000.0
             if res.returncode == 0 and res.stdout.strip():
                 data = json.loads(res.stdout.strip().splitlines()[-1])
-                return (bool(data.get("ok")), str(data.get("detail") or ""))
-            return (False, res.stderr.strip() or "PowerShell UIA action failed")
+                ok = bool(data.get("ok"))
+                detail = str(data.get("detail") or "")
+                self._uia_last_error = "" if ok else detail
+                return (ok, detail)
+            err = res.stderr.strip() or "PowerShell UIA action failed"
+            self._uia_last_error = err
+            return (False, err)
         except Exception as exc:
+            self._uia_last_ms = (time.perf_counter() - t0) * 1000.0
+            self._uia_last_error = f"{type(exc).__name__}: {exc}"
             return (False, str(exc))
 
+    def _open_app_target(self, target: str) -> tuple[bool, str]:
+        cleaned = (target or "").strip()
+        if not cleaned:
+            return (False, "open_app requires a target app name, file path, or URL")
+        lower = cleaned.lower()
+        resolved = cleaned if ("://" in cleaned or "\\" in cleaned or "/" in cleaned) else _WINDOWS_APP_ALIASES.get(lower, cleaned)
+
+        if self._app_opener is not None:
+            try:
+                self._app_opener(resolved)
+                return (True, f"Opened {resolved}")
+            except Exception as exc:
+                return (False, f"Failed to open {resolved!r}: {exc}")
+
+        if hasattr(os, "startfile"):
+            try:
+                os.startfile(resolved)  # type: ignore[attr-defined]
+                return (True, f"Opened {resolved}")
+            except OSError as exc:
+                # Fall back to direct executable spawn (e.g., command on PATH)
+                try:
+                    subprocess.Popen([resolved])
+                    return (True, f"Launched {resolved}")
+                except Exception:
+                    return (False, f"Failed to open {resolved!r}: {exc}")
+        try:
+            subprocess.Popen([resolved])
+            return (True, f"Launched {resolved}")
+        except Exception as exc:
+            return (False, f"Failed to open {resolved!r}: {exc}")
+
     def act_drive(self, command: Command) -> tuple[bool, str]:
-        """Win32 SendInput with SKY_EXTRA_INFO tag."""
+        """Win32 SendInput with SKY_EXTRA_INFO tag + safe Windows open_app."""
         verb = command.verb
+        if verb == "open_app":
+            return self._open_app_target(command.text or "")
         if verb in {"move", "click", "double", "scroll"}:
             x, y = command.x, command.y
             if x is None or y is None:
@@ -564,6 +1096,26 @@ if ($act -eq 'focus') {{
 
         if verb == "type":
             return self._send_unicode_text(command.text or "")
+
+        if verb == "fill":
+            x, y = command.x, command.y
+            if x is None or y is None:
+                meta_bbox = command.meta.get("bbox_px")
+                if isinstance(meta_bbox, BBoxPx):
+                    x, y = meta_bbox.center
+            if x is not None and y is not None:
+                self.takeover_detector.record_synthetic_cursor(x, y)
+                self._send_mouse_abs_move(x, y)
+                self._mouse_down = True
+                self._send_mouse_flags(MOUSEEVENTF_LEFTDOWN)
+                self._send_mouse_flags(MOUSEEVENTF_LEFTUP)
+                self._mouse_down = False
+                time.sleep(0.03)
+            self._send_key_chord(("ctrl", "a"), hold=False)
+            time.sleep(0.02)
+            ok_t, msg_t = self._send_unicode_text(command.text or "")
+            loc = f" at ({x}, {y})" if (x is not None and y is not None) else ""
+            return (ok_t, f"Filled{loc}: {msg_t}")
 
         return (False, f"Unsupported Windows drive verb: {verb!r}")
 

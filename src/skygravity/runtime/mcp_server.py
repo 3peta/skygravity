@@ -318,13 +318,15 @@ class SkyGravityMCPServer:
                     is_error=True,
                 )
             answers = await self.orchestrator.check_questions([str(q) for q in raw_qs])
-            return self._tool_result(
-                {
-                    "ok": True,
-                    "scene_revision": self.orchestrator.scene_graph.rev,
-                    "answers": [dataclasses.asdict(a) for a in answers],
-                }
-            )
+            payload_check: dict[str, Any] = {
+                "ok": True,
+                "scene_revision": self.orchestrator.scene_graph.rev,
+                "answers": [dataclasses.asdict(a) for a in answers],
+            }
+            dec_diag = getattr(self.orchestrator.decider, "last_diagnostic", None)
+            if isinstance(dec_diag, dict) and dec_diag:
+                payload_check["diagnostic"] = dict(dec_diag)
+            return self._tool_result(payload_check)
 
         if name == "sky_stop":
             return self._tool_result(self.orchestrator.emergency_stop("mcp_stop"))
@@ -449,6 +451,41 @@ class SkyGravityMCPServer:
 
     async def serve_stdio(self) -> None:
         """Serve MCP over process stdin/stdout."""
+        if sys.platform == "win32":
+            # Windows ProactorEventLoop cannot register synchronous stdin/stdout
+            # pipes with IOCP (raises OSError [WinError 6]); use thread-backed
+            # readline + flushed binary stdout instead.
+            class _ThreadStdinReader:
+                def __init__(self, stream: Any) -> None:
+                    self._stream = stream
+
+                async def readline(self) -> bytes:
+                    return await asyncio.to_thread(self._stream.readline)
+
+            class _SyncStdoutWriter:
+                def __init__(self, stream: Any) -> None:
+                    self._stream = stream
+
+                def write(self, data: bytes) -> None:
+                    self._stream.write(data)
+
+                async def drain(self) -> None:
+                    await asyncio.to_thread(self._stream.flush)
+
+                def close(self) -> None:
+                    try:
+                        self._stream.flush()
+                    except Exception:
+                        pass
+
+            reader: Any = _ThreadStdinReader(sys.stdin.buffer)
+            writer: Any = _SyncStdoutWriter(sys.stdout.buffer)
+            try:
+                await self.serve_streams(reader, writer)
+            finally:
+                writer.close()
+            return
+
         loop = asyncio.get_running_loop()
         reader = asyncio.StreamReader()
         protocol = asyncio.StreamReaderProtocol(reader)

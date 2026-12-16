@@ -37,13 +37,14 @@ class SkyGravityIntegrationTests(unittest.IsolatedAsyncioTestCase):
             timeout_s: float,
         ) -> dict[str, Any]:
             decider_calls.append({"url": url, "body": body})
-            qs = body.get("questions", [])
-            answers = []
-            for q in qs:
-                if q.get("name") == "pick":
-                    answers.append({"name": "pick", "probability": 0.0, "choice": "", "reason": "canvas element"})
+            qs = body.get("questions", {})
+            q_names = list(qs.keys()) if isinstance(qs, dict) else [q.get("name", "risk") for q in qs]
+            answers = {}
+            for name in q_names:
+                if name == "pick":
+                    answers[name] = {"noul": 0.0, "choice": "", "reason": "canvas element"}
                 else:
-                    answers.append({"name": q.get("name", "risk"), "probability": 0.1, "choice": "yes", "reason": "safe"})
+                    answers[name] = {"noul": 0.1, "choice": "yes", "reason": "safe"}
             return {"answers": answers}
 
         async def fake_grounder_post(
@@ -283,17 +284,17 @@ class SkyGravityIntegrationTests(unittest.IsolatedAsyncioTestCase):
             timeout_s: float,
         ) -> dict[str, Any]:
             decider_posts.append({"url": url, "body": body})
-            qs = body.get("questions", [])
+            qs = body.get("questions", {})
+            q_names = list(qs.keys()) if isinstance(qs, dict) else [q["name"] for q in qs]
             return {
-                "answers": [
-                    {
-                        "name": q["name"],
-                        "probability": 0.92 if idx == 0 else 0.12,
+                "answers": {
+                    q_name: {
+                        "noul": 0.92 if idx == 0 else 0.12,
                         "choice": "yes" if idx == 0 else "no",
-                        "reason": f"evaluated {q['name']}",
+                        "reason": f"evaluated {q_name}",
                     }
-                    for idx, q in enumerate(qs)
-                ]
+                    for idx, q_name in enumerate(q_names)
+                }
             }
 
         confirm_entered = asyncio.Event()
@@ -381,7 +382,8 @@ class SkyGravityIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 },
             )
             self.assertEqual(len(decider_posts), 1)
-            self.assertIn("gemini-decision-2:decide", decider_posts[0]["url"])
+            self.assertTrue(decider_posts[0]["url"].endswith("/decisions"))
+            self.assertEqual(decider_posts[0]["body"]["model"], "gemini-decision-2")
             self.assertEqual(len(decider_posts[0]["body"]["questions"]), 2)
             answers = check_res["result"]["structuredContent"]["answers"]
             self.assertEqual(len(answers), 2)

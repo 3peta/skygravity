@@ -305,6 +305,45 @@ class WindowsDriverTests(unittest.TestCase):
         self.assertEqual(inp.type, INPUT_MOUSE)
         self.assertEqual(inp.mi.dwExtraInfo, SKY_EXTRA_INFO)
 
+    def test_windows_open_app_and_scoped_background_act(self) -> None:
+        opened: list[str] = []
+        captured_scripts: list[str] = []
+
+        def fake_ps(script: str, timeout: float = 2.0) -> subprocess.CompletedProcess[str]:
+            captured_scripts.append(script)
+            return subprocess.CompletedProcess(["powershell"], 0, stdout='{"ok":true,"detail":"invoked"}', stderr="")
+
+        drv = WindowsDriver(ps_runner=fake_ps, app_opener=opened.append)
+        ok_calc, detail_calc = drv.act_drive(Command(verb="open_app", text="Calculator"))
+        self.assertTrue(ok_calc, detail_calc)
+        ok_url, detail_url = drv.act_drive(Command(verb="open_app", text="https://maps.google.com"))
+        self.assertTrue(ok_url, detail_url)
+        ok_empty, _ = drv.act_drive(Command(verb="open_app", text="   "))
+        self.assertFalse(ok_empty)
+        self.assertEqual(opened, ["calc.exe", "https://maps.google.com"])
+
+        btn = SceneNode(
+            id="e_ok",
+            role="button",
+            label="OK",
+            norm_box=(100, 100, 80, 32),
+            bbox_px=BBoxPx(100, 100, 80, 32),
+            native_handle="okBtn",
+        )
+        ok_bg, detail_bg = drv.act_background(btn, Command(verb="click", target_id="e_ok"))
+        self.assertTrue(ok_bg, detail_bg)
+        self.assertIn("$scopeRoot.FindAll", captured_scripts[0])
+        self.assertNotIn("RootElement", captured_scripts[0])
+        diag = drv.uia_diagnostics()
+        self.assertEqual(diag["last_op"], "act_background:invoke")
+        self.assertEqual(diag["last_error"], "")
+
+        # Verify act_drive supports `fill` (click + ctrl+a + unicode text) without touching live SendInput
+        drv._user32 = None
+        ok_fill, detail_fill = drv.act_drive(Command(verb="fill", x=300, y=200, text="Hello 淵野辺"))
+        self.assertTrue(ok_fill, detail_fill)
+        self.assertIn("Filled at (300, 200)", detail_fill)
+
 
 class LinuxOmarchyDriverTests(unittest.TestCase):
     def test_hyprctl_json_parsing_grim_region_and_privacy_masking(self) -> None:

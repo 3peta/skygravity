@@ -64,6 +64,7 @@ class SkyGravityOrchestrator:
                 api_key=api_key,
                 model=self.config.models.decider_model or "gemini-decision-2",
                 base_url=self.config.gemini_base_url,
+                api_key_provider=self.config.gemini_api_key,
             )
         else:
             self.decider = decider
@@ -73,6 +74,7 @@ class SkyGravityOrchestrator:
                 api_key=api_key,
                 model=self.config.models.grounder_model,
                 base_url=self.config.gemini_base_url,
+                api_key_provider=self.config.gemini_api_key,
             )
         else:
             self.grounder = grounder
@@ -85,8 +87,10 @@ class SkyGravityOrchestrator:
         self.mode: str = self.config.default_mode
         self.scene_graph: SceneGraph = SceneGraph()
         self.ring: FrameRingBuffer = FrameRingBuffer(capacity=16)
+        platform_name = getattr(self.driver, "platform_name", "")
         self.pid_limiter: PIDQueryLimiter = PIDQueryLimiter(
-            max_hz=0.0 if getattr(self.driver, "platform_name", "") == "mock" else 4.0
+            max_hz=0.0 if platform_name == "mock" else 4.0,
+            timeout_s=2.5 if platform_name == "windows" else 0.15,
         )
         self.resolver: TargetResolver = TargetResolver(
             self.scene_graph,
@@ -181,6 +185,17 @@ class SkyGravityOrchestrator:
             "scene_revision": self.scene_graph.rev,
         }
 
+    def provider_diagnostics(self) -> dict[str, Any]:
+        """Return latest non-secret diagnostics for decider, grounder, and OS UIA driver."""
+        diag: dict[str, Any] = {
+            "decider": dict(getattr(self.decider, "last_diagnostic", {}) or {}),
+            "grounder": dict(getattr(self.grounder, "last_diagnostic", {}) or {}),
+        }
+        uia_fn = getattr(self.driver, "uia_diagnostics", None)
+        if callable(uia_fn):
+            diag["uia"] = uia_fn()
+        return diag
+
     def status_summary(self) -> dict[str, Any]:
         """Return non-secret runtime status, scene metadata, and latency telemetry."""
         return {
@@ -194,6 +209,7 @@ class SkyGravityOrchestrator:
             "focused_id": self.scene_graph.focused_id,
             "node_count": len(self.scene_graph.nodes),
             "metrics": dict(self.metrics),
+            "diagnostics": self.provider_diagnostics(),
             "config": self.config.to_public_dict(),
         }
 
@@ -402,7 +418,10 @@ class SkyGravityOrchestrator:
         )
         if self.decider is None:
             return []
-        res = self.decider.decide(qs, frames=frames, context_text=context_text)
+        if isinstance(self.decider, GeminiDecisionClient):
+            res = self.decider.decide(qs, frames=frames, context_text=context_text, timeout_s=5.0)
+        else:
+            res = self.decider.decide(qs, frames=frames, context_text=context_text)
         if inspect.isawaitable(res):
             res = await res
         return list(res) if isinstance(res, Sequence) else [res]
@@ -513,12 +532,18 @@ class SkyGravityOrchestrator:
                 frame=res_frame,
             )
             if resolved is None:
+                detail_msg = f"Target not found: {cmd.target_id or cmd.target_query}"
+                g_diag = getattr(self.grounder, "last_diagnostic", None)
+                if isinstance(g_diag, dict) and g_diag.get("status") not in (None, "", "idle", "ok"):
+                    g_reason = g_diag.get("reason") or g_diag.get("status")
+                    g_detail = g_diag.get("detail") or ""
+                    detail_msg += f" (grounder: {g_reason}" + (f" - {g_detail})" if g_detail else ")")
                 return self._record_outcome_metrics(
                     ExecOutcome(
                         ok=False,
                         command_id=envelope.command_id,
                         status="error",
-                        detail=f"Target not found: {cmd.target_id or cmd.target_query}",
+                        detail=detail_msg,
                         new_scene_revision=self.scene_graph.rev,
                     ),
                     t0,
