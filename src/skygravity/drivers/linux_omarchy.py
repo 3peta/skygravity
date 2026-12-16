@@ -391,15 +391,28 @@ class LinuxOmarchyDriver:
                     return out
             except Exception:
                 pass
+        if self._cdp is not None and self._cdp.enabled:
+            tab = self._cdp.resolve_tab()
+            if tab is not None:
+                return {
+                    "app_name": "chromium",
+                    "window_title": tab.title,
+                    "window_id": tab.tab_id,
+                    "tab_id": tab.tab_id,
+                    "page_url": tab.url,
+                    "pid": 0,
+                }
         return {"app_name": "", "window_title": "", "window_id": "", "pid": 0}
 
     def read_ax_tree(
         self,
         exclude_apps: Sequence[str] = (),
         max_nodes: int = 250,
+        *,
+        tab_id: str | None = None,
     ) -> list[RawAXNode]:
         active = self.get_active_window()
-        if matches_excluded_app(
+        if tab_id is None and matches_excluded_app(
             (str(active.get("app_name") or ""), str(active.get("window_title") or "")),
             exclude_apps,
         ):
@@ -407,8 +420,8 @@ class LinuxOmarchyDriver:
 
         # 0. Try Tier 0.5 CDP DOM bridge for Chromium/Electron browsers when reachable
         if self._cdp is not None:
-            cdp_nodes = self._cdp.read_dom_nodes(active_window=active, max_nodes=max_nodes)
-            if cdp_nodes:
+            cdp_nodes = self._cdp.read_dom_nodes(active_window=active, max_nodes=max_nodes, tab_id=tab_id)
+            if cdp_nodes or tab_id is not None:
                 return cdp_nodes
 
         # 1. Try AT-SPI2 accessible tree when available
@@ -475,7 +488,14 @@ class LinuxOmarchyDriver:
         self,
         region: BBoxPx | None = None,
         exclude_apps: Sequence[str] = (),
+        *,
+        tab_id: str | None = None,
     ) -> Frame:
+        if tab_id is not None and self._cdp is not None and self._cdp.enabled:
+            shot = self._cdp.capture_tab_screenshot(tab_id=tab_id, region=region)
+            if shot is not None:
+                return shot
+
         self._frame_seq += 1
         excluded_rects = self._get_excluded_rects(exclude_apps)
         img: Image.Image | None = None
@@ -485,6 +505,11 @@ class LinuxOmarchyDriver:
 
         if img is None and self.backend == "x11":
             img = self._capture_x11(region)
+
+        if img is None and self._cdp is not None and self._cdp.enabled:
+            shot = self._cdp.capture_tab_screenshot(region=region)
+            if shot is not None:
+                return shot
 
         if img is None:
             sw, sh = self.get_screen_size()

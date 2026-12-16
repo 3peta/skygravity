@@ -26,6 +26,7 @@ from skygravity.drivers import (
     MockOSDriver,
     create_os_driver,
     detect_overlay_backend,
+    find_chromium_executable,
 )
 from skygravity.drivers.mock import _MockWidget
 from skygravity.perception.capture import compute_diff_box
@@ -250,6 +251,24 @@ def run_doctor(platform: str = "auto") -> dict[str, Any]:
                 "fix": "",
             }
         )
+    elif selected in {"browser", "cdp", "headless"}:
+        chrome_bin = find_chromium_executable(os.environ)
+        checks.append(
+            {
+                "name": "browser_driver",
+                "ok": bool(chrome_bin),
+                "detail": (
+                    f"headless Chromium ready ({chrome_bin})"
+                    if chrome_bin
+                    else "No Chromium/Google Chrome binary found"
+                ),
+                "fix": (
+                    ""
+                    if chrome_bin
+                    else "Install google-chrome or chromium, or set SKYGRAVITY_CHROME_PATH."
+                ),
+            }
+        )
     elif selected == "mock":
         checks.append(
             {
@@ -260,21 +279,32 @@ def run_doctor(platform: str = "auto") -> dict[str, Any]:
             }
         )
 
+    is_browser_platform = selected in {"browser", "cdp", "headless"}
     if selected != "mock":
         cdp = CDPBrowserBridge(env=os.environ, timeout_s=0.15)
         cdp_ok, cdp_detail, _ = cdp.probe(force=True)
-        checks.append(
-            {
-                "name": "cdp_bridge",
-                "ok": cdp_ok,
-                "detail": cdp_detail,
-                "fix": (
-                    ""
-                    if cdp_ok
-                    else "Optional Tier 0.5 DOM bridge: launch Chrome/Chromium with --remote-debugging-port=9222 (or set SKYGRAVITY_CDP_URL)."
-                ),
-            }
-        )
+        if is_browser_platform and not cdp_ok:
+            checks.append(
+                {
+                    "name": "cdp_bridge",
+                    "ok": True,
+                    "detail": "managed auto-launch (CDPBrowserDriver starts an isolated headless Chromium on demand)",
+                    "fix": "",
+                }
+            )
+        else:
+            checks.append(
+                {
+                    "name": "cdp_bridge",
+                    "ok": cdp_ok,
+                    "detail": cdp_detail,
+                    "fix": (
+                        ""
+                        if cdp_ok
+                        else "Optional Tier 0.5 DOM bridge: launch Chrome/Chromium with --remote-debugging-port=9222 (or set SKYGRAVITY_CDP_URL)."
+                    ),
+                }
+            )
         ov = detect_overlay_backend(platform=selected, env=os.environ)
         checks.append(
             {
@@ -291,14 +321,24 @@ def run_doctor(platform: str = "auto") -> dict[str, Any]:
         else ("win32" if selected in {"windows", "win32"} else ("linux" if selected in {"linux", "omarchy", "hyprland", "wayland", "x11"} else None))
     )
     audio_diag = detect_audio_backend(sys_platform=audio_sys_plat)
-    checks.append(
-        {
-            "name": "audio_io",
-            "ok": bool(audio_diag["ok"]),
-            "detail": f"backend={audio_diag['backend']}; {audio_diag['detail']}",
-            "fix": str(audio_diag["fix"]),
-        }
-    )
+    if is_browser_platform and not audio_diag["ok"]:
+        checks.append(
+            {
+                "name": "audio_io",
+                "ok": True,
+                "detail": f"optional in headless browser mode ({audio_diag['detail']})",
+                "fix": "",
+            }
+        )
+    else:
+        checks.append(
+            {
+                "name": "audio_io",
+                "ok": bool(audio_diag["ok"]),
+                "detail": f"backend={audio_diag['backend']}; {audio_diag['detail']}",
+                "fix": str(audio_diag["fix"]),
+            }
+        )
 
     return {
         "ok": all(c["ok"] for c in checks if c["name"] in {"python", "Pillow"}),
@@ -548,7 +588,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument(
         "--platform",
         default="auto",
-        choices=["auto", "macos", "windows", "linux", "mock"],
+        choices=["auto", "browser", "cdp", "headless", "macos", "windows", "linux", "mock"],
         help="Target OS driver platform",
     )
 
@@ -557,7 +597,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_mcp.add_argument(
         "--platform",
         default="auto",
-        choices=["auto", "macos", "windows", "linux", "mock"],
+        choices=["auto", "browser", "cdp", "headless", "macos", "windows", "linux", "mock"],
         help="Target OS driver platform",
     )
 
@@ -596,7 +636,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run.add_argument(
         "--platform",
         default="auto",
-        choices=["auto", "macos", "windows", "linux", "mock"],
+        choices=["auto", "browser", "cdp", "headless", "macos", "windows", "linux", "mock"],
         help="Target OS driver platform",
     )
     p_run.add_argument(
@@ -697,7 +737,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         driver = create_os_driver(args.platform)
         orch = SkyGravityOrchestrator(config=cfg, driver=driver)
         server = SkyGravityMCPServer(orch)
-        asyncio.run(server.serve_stdio())
+        try:
+            asyncio.run(server.serve_stdio())
+        finally:
+            close_fn = getattr(driver, "close", None)
+            if callable(close_fn):
+                close_fn()
         return 0
 
     if args.subcommand == "demo":
@@ -749,44 +794,48 @@ def main(argv: Sequence[str] | None = None) -> int:
             cfg.models.fallback_planner_model = args.planner
         driver = create_os_driver(args.platform)
         orch = SkyGravityOrchestrator(config=cfg, driver=driver)
-
-        if args.text:
-            async def _run_batch() -> list[dict[str, Any]]:
-                await orch.observe()
-                outcomes = await orch.execute_lines(args.text, mode=args.mode)
-                return [dataclasses.asdict(o) for o in outcomes]
-
-            out = asyncio.run(_run_batch())
-            all_ok = all(item.get("ok") for item in out)
-            if args.json:
-                print(json.dumps({"ok": all_ok, "outcomes": out}, ensure_ascii=False, indent=2))
-            else:
-                for item in out:
-                    print(f"[{item['status']}] {item['tier_used']} -> {item['detail']}")
-            return 0 if all_ok else 1
-
-        if args.goal:
-            res = asyncio.run(orch.run_goal(args.goal, max_steps=args.max_steps, mode=args.mode))
-            if args.json:
-                print(json.dumps(res, ensure_ascii=False, indent=2))
-            else:
-                state_tag = "DONE" if res.get("ok") else "STOPPED"
-                print(f"[{state_tag}] {res.get('summary', '')}")
-            return 0 if res.get("ok") else 1
-
         try:
-            return asyncio.run(
-                _run_interactive_live(
-                    orch,
-                    audio_backend=args.audio_backend,
-                    no_audio=args.no_audio,
-                    half_duplex=args.half_duplex,
-                    ptt=args.ptt,
-                    delta_hz=args.delta_hz,
+            if args.text:
+                async def _run_batch() -> list[dict[str, Any]]:
+                    await orch.observe()
+                    outcomes = await orch.execute_lines(args.text, mode=args.mode)
+                    return [dataclasses.asdict(o) for o in outcomes]
+
+                out = asyncio.run(_run_batch())
+                all_ok = all(item.get("ok") for item in out)
+                if args.json:
+                    print(json.dumps({"ok": all_ok, "outcomes": out}, ensure_ascii=False, indent=2))
+                else:
+                    for item in out:
+                        print(f"[{item['status']}] {item['tier_used']} -> {item['detail']}")
+                return 0 if all_ok else 1
+
+            if args.goal:
+                res = asyncio.run(orch.run_goal(args.goal, max_steps=args.max_steps, mode=args.mode))
+                if args.json:
+                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                else:
+                    state_tag = "DONE" if res.get("ok") else "STOPPED"
+                    print(f"[{state_tag}] {res.get('summary', '')}")
+                return 0 if res.get("ok") else 1
+
+            try:
+                return asyncio.run(
+                    _run_interactive_live(
+                        orch,
+                        audio_backend=args.audio_backend,
+                        no_audio=args.no_audio,
+                        half_duplex=args.half_duplex,
+                        ptt=args.ptt,
+                        delta_hz=args.delta_hz,
+                    )
                 )
-            )
-        except KeyboardInterrupt:
-            return 0
+            except KeyboardInterrupt:
+                return 0
+        finally:
+            close_fn = getattr(driver, "close", None)
+            if callable(close_fn):
+                close_fn()
 
     if args.subcommand == "profiles":
         cfg = load_config()

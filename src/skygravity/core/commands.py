@@ -23,6 +23,12 @@ VERB_ALIASES: dict[str, str] = {
     "hotkey": "press",
     "open": "open_app",
     "sleep": "wait",
+    "open_tab": "new_tab",
+    "tab_new": "new_tab",
+    "select_tab": "switch_tab",
+    "tab": "switch_tab",
+    "tab_close": "close_tab",
+    "tabs": "list_tabs",
 }
 
 
@@ -75,6 +81,10 @@ def parse_command_line(line: str) -> Command:
       - `wait 300`
       - `open_app "Calculator"`
       - `navigate "https://example.com"`
+      - `new_tab "https://example.com"` / `new_tab --bg "https://example.com"`
+      - `switch_tab tab_id` / `switch_tab @"GitHub"`
+      - `close_tab` / `close_tab tab_id`
+      - `list_tabs`
       - `circle #e_pub 32`
       - `label #e_pub "Click here to publish"`
       - `step 1 #e_title "Enter title"`
@@ -97,8 +107,50 @@ def parse_command_line(line: str) -> Command:
     verb = VERB_ALIASES.get(raw_verb, raw_verb)
     rest = tokens[1:]
 
-    if verb in {"clear"}:
-        return Command(verb="clear", raw=cleaned)
+    if verb in {"clear", "list_tabs"}:
+        return Command(verb=verb, raw=cleaned)
+
+    if verb == "new_tab":
+        background = False
+        url_parts: list[str] = []
+        for tok in rest:
+            if tok in {"--bg", "--background"}:
+                background = True
+            else:
+                url_parts.append(tok)
+        url_arg = " ".join(url_parts).strip()
+        meta = {"background": True} if background else {}
+        return Command(verb="new_tab", text=url_arg or None, raw=cleaned, meta=meta)
+
+    if verb == "switch_tab":
+        if not rest:
+            raise CommandParseError('switch_tab requires a tab_id, index, or @"query"')
+        ref = " ".join(rest).strip()
+        if ref.startswith("@"):
+            inner = ref[1:].strip()
+            if len(inner) >= 2 and inner[0] == inner[-1] and inner[0] in {'"', "'"}:
+                inner = inner[1:-1]
+            if not inner:
+                raise CommandParseError("Empty @query for switch_tab")
+            return Command(verb="switch_tab", target_query=inner, text=inner, raw=cleaned)
+        if ref.startswith("#"):
+            ref = ref[1:]
+        return Command(verb="switch_tab", text=ref, raw=cleaned)
+
+    if verb == "close_tab":
+        if not rest:
+            return Command(verb="close_tab", raw=cleaned)
+        ref = " ".join(rest).strip()
+        if ref.startswith("@"):
+            inner = ref[1:].strip()
+            if len(inner) >= 2 and inner[0] == inner[-1] and inner[0] in {'"', "'"}:
+                inner = inner[1:-1]
+            if not inner:
+                raise CommandParseError("Empty @query for close_tab")
+            return Command(verb="close_tab", target_query=inner, text=inner, raw=cleaned)
+        if ref.startswith("#"):
+            ref = ref[1:]
+        return Command(verb="close_tab", text=ref, raw=cleaned)
 
     if verb in {"click", "double", "move", "focus"}:
         if len(rest) != 1:

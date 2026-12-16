@@ -6,6 +6,7 @@ import sys
 from typing import Any
 
 from skygravity.core.contracts import OSDriver
+from .browser import CDPBrowserDriver, find_chromium_executable
 from .cdp_bridge import CDPBrowserBridge, CDPNodeHandle
 from .linux_omarchy import LinuxOmarchyDriver
 from .macos import MacOSDriver
@@ -15,7 +16,7 @@ from .windows import WindowsDriver
 
 
 def create_os_driver(platform: str | None = None, **kwargs: Any) -> OSDriver:
-    """Instantiate an OSDriver for `platform` ('mock', 'macos', 'windows', 'linux', or auto-detect)."""
+    """Instantiate an OSDriver for `platform` ('mock', 'browser', 'macos', 'windows', 'linux', or auto-detect)."""
     selected = (platform or "auto").strip().lower()
     if selected == "auto":
         if sys.platform == "darwin":
@@ -29,6 +30,8 @@ def create_os_driver(platform: str | None = None, **kwargs: Any) -> OSDriver:
 
     if selected == "mock":
         return MockOSDriver(**kwargs)
+    if selected in {"browser", "cdp", "headless", "chrome", "chromium"}:
+        return CDPBrowserDriver(**kwargs)
     if selected in {"macos", "darwin"}:
         return MacOSDriver(**kwargs)
     if selected in {"windows", "win32"}:
@@ -40,6 +43,7 @@ def create_os_driver(platform: str | None = None, **kwargs: Any) -> OSDriver:
 
 __all__ = [
     "CDPBrowserBridge",
+    "CDPBrowserDriver",
     "CDPNodeHandle",
     "DoubleEscDetector",
     "LinuxOmarchyDriver",
@@ -48,6 +52,7 @@ __all__ = [
     "OverlayAnnotation",
     "OverlayHUD",
     "detect_overlay_backend",
+    "find_chromium_executable",
     "PhysicalTakeoverDetector",
     "WindowsDriver",
     "create_os_driver",

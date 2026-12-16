@@ -1125,7 +1125,7 @@ class AnthropicVisionGrounder:
 
 _PLANNER_SYSTEM_PROMPT = (
     "You are SkyGravity's turn-based UI action planner. "
-    "Use the provided UI Scene Graph JSON (stable #id elements) and recent SceneDeltas to achieve the user's goal. "
+    "Use the provided UI Scene Graph JSON (stable #id elements), open browser tabs (when present), and recent SceneDeltas to achieve the user's goal. "
     "Valid DSL command lines:\n"
     '  fill #id "text"\n'
     '  type "text"\n'
@@ -1134,6 +1134,12 @@ _PLANNER_SYSTEM_PROMPT = (
     "  focus #id\n"
     "  press KeyName\n"
     "  scroll dx dy\n"
+    '  navigate "https://..."\n'
+    '  new_tab "https://..."\n'
+    '  new_tab --bg "https://..."\n'
+    '  switch_tab tab_id | @"title/url query"\n'
+    "  close_tab [tab_id]\n"
+    "  list_tabs\n"
     '  open_app "AppName"\n'
     '  click @"semantic label"\n'
     "Prefer #id targets from the Scene Graph. "
@@ -1208,8 +1214,9 @@ class ChatPlannerClient:
         observation: Observation,
         recent_deltas: Sequence[SceneDelta],
         step_history: Sequence[str],
+        tabs: Sequence[Mapping[str, Any]] = (),
     ) -> str:
-        scene_obj = {
+        scene_obj: dict[str, Any] = {
             "rev": observation.scene_revision,
             "app": observation.app_name,
             "window": observation.window_title,
@@ -1217,15 +1224,29 @@ class ChatPlannerClient:
             "screen": [observation.screen_width, observation.screen_height],
             "nodes": observation.nodes,
         }
+        if observation.tab_id:
+            scene_obj["tab_id"] = observation.tab_id
         deltas_obj = [d.to_wire_dict() for d in list(recent_deltas)[-5:]]
         history_list = [str(h) for h in list(step_history)[-10:]]
-        return (
-            f"Goal: {goal}\n"
-            f"SceneGraph: {json.dumps(scene_obj, ensure_ascii=False, separators=(',', ':'))}\n"
-            f"RecentDeltas: {json.dumps(deltas_obj, ensure_ascii=False, separators=(',', ':'))}\n"
-            f"StepHistory: {json.dumps(history_list, ensure_ascii=False, separators=(',', ':'))}\n"
-            'Return JSON: {"done": bool, "summary": str, "lines": [str, ...], "need_image": bool}.'
-        )
+        parts = [
+            f"Goal: {goal}",
+            f"SceneGraph: {json.dumps(scene_obj, ensure_ascii=False, separators=(',', ':'))}",
+        ]
+        if tabs:
+            compact_tabs = [
+                {
+                    "tab_id": t.get("tab_id", ""),
+                    "title": t.get("title", ""),
+                    "url": t.get("url", ""),
+                    "active": bool(t.get("active", False)),
+                }
+                for t in list(tabs)[:20]
+            ]
+            parts.append(f"OpenTabs: {json.dumps(compact_tabs, ensure_ascii=False, separators=(',', ':'))}")
+        parts.append(f"RecentDeltas: {json.dumps(deltas_obj, ensure_ascii=False, separators=(',', ':'))}")
+        parts.append(f"StepHistory: {json.dumps(history_list, ensure_ascii=False, separators=(',', ':'))}")
+        parts.append('Return JSON: {"done": bool, "summary": str, "lines": [str, ...], "need_image": bool}.')
+        return "\n".join(parts)
 
     async def plan_step(
         self,
@@ -1234,6 +1255,7 @@ class ChatPlannerClient:
         recent_deltas: Sequence[SceneDelta] = (),
         step_history: Sequence[str] = (),
         timeout_s: float | None = None,
+        tabs: Sequence[Mapping[str, Any]] = (),
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
         eff_timeout = max(0.1, float(timeout_s if timeout_s is not None else self.timeout_s))
@@ -1280,7 +1302,7 @@ class ChatPlannerClient:
                 "image_bytes_sent": image_bytes_sent,
             }
 
-        prompt = self._build_scene_prompt(goal, observation, recent_deltas, step_history)
+        prompt = self._build_scene_prompt(goal, observation, recent_deltas, step_history, tabs=tabs)
         frame = observation.frame
 
         try:

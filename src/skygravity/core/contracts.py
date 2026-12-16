@@ -210,6 +210,27 @@ class Frame:
 
 
 @dataclass(slots=True)
+class BrowserTab:
+    """Metadata describing an open browser tab/page target managed via CDP."""
+
+    tab_id: str
+    title: str = ""
+    url: str = ""
+    ws_url: str = ""
+    active: bool = False
+    index: int = 0
+
+    def to_wire_dict(self) -> dict[str, Any]:
+        return {
+            "tab_id": self.tab_id,
+            "title": self.title,
+            "url": self.url,
+            "active": self.active,
+            "index": self.index,
+        }
+
+
+@dataclass(slots=True)
 class Observation:
     """Synchronized snapshot combining SceneGraph revision, perceptual dHash, and optional frame."""
 
@@ -225,6 +246,7 @@ class Observation:
     frame: Frame | None = None
     page_url: str = ""
     page_key: str = ""
+    tab_id: str = ""
 
 
 class ActionMode:
@@ -274,9 +296,25 @@ def is_browser_address_bar(label: str, automation_id: str = "") -> bool:
 
 
 DRAW_VERBS = frozenset({"circle", "box", "label", "arrow", "step", "clear"})
-PREP_OR_READONLY_VERBS = DRAW_VERBS | frozenset({"focus", "move", "wait", "say"})
+TAB_VERBS = frozenset({"new_tab", "switch_tab", "close_tab", "list_tabs"})
+PREP_OR_READONLY_VERBS = DRAW_VERBS | frozenset({"focus", "move", "wait", "say", "list_tabs"})
 POINTER_VERBS = frozenset({"click", "double", "move", "scroll"})
-MUTATING_VERBS = frozenset({"click", "double", "scroll", "type", "fill", "press", "open_app", "navigate", "cli_bypass"})
+MUTATING_VERBS = frozenset(
+    {
+        "click",
+        "double",
+        "scroll",
+        "type",
+        "fill",
+        "press",
+        "open_app",
+        "navigate",
+        "cli_bypass",
+        "new_tab",
+        "switch_tab",
+        "close_tab",
+    }
+)
 
 
 @dataclass(slots=True)
@@ -317,6 +355,7 @@ class ActionEnvelope:
     expected_effect: str = ""
     expected_app: str = ""
     expected_window: str = ""
+    tab_id: str | None = None
 
 
 @dataclass(slots=True)
@@ -354,6 +393,7 @@ class ExecOutcome:
     tier_used: str = ""  # "tier0_bypass" | "tier1_ax_bg" | "tier2_reflex" | "tier3_drive" | "overlay"
     new_scene_revision: int | None = None
     verification: VerifyVerdict | None = None
+    tab_id: str = ""
 
 
 @dataclass(slots=True)

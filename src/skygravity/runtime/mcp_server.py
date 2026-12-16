@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import dataclasses
 import io
 import json
@@ -18,6 +19,21 @@ from skygravity import __version__
 from skygravity.core.contracts import ActionMode, BBoxPx
 from skygravity.perception.page_profiles import sanitize_page_url
 from skygravity.runtime.orchestrator import SkyGravityOrchestrator
+
+
+def _resize_frame_jpeg(jpeg_bytes: bytes, max_width: int, *, quality: int = 68) -> tuple[bytes, int, int]:
+    """Downscale a JPEG frame proportionally when wider than `max_width`."""
+    with Image.open(io.BytesIO(jpeg_bytes)) as im:
+        w, h = im.size
+        if w <= max_width or max_width <= 0:
+            return (jpeg_bytes, w, h)
+        ratio = max_width / float(w)
+        new_w = max(1, int(round(w * ratio)))
+        new_h = max(1, int(round(h * ratio)))
+        resized = im.convert("RGB").resize((new_w, new_h), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        resized.save(buf, format="JPEG", quality=max(30, min(90, int(quality))), optimize=True)
+        return (buf.getvalue(), new_w, new_h)
 
 _ALLOWED_CAPTURE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png"})
 _SENSITIVE_PATH_SEGMENTS = frozenset(
@@ -136,12 +152,76 @@ MCP_TOOLS: tuple[dict[str, Any], ...] = (
                     "minimum": 1,
                     "description": "Optional positive cap on returned nodes (prioritizing focused and interactive nodes).",
                 },
+                "tab_id": {
+                    "type": "string",
+                    "description": "Optional CDP browser tab ID, prefix, numeric index, or title/URL query to observe without switching active tab.",
+                },
+                "all_tabs": {
+                    "type": "boolean",
+                    "description": "When true, concurrently observe all open CDP browser tabs and return per-tab snapshots.",
+                    "default": False,
+                },
+                "max_image_width": {
+                    "type": "integer",
+                    "minimum": 64,
+                    "description": "Optional max pixel width for returned JPEG frames (defaults to 640px when all_tabs=true to keep payloads compact).",
+                },
+            },
+        },
+    },
+    {
+        "name": "sky_tabs",
+        "description": "Manage multiple concurrent Chromium browser tabs via CDP (list, open single/multiple URLs, switch, or close).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "open", "switch", "close"],
+                    "description": "Tab operation to perform (default: 'list').",
+                    "default": "list",
+                },
+                "url": {
+                    "type": "string",
+                    "description": "Single URL to open when action='open' (defaults to 'about:blank').",
+                },
+                "urls": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "List of URLs to open concurrently in separate tabs when action='open'.",
+                },
+                "tab_id": {
+                    "type": "string",
+                    "description": "Target tab ID, prefix, numeric index, or title/URL query for action='switch' or 'close'.",
+                },
+                "background": {
+                    "type": "boolean",
+                    "description": "When true with action='open', keep the current active tab focused while opening new tab(s) in the background.",
+                    "default": False,
+                },
+                "wait_until": {
+                    "type": "string",
+                    "enum": ["none", "domcontentloaded", "load", "networkidle"],
+                    "description": "Page load readiness to wait for when action='open' (default: 'domcontentloaded').",
+                    "default": "domcontentloaded",
+                },
+                "wait_timeout_s": {
+                    "type": "number",
+                    "minimum": 0.2,
+                    "description": "Max seconds to wait for page load readiness (default: 8.0).",
+                    "default": 8.0,
+                },
+                "force": {
+                    "type": "boolean",
+                    "description": "Bypass CDP target list cache when action='list'.",
+                    "default": True,
+                },
             },
         },
     },
     {
         "name": "sky_diff",
-        "description": "Return compact SceneDeltas recorded since `since_rev`.",
+        "description": "Return compact SceneDeltas recorded since `since_rev` (optionally scoped to `tab_id`).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -149,13 +229,17 @@ MCP_TOOLS: tuple[dict[str, Any], ...] = (
                     "type": "integer",
                     "description": "Return deltas strictly newer than this revision.",
                     "default": 0,
-                }
+                },
+                "tab_id": {
+                    "type": "string",
+                    "description": "Optional CDP browser tab ID to inspect deltas for a specific tab.",
+                },
             },
         },
     },
     {
         "name": "sky_act",
-        "description": "Execute ordered SkyGravity DSL commands with stale-scene lock and 4-layer Safety Gate.",
+        "description": "Execute ordered SkyGravity DSL commands (single tab or parallel multi-tab batch) with stale-scene lock and 4-layer Safety Gate.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -181,8 +265,25 @@ MCP_TOOLS: tuple[dict[str, Any], ...] = (
                     "type": "string",
                     "description": "Optional expected foreground window title substring; aborts with focus_mismatch if focus moved elsewhere.",
                 },
+                "tab_id": {
+                    "type": "string",
+                    "description": "Optional CDP browser tab ID, prefix, index, or title/URL query to act on without switching focus.",
+                },
+                "tab_actions": {
+                    "type": "array",
+                    "description": "Optional parallel multi-tab batch: each item specifies {tab_id, lines, scene_revision?, mode?} executed concurrently.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "tab_id": {"type": "string"},
+                            "lines": {"type": "array", "items": {"type": "string"}},
+                            "scene_revision": {"type": "integer"},
+                            "mode": {"type": "string", "enum": ["dry_run", "guide", "background", "drive"]},
+                        },
+                        "required": ["tab_id", "lines"],
+                    },
+                },
             },
-            "required": ["lines"],
         },
     },
     {
@@ -225,7 +326,7 @@ MCP_TOOLS: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "sky_status",
-        "description": "Return session state, mode, active window metadata, and latency telemetry (no secrets).",
+        "description": "Return session state, mode, active window/tab metadata, open tabs, and latency telemetry (no secrets).",
         "inputSchema": {
             "type": "object",
             "properties": {},
@@ -300,10 +401,91 @@ class SkyGravityMCPServer:
         if not isinstance(args, dict):
             args = {}
 
+        if name == "sky_tabs":
+            action = str(args.get("action") or "list").strip().lower()
+            if action == "list":
+                force = bool(args.get("force", True))
+                tabs = await self.orchestrator.list_tabs_async(force=force)
+                return self._tool_result(
+                    {
+                        "ok": True,
+                        "action": "list",
+                        "count": len(tabs),
+                        "active_tab_id": self.orchestrator.active_tab_id,
+                        "tabs": tabs,
+                    }
+                )
+            if action == "open":
+                background = bool(args.get("background", False))
+                wait_until = str(args.get("wait_until") or "domcontentloaded").strip().lower()
+                raw_wt = args.get("wait_timeout_s")
+                try:
+                    wait_timeout_s = max(0.2, float(raw_wt)) if raw_wt is not None else 8.0
+                except (TypeError, ValueError):
+                    wait_timeout_s = 8.0
+                raw_urls = args.get("urls")
+                if isinstance(raw_urls, list) and raw_urls:
+                    results = await self.orchestrator.open_tabs(
+                        [str(u) for u in raw_urls],
+                        background=background,
+                        wait_until=wait_until,
+                        wait_timeout_s=wait_timeout_s,
+                    )
+                    all_ok = all(bool(r.get("ok")) for r in results)
+                    return self._tool_result(
+                        {
+                            "ok": all_ok,
+                            "action": "open",
+                            "count": len(results),
+                            "active_tab_id": self.orchestrator.active_tab_id,
+                            "results": results,
+                        },
+                        is_error=not all_ok,
+                    )
+                url_arg = str(args.get("url") or "about:blank")
+                res = await self.orchestrator.open_tab(
+                    url_arg,
+                    background=background,
+                    wait_until=wait_until,
+                    wait_timeout_s=wait_timeout_s,
+                )
+                res["action"] = "open"
+                return self._tool_result(res, is_error=not bool(res.get("ok")))
+            if action == "switch":
+                tab_ref = args.get("tab_id")
+                if tab_ref is None or str(tab_ref).strip() == "":
+                    return self._tool_result(
+                        {"ok": False, "action": "switch", "error": "`tab_id` is required for action='switch'"},
+                        is_error=True,
+                    )
+                res = await self.orchestrator.switch_tab(tab_ref)
+                res["action"] = "switch"
+                return self._tool_result(res, is_error=not bool(res.get("ok")))
+            if action == "close":
+                tab_ref = args.get("tab_id")
+                res = await self.orchestrator.close_tab(tab_ref if (tab_ref is not None and str(tab_ref).strip()) else None)
+                res["action"] = "close"
+                return self._tool_result(res, is_error=not bool(res.get("ok")))
+            return self._tool_result(
+                {"ok": False, "error": f"Unknown sky_tabs action: {action!r}"},
+                is_error=True,
+            )
+
         if name == "sky_observe":
             include_image = bool(args.get("include_image", False))
             inline_image_b64 = bool(args.get("inline_image_b64", False))
             node_id_arg = str(args["node_id"]).strip() if args.get("node_id") else None
+            tab_id_arg = str(args["tab_id"]).strip() if args.get("tab_id") not in (None, "") else None
+            all_tabs = bool(args.get("all_tabs", False))
+            raw_max_w = args.get("max_image_width")
+            max_image_width: int | None = None
+            if raw_max_w is not None:
+                try:
+                    parsed_mw = int(raw_max_w)
+                    if parsed_mw >= 64:
+                        max_image_width = parsed_mw
+                except (TypeError, ValueError):
+                    max_image_width = None
             raw_save_arg = args.get("save_image_path")
             validated_save_path: Path | None = None
             if raw_save_arg is not None:
@@ -337,12 +519,6 @@ class SkyGravityMCPServer:
                 except (TypeError, ValueError):
                     max_nodes_cap = None
 
-            obs, delta = await self.orchestrator.observe(
-                include_frame=need_frame,
-                region=parsed_region,
-                node_id=node_id_arg,
-            )
-
             interactive_roles = frozenset(
                 {
                     "button",
@@ -365,32 +541,99 @@ class SkyGravityMCPServer:
                     or n.get("role") in interactive_roles
                 )
 
-            filtered_nodes = list(obs.nodes)
-            if interactive_only:
-                filtered_nodes = [n for n in filtered_nodes if _is_interactive(n)]
-            if filter_text:
-                filtered_nodes = [
-                    n
-                    for n in filtered_nodes
-                    if any(
-                        filter_text in str(n.get(field) or "").lower()
-                        for field in ("label", "value", "dialog", "id", "role")
+            def _filter_nodes(raw_nodes_list: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                out_nodes = list(raw_nodes_list)
+                if interactive_only:
+                    out_nodes = [n for n in out_nodes if _is_interactive(n)]
+                if filter_text:
+                    out_nodes = [
+                        n
+                        for n in out_nodes
+                        if any(
+                            filter_text in str(n.get(field) or "").lower()
+                            for field in ("label", "value", "dialog", "id", "role")
+                        )
+                    ]
+                if max_nodes_cap is not None and len(out_nodes) > max_nodes_cap:
+                    ranked = sorted(
+                        enumerate(out_nodes),
+                        key=lambda item: (
+                            0
+                            if item[1].get("focused") is True
+                            else (1 if _is_interactive(item[1]) else 2),
+                            item[0],
+                        ),
                     )
-                ]
-            if max_nodes_cap is not None and len(filtered_nodes) > max_nodes_cap:
-                ranked = sorted(
-                    enumerate(filtered_nodes),
-                    key=lambda item: (
-                        0
-                        if item[1].get("focused") is True
-                        else (1 if _is_interactive(item[1]) else 2),
-                        item[0],
-                    ),
+                    kept_indices = {idx for idx, _ in ranked[:max_nodes_cap]}
+                    out_nodes = [n for idx, n in enumerate(out_nodes) if idx in kept_indices]
+                return out_nodes
+
+            if all_tabs:
+                tab_snaps = await self.orchestrator.observe_tabs(include_frame=include_image)
+                thumb_w = max_image_width if max_image_width is not None else 640
+                tab_payloads: list[dict[str, Any]] = []
+                extra_multi: list[dict[str, Any]] = []
+                for tab_meta, t_obs, t_delta in tab_snaps:
+                    f_nodes = _filter_nodes(t_obs.nodes)
+                    entry: dict[str, Any] = {
+                        "tab_id": tab_meta.tab_id,
+                        "index": tab_meta.index,
+                        "active": tab_meta.active,
+                        "title": t_obs.window_title or tab_meta.title,
+                        "url": sanitize_page_url(t_obs.page_url or tab_meta.url),
+                        "scene_revision": t_obs.scene_revision,
+                        "focused_id": t_obs.focused_id,
+                        "nodes": f_nodes,
+                        "total_node_count": len(t_obs.nodes),
+                        "returned_node_count": len(f_nodes),
+                        "delta": t_delta.to_wire_dict(),
+                    }
+                    if t_obs.page_key:
+                        entry["page_key"] = t_obs.page_key
+                    if include_image and t_obs.frame is not None:
+                        img_bytes, img_w, img_h = await asyncio.to_thread(
+                            _resize_frame_jpeg,
+                            t_obs.frame.jpeg_bytes,
+                            thumb_w,
+                        )
+                        entry["image"] = {
+                            "mime_type": t_obs.frame.mime_type,
+                            "width": img_w,
+                            "height": img_h,
+                        }
+                        extra_multi.append(
+                            {
+                                "type": "image",
+                                "data": base64.b64encode(img_bytes).decode("ascii"),
+                                "mimeType": t_obs.frame.mime_type,
+                            }
+                        )
+                    tab_payloads.append(entry)
+                return self._tool_result(
+                    {
+                        "ok": True,
+                        "all_tabs": True,
+                        "active_tab_id": self.orchestrator.active_tab_id,
+                        "tab_count": len(tab_payloads),
+                        "tabs": tab_payloads,
+                    },
+                    extra_content=extra_multi,
                 )
-                kept_indices = {idx for idx, _ in ranked[:max_nodes_cap]}
-                filtered_nodes = [
-                    n for idx, n in enumerate(filtered_nodes) if idx in kept_indices
-                ]
+
+            try:
+                obs, delta = await self.orchestrator.observe(
+                    include_frame=need_frame,
+                    region=parsed_region,
+                    node_id=node_id_arg,
+                    tab_id=tab_id_arg,
+                )
+            except KeyError as exc:
+                return self._tool_result(
+                    {"ok": False, "status": "error", "error": str(exc)},
+                    is_error=True,
+                )
+
+            filtered_nodes = _filter_nodes(obs.nodes)
 
             payload: dict[str, Any] = {
                 "ok": True,
@@ -406,6 +649,8 @@ class SkyGravityMCPServer:
                 "returned_node_count": len(filtered_nodes),
                 "delta": delta.to_wire_dict(),
             }
+            if obs.tab_id:
+                payload["tab_id"] = obs.tab_id
             if obs.page_key:
                 payload["page_key"] = obs.page_key
             sanitized_url = sanitize_page_url(obs.page_url)
@@ -413,10 +658,19 @@ class SkyGravityMCPServer:
                 payload["page_url"] = sanitized_url
             extra: list[dict[str, Any]] = []
             if need_frame and obs.frame is not None:
+                eff_bytes = obs.frame.jpeg_bytes
+                eff_w = obs.frame.width
+                eff_h = obs.frame.height
+                if max_image_width is not None:
+                    eff_bytes, eff_w, eff_h = await asyncio.to_thread(
+                        _resize_frame_jpeg,
+                        eff_bytes,
+                        max_image_width,
+                    )
                 img_meta: dict[str, Any] = {
                     "mime_type": obs.frame.mime_type,
-                    "width": obs.frame.width,
-                    "height": obs.frame.height,
+                    "width": eff_w,
+                    "height": eff_h,
                 }
                 if obs.frame.crop_box is not None:
                     cb = obs.frame.crop_box
@@ -424,21 +678,21 @@ class SkyGravityMCPServer:
                 if validated_save_path is not None:
                     validated_save_path.parent.mkdir(parents=True, exist_ok=True)
                     if validated_save_path.suffix.lower() == ".png":
-                        with Image.open(io.BytesIO(obs.frame.jpeg_bytes)) as im:
+                        with Image.open(io.BytesIO(eff_bytes)) as im:
                             png_buf = io.BytesIO()
                             im.save(png_buf, format="PNG")
                             validated_save_path.write_bytes(png_buf.getvalue())
                     else:
-                        validated_save_path.write_bytes(obs.frame.jpeg_bytes)
+                        validated_save_path.write_bytes(eff_bytes)
                     img_meta["saved_path"] = str(validated_save_path)
                 b64_img: str | None = None
                 if inline_image_b64:
-                    b64_img = obs.frame.b64()
+                    b64_img = base64.b64encode(eff_bytes).decode("ascii")
                     img_meta["data_b64"] = b64_img
                 payload["image"] = img_meta
                 if include_image:
                     if b64_img is None:
-                        b64_img = obs.frame.b64()
+                        b64_img = base64.b64encode(eff_bytes).decode("ascii")
                     extra.append(
                         {
                             "type": "image",
@@ -450,7 +704,8 @@ class SkyGravityMCPServer:
 
         if name == "sky_diff":
             since_rev = int(args.get("since_rev", 0) or 0)
-            payload = self.orchestrator.diff_since(since_rev)
+            tab_id_arg = str(args["tab_id"]).strip() if args.get("tab_id") not in (None, "") else None
+            payload = self.orchestrator.diff_since(since_rev, tab_id=tab_id_arg)
             payload["ok"] = True
             return self._tool_result(payload)
 
@@ -467,6 +722,54 @@ class SkyGravityMCPServer:
                     is_error=True,
                 )
 
+            mode_arg = str(args["mode"]) if args.get("mode") is not None else None
+            raw_tab_actions = args.get("tab_actions")
+            if isinstance(raw_tab_actions, list) and raw_tab_actions:
+                for item in raw_tab_actions:
+                    if isinstance(item, dict) and item.get("auto_confirm"):
+                        return self._tool_result(
+                            {
+                                "ok": False,
+                                "status": "denied",
+                                "error": "auto_confirm is forbidden for MCP callers",
+                                "scene_revision": self.orchestrator.scene_graph.rev,
+                            },
+                            is_error=True,
+                        )
+                par_task = asyncio.create_task(
+                    self.orchestrator.execute_parallel(
+                        [dict(x) for x in raw_tab_actions if isinstance(x, dict)],
+                        mode=mode_arg,
+                        from_mcp=True,
+                    )
+                )
+                self._cancellable_action_tasks.add(par_task)
+                try:
+                    results = await par_task
+                except asyncio.CancelledError:
+                    return self._tool_result(
+                        {
+                            "ok": False,
+                            "status": "paused",
+                            "detail": "Preempted by sky_stop",
+                            "scene_revision": self.orchestrator.scene_graph.rev,
+                            "results": [],
+                        },
+                        is_error=True,
+                    )
+                finally:
+                    self._cancellable_action_tasks.discard(par_task)
+                all_ok = all(bool(r.get("ok")) for r in results)
+                return self._tool_result(
+                    {
+                        "ok": all_ok,
+                        "parallel": True,
+                        "active_tab_id": self.orchestrator.active_tab_id,
+                        "results": results,
+                    },
+                    is_error=not all_ok,
+                )
+
             raw_lines = args.get("lines")
             if isinstance(raw_lines, str):
                 lines: list[str] | str = raw_lines
@@ -474,15 +777,15 @@ class SkyGravityMCPServer:
                 lines = [str(x) for x in raw_lines]
             else:
                 return self._tool_result(
-                    {"ok": False, "status": "error", "error": "`lines` must be a list of command strings"},
+                    {"ok": False, "status": "error", "error": "`lines` (or `tab_actions`) must be provided"},
                     is_error=True,
                 )
 
             scene_rev = args.get("scene_revision")
             parsed_rev = int(scene_rev) if scene_rev is not None else None
-            mode_arg = str(args["mode"]) if args.get("mode") is not None else None
             expected_app = str(args.get("expected_app") or "").strip()
             expected_window = str(args.get("expected_window") or "").strip()
+            tab_id_arg = str(args["tab_id"]).strip() if args.get("tab_id") not in (None, "") else None
 
             act_task = asyncio.create_task(
                 self.orchestrator.execute_lines(
@@ -492,6 +795,7 @@ class SkyGravityMCPServer:
                     from_mcp=True,
                     expected_app=expected_app,
                     expected_window=expected_window,
+                    tab_id=tab_id_arg,
                 )
             )
             self._cancellable_action_tasks.add(act_task)
@@ -512,14 +816,24 @@ class SkyGravityMCPServer:
                 self._cancellable_action_tasks.discard(act_task)
 
             all_ok = all(o.ok for o in outcomes)
-            return self._tool_result(
-                {
-                    "ok": all_ok,
-                    "scene_revision": self.orchestrator.scene_graph.rev,
-                    "outcomes": [dataclasses.asdict(o) for o in outcomes],
-                },
-                is_error=not all_ok,
+            res_tab_id = (
+                outcomes[-1].tab_id
+                if outcomes and outcomes[-1].tab_id
+                else (tab_id_arg or self.orchestrator.active_tab_id)
             )
+            res_rev = (
+                outcomes[-1].new_scene_revision
+                if outcomes and outcomes[-1].new_scene_revision is not None
+                else self.orchestrator.scene_graph.rev
+            )
+            act_payload: dict[str, Any] = {
+                "ok": all_ok,
+                "scene_revision": res_rev,
+                "outcomes": [dataclasses.asdict(o) for o in outcomes],
+            }
+            if res_tab_id:
+                act_payload["tab_id"] = res_tab_id
+            return self._tool_result(act_payload, is_error=not all_ok)
 
         if name == "sky_guide":
             raw_lines = args.get("lines")
@@ -569,7 +883,8 @@ class SkyGravityMCPServer:
             return self._tool_result(self.orchestrator.emergency_stop("mcp_stop"))
 
         if name == "sky_status":
-            return self._tool_result(self.orchestrator.status_summary())
+            summary = await asyncio.to_thread(self.orchestrator.status_summary)
+            return self._tool_result(summary)
 
         raise KeyError(f"Unknown tool: {name!r}")
 

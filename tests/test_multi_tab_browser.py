@@ -1,0 +1,791 @@
+"""Tests for SkyGravity 0.2 concurrent multi-tab browser support and VM headless Chrome runtime."""
+
+from __future__ import annotations
+
+import asyncio
+import http.server
+import json
+import socketserver
+import threading
+import time
+import unittest
+from typing import Any
+
+from skygravity.cli import run_doctor
+from skygravity.config import SkyGravityConfig
+from skygravity.core.commands import CommandParseError, parse_command_line
+from skygravity.core.contracts import ActionMode, BBoxPx, Command, SceneNode
+from skygravity.drivers import CDPBrowserBridge, CDPBrowserDriver, CDPNodeHandle, create_os_driver, find_chromium_executable
+from skygravity.runtime.mcp_server import SkyGravityMCPServer
+from skygravity.runtime.orchestrator import SkyGravityOrchestrator
+from skygravity.safety.gate import SafetyGate
+
+
+class _MultiTabMockBackend:
+    """In-memory multi-tab CDP backend for deterministic unit tests."""
+
+    def __init__(self) -> None:
+        self.tabs: list[dict[str, Any]] = [
+            {
+                "id": "TAB_ALPHA_0001",
+                "type": "page",
+                "title": "Alpha Portal",
+                "url": "https://alpha.example.test/home",
+                "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/TAB_ALPHA_0001",
+            },
+            {
+                "id": "TAB_BETA_0002",
+                "type": "page",
+                "title": "Beta Search",
+                "url": "https://beta.example.test/search",
+                "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/TAB_BETA_0002",
+            },
+        ]
+        self.dom_state: dict[str, dict[str, Any]] = {
+            "TAB_ALPHA_0001": {
+                "title": "Alpha Portal",
+                "url": "https://alpha.example.test/home",
+                "input_val": "",
+                "clicks": 0,
+            },
+            "TAB_BETA_0002": {
+                "title": "Beta Search",
+                "url": "https://beta.example.test/search",
+                "input_val": "",
+                "clicks": 0,
+            },
+        }
+        self.activated: list[str] = []
+        self.closed: list[str] = []
+        self._seq = 2
+
+    def _id_from_ws(self, ws_url: str) -> str:
+        return ws_url.rsplit("/", 1)[-1]
+
+    def http_get_json(self, url: str, timeout: float) -> Any:
+        _ = timeout
+        if url.endswith("/json/list"):
+            return [dict(t) for t in self.tabs]
+        if url.endswith("/json/version"):
+            return {"Browser": "Chrome/Mock", "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/browser/1"}
+        return {}
+
+    def http_request(self, url: str, method: str, timeout: float) -> tuple[int, str]:
+        _ = timeout
+        if "/json/new?" in url and method == "PUT":
+            target_url = url.split("/json/new?", 1)[1]
+            self._seq += 1
+            tid = f"TAB_NEW_{self._seq:04d}"
+            entry = {
+                "id": tid,
+                "type": "page",
+                "title": f"Page {self._seq}",
+                "url": target_url,
+                "webSocketDebuggerUrl": f"ws://127.0.0.1:9222/devtools/page/{tid}",
+            }
+            self.tabs.append(entry)
+            self.dom_state[tid] = {
+                "title": entry["title"],
+                "url": target_url,
+                "input_val": "",
+                "clicks": 0,
+            }
+            return (200, json.dumps(entry))
+        if "/json/activate/" in url:
+            tid = url.rsplit("/", 1)[-1]
+            self.activated.append(tid)
+            return (200, "Target activated")
+        if "/json/close/" in url:
+            tid = url.rsplit("/", 1)[-1]
+            self.closed.append(tid)
+            self.tabs = [t for t in self.tabs if t["id"] != tid]
+            self.dom_state.pop(tid, None)
+            return (200, "Target is closing")
+        return (404, "not found")
+
+    def ws_eval(self, ws_url: str, expr: str, timeout: float) -> Any:
+        _ = timeout
+        tid = self._id_from_ws(ws_url)
+        st = self.dom_state.get(tid)
+        if st is None:
+            return {"ok": False, "detail": "tab_gone"}
+        if "querySelectorAll" in expr:
+            return {
+                "title": st["title"],
+                "url": st["url"],
+                "viewport": [1280, 800],
+                "screen_origin": [0, 0],
+                "nodes": [
+                    {
+                        "ref": f"sky_input_{tid}",
+                        "raw_role": "textbox",
+                        "label": f"Input {st['title']}",
+                        "value": st["input_val"],
+                        "editable": True,
+                        "enabled": True,
+                        "focused": False,
+                        "dialog_context": "",
+                        "automation_id": "main_input",
+                        "rect": [40, 60, 320, 40],
+                        "path": "cdp/input[0]",
+                    },
+                    {
+                        "ref": f"sky_btn_{tid}",
+                        "raw_role": "button",
+                        "label": f"Apply ({st['clicks']})",
+                        "value": "",
+                        "editable": False,
+                        "enabled": True,
+                        "focused": False,
+                        "dialog_context": "",
+                        "automation_id": "btn_apply",
+                        "rect": [40, 120, 160, 40],
+                        "path": "cdp/button[1]",
+                    },
+                ],
+            }
+        if "window.location.assign(" in expr:
+            raw_arg = expr.split("window.location.assign(", 1)[1].split(");", 1)[0]
+            new_url = json.loads(raw_arg)
+            st["url"] = new_url
+            for t in self.tabs:
+                if t["id"] == tid:
+                    t["url"] = new_url
+            return {"ok": True, "detail": "cdp_navigate"}
+        if "const verb = \"fill\"" in expr:
+            raw_text = expr.split("const text = ", 1)[1].split(";", 1)[0]
+            st["input_val"] = json.loads(raw_text)
+            return {"ok": True, "detail": "cdp_fill"}
+        if "const verb = \"click\"" in expr:
+            st["clicks"] += 1
+            return {"ok": True, "detail": "cdp_click"}
+        if "window.scrollBy" in expr:
+            return {"ok": True, "detail": "cdp_scroll"}
+        return {"ok": True, "detail": "cdp_ok"}
+
+    def make_bridge(self) -> CDPBrowserBridge:
+        return CDPBrowserBridge(
+            endpoint_url="http://127.0.0.1:9222",
+            target_cache_ttl_s=0.0,
+            http_get_json=self.http_get_json,
+            http_request=self.http_request,
+            ws_eval=self.ws_eval,
+        )
+
+
+class MultiTabDSLAndSafetyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_tab_dsl_parsing_and_safety_gate(self) -> None:
+        c_list = parse_command_line("list_tabs")
+        self.assertEqual(c_list.verb, "list_tabs")
+        self.assertEqual(parse_command_line("tabs").verb, "list_tabs")
+
+        c_new = parse_command_line('new_tab "https://example.com"')
+        self.assertEqual(c_new.verb, "new_tab")
+        self.assertEqual(c_new.text, "https://example.com")
+        self.assertFalse(bool(c_new.meta.get("background")))
+
+        c_bg = parse_command_line('open_tab --bg "https://example.org/docs"')
+        self.assertEqual(c_bg.verb, "new_tab")
+        self.assertEqual(c_bg.text, "https://example.org/docs")
+        self.assertTrue(bool(c_bg.meta.get("background")))
+
+        c_blank = parse_command_line("new_tab")
+        self.assertEqual(c_blank.verb, "new_tab")
+        self.assertIsNone(c_blank.text)
+
+        c_sw_id = parse_command_line("switch_tab TAB_ALPHA_0001")
+        self.assertEqual(c_sw_id.verb, "switch_tab")
+        self.assertEqual(c_sw_id.text, "TAB_ALPHA_0001")
+
+        c_sw_q = parse_command_line('tab @"Beta Search"')
+        self.assertEqual(c_sw_q.verb, "switch_tab")
+        self.assertEqual(c_sw_q.target_query, "Beta Search")
+
+        c_close_cur = parse_command_line("close_tab")
+        self.assertEqual(c_close_cur.verb, "close_tab")
+        self.assertIsNone(c_close_cur.text)
+
+        with self.assertRaises(CommandParseError):
+            parse_command_line("switch_tab")
+
+        # SafetyGate: Layer 1 Hard Deny on unsafe new_tab schemes even with require_confirmations=False
+        gate = SafetyGate(require_confirmations=False)
+        for bad_url in (
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,<h1>x</h1>",
+            "vbscript:msgbox(1)",
+            "https://example.com\nrm -rf /",
+        ):
+            v = await gate.evaluate(Command(verb="new_tab", text=bad_url))
+            self.assertEqual(v.decision, "deny", f"Expected deny for {bad_url!r}")
+            self.assertEqual(v.matched_rule, "hard_deny_uri_scheme")
+
+        v_ok = await gate.evaluate(Command(verb="new_tab", text="https://example.com"))
+        self.assertEqual(v_ok.decision, "allow")
+        v_blank = await gate.evaluate(Command(verb="new_tab", text=None))
+        self.assertEqual(v_blank.decision, "allow")
+        v_sw = await gate.evaluate(Command(verb="switch_tab", text="TAB_1"))
+        self.assertEqual(v_sw.decision, "allow")
+
+
+class MultiTabOrchestratorAndMCPTests(unittest.IsolatedAsyncioTestCase):
+    async def test_isolated_per_tab_scene_graphs_parallel_actions_and_mcp(self) -> None:
+        backend = _MultiTabMockBackend()
+        bridge = backend.make_bridge()
+        drv = CDPBrowserDriver(auto_launch=False, cdp_bridge=bridge)
+        cfg = SkyGravityConfig()
+        cfg.models.decider_model = "offline"
+        orch = SkyGravityOrchestrator(config=cfg, driver=drv)
+        mcp = SkyGravityMCPServer(orch)
+
+        # 1. List tabs via MCP sky_tabs
+        res_list = await mcp._handle_tool_call({"name": "sky_tabs", "arguments": {"action": "list"}})
+        self.assertFalse(res_list["isError"])
+        tabs_payload = res_list["structuredContent"]
+        self.assertEqual(tabs_payload["count"], 2)
+        tab_a = tabs_payload["tabs"][0]["tab_id"]
+        tab_b = tabs_payload["tabs"][1]["tab_id"]
+        self.assertEqual(tab_a, "TAB_ALPHA_0001")
+        self.assertEqual(tab_b, "TAB_BETA_0002")
+
+        # 2. Concurrently observe ALL tabs via MCP sky_observe(all_tabs=True)
+        res_obs_all = await mcp._handle_tool_call(
+            {"name": "sky_observe", "arguments": {"all_tabs": True, "interactive_only": True}}
+        )
+        self.assertFalse(res_obs_all["isError"])
+        obs_all = res_obs_all["structuredContent"]
+        self.assertTrue(obs_all["all_tabs"])
+        self.assertEqual(obs_all["tab_count"], 2)
+        nodes_a = obs_all["tabs"][0]["nodes"]
+        nodes_b = obs_all["tabs"][1]["nodes"]
+        # Stable IDs must NOT collide across tabs even though both have automation_id="main_input"
+        ids_a = {n["id"] for n in nodes_a}
+        ids_b = {n["id"] for n in nodes_b}
+        self.assertTrue(ids_a.isdisjoint(ids_b), f"Expected disjoint IDs across tabs: {ids_a} vs {ids_b}")
+
+        rev_a_before = obs_all["tabs"][0]["scene_revision"]
+        rev_b_before = obs_all["tabs"][1]["scene_revision"]
+        self.assertEqual(rev_a_before, 1)
+        self.assertEqual(rev_b_before, 1)
+
+        # 3. Act on tab B in the background via MCP sky_act(tab_id=tab_b) without switching active tab A
+        self.assertEqual(orch.active_tab_id, tab_a)
+        res_act_b = await mcp._handle_tool_call(
+            {
+                "name": "sky_act",
+                "arguments": {
+                    "tab_id": tab_b,
+                    "scene_revision": rev_b_before,
+                    "lines": ['fill @"Input Beta Search" "quantum"'],
+                },
+            }
+        )
+        self.assertFalse(res_act_b["isError"], res_act_b)
+        self.assertEqual(orch.active_tab_id, tab_a)  # Active tab untouched!
+        self.assertEqual(backend.dom_state[tab_b]["input_val"], "quantum")
+        self.assertEqual(backend.dom_state[tab_a]["input_val"], "")
+
+        # Tab A's SceneGraph revision must remain unaffected by tab B's mutation
+        diff_a = orch.diff_since(0, tab_id=tab_a)
+        diff_b = orch.diff_since(0, tab_id=tab_b)
+        self.assertEqual(diff_a["current_rev"], 1)
+        self.assertGreater(diff_b["current_rev"], 1)
+
+        # 4. Execute parallel batch across both tabs in one MCP sky_act(tab_actions=[...]) call
+        res_par = await mcp._handle_tool_call(
+            {
+                "name": "sky_act",
+                "arguments": {
+                    "tab_actions": [
+                        {"tab_id": tab_a, "lines": ['fill @"Input Alpha Portal" "hello-a"', 'click @"Apply"']},
+                        {"tab_id": tab_b, "lines": ['fill @"Input Beta Search" "hello-b"', 'click @"Apply"']},
+                    ]
+                },
+            }
+        )
+        self.assertFalse(res_par["isError"], res_par)
+        par_data = res_par["structuredContent"]
+        self.assertTrue(par_data["parallel"])
+        self.assertEqual(len(par_data["results"]), 2)
+        self.assertEqual(backend.dom_state[tab_a]["input_val"], "hello-a")
+        self.assertEqual(backend.dom_state[tab_a]["clicks"], 1)
+        self.assertEqual(backend.dom_state[tab_b]["input_val"], "hello-b")
+        self.assertEqual(backend.dom_state[tab_b]["clicks"], 1)
+
+        # 5. Security invariant: auto_confirm inside tab_actions is strictly denied
+        res_bad = await mcp._handle_tool_call(
+            {
+                "name": "sky_act",
+                "arguments": {
+                    "tab_actions": [{"tab_id": tab_a, "lines": ['click @"Apply"'], "auto_confirm": True}]
+                },
+            }
+        )
+        self.assertTrue(res_bad["isError"])
+        self.assertEqual(res_bad["structuredContent"]["status"], "denied")
+
+        # 6. Open multiple tabs via MCP sky_tabs(action="open", urls=[...], background=True)
+        res_open = await mcp._handle_tool_call(
+            {
+                "name": "sky_tabs",
+                "arguments": {
+                    "action": "open",
+                    "urls": ["https://gamma.example.test", "https://delta.example.test"],
+                    "background": True,
+                },
+            }
+        )
+        self.assertFalse(res_open["isError"], res_open)
+        self.assertEqual(res_open["structuredContent"]["count"], 2)
+        self.assertEqual(orch.active_tab_id, tab_a)  # Still on tab A
+
+        # Unsafe URL rejected inside open_tabs
+        res_unsafe = await mcp._handle_tool_call(
+            {
+                "name": "sky_tabs",
+                "arguments": {"action": "open", "url": "javascript:alert(1)"},
+            }
+        )
+        self.assertTrue(res_unsafe["isError"])
+        self.assertEqual(res_unsafe["structuredContent"]["status"], "denied")
+
+        # 7. Switch and close via DSL lines
+        sw_outcomes = await orch.execute_lines(['switch_tab @"Beta Search"', "close_tab"])
+        self.assertTrue(all(o.ok for o in sw_outcomes), sw_outcomes)
+        self.assertIn(tab_b, backend.activated)
+        self.assertIn(tab_b, backend.closed)
+        self.assertNotIn(tab_b, orch._tab_sessions)
+
+        # 8. Driver factory and doctor diagnostics for platform="browser"
+        drv2 = create_os_driver("browser", auto_launch=False, endpoint_url="")
+        self.assertIsInstance(drv2, CDPBrowserDriver)
+        doc = run_doctor(platform="browser")
+        chk_names = {c["name"] for c in doc["checks"]}
+        self.assertIn("browser_driver", chk_names)
+
+    async def test_stale_scene_isolation_url_sanitization_and_ws_pool_eviction(self) -> None:
+        backend = _MultiTabMockBackend()
+        backend.tabs[0]["url"] = "https://alpha.example.test/home?token=TOP_SECRET"
+        backend.dom_state["TAB_ALPHA_0001"]["url"] = "https://alpha.example.test/home?token=TOP_SECRET"
+        bridge = backend.make_bridge()
+        drv = CDPBrowserDriver(auto_launch=False, cdp_bridge=bridge)
+        cfg = SkyGravityConfig()
+        cfg.models.decider_model = "offline"
+        orch = SkyGravityOrchestrator(config=cfg, driver=drv)
+
+        # URL query params must be stripped in list_tabs and status_summary
+        tabs = orch.list_tabs(force=True)
+        self.assertNotIn("TOP_SECRET", json.dumps(tabs))
+        self.assertNotIn("TOP_SECRET", json.dumps(orch.status_summary()))
+
+        # Observe both tabs -> both start at rev 1
+        obs_a, _ = await orch.observe(tab_id="TAB_ALPHA_0001")
+        obs_b, _ = await orch.observe(tab_id="TAB_BETA_0002")
+        self.assertEqual(obs_a.scene_revision, 1)
+        self.assertEqual(obs_b.scene_revision, 1)
+
+        # Mutate tab B so tab B advances to rev 2 while tab A stays at rev 1
+        out_b1 = await orch.execute_lines(
+            ['fill @"Input Beta Search" "first"'],
+            scene_revision=1,
+            tab_id="TAB_BETA_0002",
+        )
+        self.assertTrue(out_b1[0].ok)
+        self.assertGreater(out_b1[0].new_scene_revision or 0, 1)
+
+        # Tab A's rev=1 is still fresh and succeeds even though tab B mutated
+        out_a = await orch.execute_lines(
+            ['fill @"Input Alpha Portal" "fresh"'],
+            scene_revision=1,
+            tab_id="TAB_ALPHA_0001",
+        )
+        self.assertTrue(out_a[0].ok, out_a)
+
+        # Stale rev=1 on tab B (without target_id baseline match) is rejected as stale_scene
+        out_b_stale = await orch.execute_lines(
+            ['fill @"Input Beta Search" "stale"'],
+            scene_revision=1,
+            tab_id="TAB_BETA_0002",
+        )
+        self.assertFalse(out_b_stale[0].ok)
+        self.assertEqual(out_b_stale[0].status, "stale_scene")
+
+        # WebSocket pool LRU eviction respects max_ws_connections
+        pool_bridge = CDPBrowserBridge(endpoint_url="http://127.0.0.1:9222", max_ws_connections=2)
+        self.addCleanup(pool_bridge.close)
+        c1 = pool_bridge._get_or_create_conn("ws://127.0.0.1:9222/devtools/page/1", 1.0)
+        c2 = pool_bridge._get_or_create_conn("ws://127.0.0.1:9222/devtools/page/2", 1.0)
+        self.assertEqual(pool_bridge.pooled_connection_count, 2)
+        # Touch c1 so c2 becomes LRU, then insert c3 -> c2 evicted
+        self.assertIs(pool_bridge._get_or_create_conn("ws://127.0.0.1:9222/devtools/page/1", 1.0), c1)
+        _c3 = pool_bridge._get_or_create_conn("ws://127.0.0.1:9222/devtools/page/3", 1.0)
+        self.assertEqual(pool_bridge.pooled_connection_count, 2)
+        self.assertIn("ws://127.0.0.1:9222/devtools/page/1", pool_bridge._ws_pool)
+        self.assertIn("ws://127.0.0.1:9222/devtools/page/3", pool_bridge._ws_pool)
+        self.assertNotIn("ws://127.0.0.1:9222/devtools/page/2", pool_bridge._ws_pool)
+        _ = c2
+
+    async def test_max_tabs_cap_browser_doctor_and_multitab_goal_planner(self) -> None:
+        backend = _MultiTabMockBackend()
+        bridge = CDPBrowserBridge(
+            endpoint_url="http://127.0.0.1:9222",
+            target_cache_ttl_s=0.0,
+            max_tabs=3,
+            http_get_json=backend.http_get_json,
+            http_request=backend.http_request,
+            ws_eval=backend.ws_eval,
+        )
+        drv = CDPBrowserDriver(auto_launch=False, cdp_bridge=bridge)
+        cfg = SkyGravityConfig()
+        cfg.models.decider_model = "offline"
+        orch = SkyGravityOrchestrator(config=cfg, driver=drv)
+
+        # Already 2 tabs open -> opening 2 more via open_tabs hits max_tabs=3 on the 2nd
+        res_batch = await orch.open_tabs(
+            ["https://one.example.test", "https://two.example.test"],
+            background=True,
+            wait_until="none",
+        )
+        self.assertTrue(res_batch[0]["ok"], res_batch)
+        self.assertFalse(res_batch[1]["ok"], res_batch)
+        self.assertIn("max_tabs", res_batch[1]["error"])
+
+        # Doctor for platform="browser" reports managed cdp_bridge and optional audio_io as ok=True
+        doc = run_doctor(platform="browser")
+        by_name = {c["name"]: c for c in doc["checks"]}
+        self.assertTrue(by_name["cdp_bridge"]["ok"])
+        self.assertTrue(by_name["audio_io"]["ok"])
+        if find_chromium_executable():
+            self.assertTrue(by_name["browser_driver"]["ok"])
+
+        # Autonomous --goal planner receives OpenTabs and can execute switch_tab + fill
+        seen_tabs_args: list[list[dict[str, Any]]] = []
+
+        class _FakeMultiTabPlanner:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            async def plan_step(
+                self,
+                goal: str,
+                observation: Any,
+                recent_deltas: Any = (),
+                step_history: Any = (),
+                tabs: Any = (),
+            ) -> dict[str, Any]:
+                _ = (goal, observation, recent_deltas, step_history)
+                self.calls += 1
+                seen_tabs_args.append(list(tabs))
+                if self.calls == 1:
+                    return {
+                        "done": False,
+                        "summary": "Switch to Beta tab",
+                        "lines": ['switch_tab @"Beta Search"'],
+                        "need_image": False,
+                    }
+                return {
+                    "done": True,
+                    "summary": "Switched to Beta tab successfully",
+                    "lines": [],
+                    "need_image": False,
+                }
+
+        goal_res = await orch.run_goal(
+            "Switch to Beta Search tab",
+            max_steps=3,
+            planner=_FakeMultiTabPlanner(),
+        )
+        self.assertTrue(goal_res["ok"], goal_res)
+        self.assertTrue(goal_res["done"])
+        self.assertGreaterEqual(len(seen_tabs_args), 2)
+        self.assertGreaterEqual(len(seen_tabs_args[0]), 2)
+        self.assertEqual(orch.active_tab_id, "TAB_BETA_0002")
+
+
+class _QuietHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, format: str, *args: Any) -> None:
+        _ = (format, args)
+
+    def do_GET(self) -> None:
+        path = self.path.strip("/") or "index"
+        if path == "slow":
+            time.sleep(0.15)
+            html = """<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Slow Page</title></head>
+<body><h1>Loaded After Delay</h1><button id="slow_btn">Slow Ready</button></body>
+</html>"""
+        elif path == "child_frame":
+            html = """<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Child Frame</title></head>
+<body style="margin:0;padding:8px;">
+  <button id="iframe_btn" type="button" onclick="
+    document.getElementById('iframe_out').textContent = 'FrameClicked:' + event.isTrusted;
+  ">Iframe Action</button>
+  <h3 id="iframe_out">FrameInit</h3>
+</body>
+</html>"""
+        elif path == "advanced":
+            html = """<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Advanced Lab</title></head>
+<body style="font-family: sans-serif; padding: 20px;">
+  <h1>Advanced Controls</h1>
+  <select id="plan_select" aria-label="Plan">
+    <option value="free">Free</option>
+    <option value="pro">Pro</option>
+    <option value="enterprise">Enterprise</option>
+  </select>
+  <button id="dialog_btn" type="button" onclick="
+    alert('Info alert');
+    const ans = confirm('Confirm risky?');
+    document.getElementById('dialog_status').textContent = 'DialogHandled:' + ans;
+  ">Trigger Dialog</button>
+  <h2 id="dialog_status">NoDialog</h2>
+  <div id="shadow_host"></div>
+  <iframe id="child_iframe" src="/child_frame" style="width:320px;height:120px;border:1px solid #ccc;"></iframe>
+  <script>
+    const host = document.getElementById('shadow_host');
+    const root = host.attachShadow({mode: 'open'});
+    root.innerHTML = '<button id="shadow_btn" type="button">Shadow Click</button><h3 id="shadow_out">ShadowInit</h3>';
+    root.getElementById('shadow_btn').addEventListener('click', (e) => {
+      root.getElementById('shadow_out').textContent = 'ShadowTrusted:' + e.isTrusted;
+    });
+  </script>
+</body>
+</html>"""
+        else:
+            html = f"""<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Tab-{path}</title></head>
+<body style="font-family: sans-serif; padding: 20px;">
+  <h1>Workspace {path}</h1>
+  <input id="note_input" type="text" aria-label="Note {path}" value="" />
+  <button id="save_btn" type="button" onclick="
+    const v = document.getElementById('note_input').value;
+    window.__count = (window.__count || 0) + 1;
+    document.getElementById('status_heading').textContent = 'Saved:' + v + ':' + window.__count;
+  ">Save {path}</button>
+  <h2 id="status_heading">Ready-{path}</h2>
+</body>
+</html>"""
+        body = html.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class _ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+
+
+class RealHeadlessChromeMultiTabE2ETests(unittest.IsolatedAsyncioTestCase):
+    """Live E2E tests exercising real headless Google Chrome with concurrent multi-tab CDP in this VM."""
+
+    async def test_live_vm_headless_chrome_concurrent_three_tabs(self) -> None:
+        chrome_bin = find_chromium_executable()
+        if not chrome_bin:
+            self.skipTest("No Chromium/Google Chrome executable available in environment")
+
+        httpd = _ThreadedHTTPServer(("127.0.0.1", 0), _QuietHandler)
+        port = httpd.server_address[1]
+        srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        srv_thread.start()
+        self.addCleanup(httpd.shutdown)
+        self.addCleanup(httpd.server_close)
+
+        driver = CDPBrowserDriver(headless=True, width=1280, height=800, auto_launch=True)
+        self.addCleanup(driver.close)
+
+        ok, detail = await asyncio.to_thread(driver.start)
+        self.assertTrue(ok, f"Headless Chrome failed to start: {detail}")
+
+        cfg = SkyGravityConfig()
+        cfg.models.decider_model = "offline"
+        orch = SkyGravityOrchestrator(config=cfg, driver=driver)
+        mcp = SkyGravityMCPServer(orch)
+
+        # Open 3 tabs concurrently with wait_until="load" (no manual polling loop required!)
+        urls = [
+            f"http://127.0.0.1:{port}/alpha",
+            f"http://127.0.0.1:{port}/beta",
+            f"http://127.0.0.1:{port}/gamma",
+        ]
+        open_res = await orch.open_tabs(urls, background=True, wait_until="load")
+        self.assertEqual(len(open_res), 3)
+        self.assertTrue(all(r["ok"] for r in open_res), open_res)
+        tab_ids = [r["tab"]["tab_id"] for r in open_res]
+        self.assertEqual(len(set(tab_ids)), 3)
+
+        snaps = await orch.observe_tabs(tab_ids=tab_ids, include_frame=False)
+        self.assertEqual(len(snaps), 3)
+        for name, (_, obs, _) in zip(("alpha", "beta", "gamma"), snaps):
+            labels = [n["label"] for n in obs.nodes]
+            self.assertTrue(any(f"Note {name}" in lbl for lbl in labels), f"Missing input in {name}: {labels}")
+            self.assertTrue(any(f"Save {name}" in lbl for lbl in labels), f"Missing button in {name}: {labels}")
+
+        # Verify WebSocket connection pool holds persistent connections for all 3 tabs
+        self.assertGreaterEqual(driver.cdp.pooled_connection_count, 3)
+
+        # Execute independent fill + click on ALL 3 TABS CONCURRENTLY without switching active tab!
+        active_before = orch.active_tab_id
+        t_par0 = time.perf_counter()
+        par_res = await mcp._handle_tool_call(
+            {
+                "name": "sky_act",
+                "arguments": {
+                    "tab_actions": [
+                        {
+                            "tab_id": tab_ids[0],
+                            "lines": ['fill @"Note alpha" "A-100"', 'click @"Save alpha"'],
+                        },
+                        {
+                            "tab_id": tab_ids[1],
+                            "lines": ['fill @"Note beta" "B-200"', 'click @"Save beta"'],
+                        },
+                        {
+                            "tab_id": tab_ids[2],
+                            "lines": ['fill @"Note gamma" "C-300"', 'click @"Save gamma"'],
+                        },
+                    ]
+                },
+            }
+        )
+        par_ms = (time.perf_counter() - t_par0) * 1000.0
+        self.assertFalse(par_res["isError"], par_res)
+        self.assertEqual(orch.active_tab_id, active_before)
+        self.assertLess(par_ms, 5000.0, f"Concurrent 3-tab act unexpectedly slow: {par_ms:.1f}ms")
+
+        # Re-observe all 3 tabs concurrently and verify every tab's DOM mutated independently
+        snaps_after = await orch.observe_tabs(tab_ids=tab_ids, include_frame=False)
+        expected_statuses = ("Saved:A-100:1", "Saved:B-200:1", "Saved:C-300:1")
+        for expected, (_, obs, _) in zip(expected_statuses, snaps_after):
+            labels = [n["label"] for n in obs.nodes]
+            self.assertTrue(
+                any(expected in lbl for lbl in labels),
+                f"Expected {expected!r} in tab {obs.tab_id} labels: {labels}",
+            )
+
+        # Capture a full-res screenshot from a background tab without activating it
+        bg_obs, _ = await orch.observe(tab_id=tab_ids[1], include_frame=True)
+        self.assertIsNotNone(bg_obs.frame)
+        assert bg_obs.frame is not None
+        self.assertGreater(len(bg_obs.frame.jpeg_bytes), 500)
+        self.assertEqual(bg_obs.frame.width, 1280)
+        self.assertEqual(orch.active_tab_id, active_before)
+
+        # MCP sky_observe(all_tabs=True, include_image=True) automatically downscales thumbnails to 640px
+        all_img_res = await mcp._handle_tool_call(
+            {"name": "sky_observe", "arguments": {"all_tabs": True, "include_image": True}}
+        )
+        self.assertFalse(all_img_res["isError"])
+        for t_entry in all_img_res["structuredContent"]["tabs"]:
+            if "image" in t_entry:
+                self.assertLessEqual(t_entry["image"]["width"], 640)
+
+        # Switch to tab 2, then close tab 0 and tab 2
+        sw = await orch.switch_tab(tab_ids[2])
+        self.assertTrue(sw["ok"], sw)
+        self.assertEqual(orch.active_tab_id, tab_ids[2])
+
+        cl0 = await orch.close_tab(tab_ids[0])
+        self.assertTrue(cl0["ok"], cl0)
+        cl2 = await orch.close_tab(tab_ids[2])
+        self.assertTrue(cl2["ok"], cl2)
+        remaining_ids = {t["tab_id"] for t in await orch.list_tabs_async(force=True)}
+        self.assertNotIn(tab_ids[0], remaining_ids)
+        self.assertNotIn(tab_ids[2], remaining_ids)
+        self.assertIn(tab_ids[1], remaining_ids)
+
+        # Clean shutdown terminates managed Chromium process
+        proc = driver._proc
+        await asyncio.to_thread(driver.close)
+        if proc is not None:
+            self.assertIsNotNone(proc.poll())
+
+    async def test_live_vm_wait_until_js_dialogs_shadow_dom_iframe_select_and_trusted_click(self) -> None:
+        chrome_bin = find_chromium_executable()
+        if not chrome_bin:
+            self.skipTest("No Chromium/Google Chrome executable available in environment")
+
+        httpd = _ThreadedHTTPServer(("127.0.0.1", 0), _QuietHandler)
+        port = httpd.server_address[1]
+        srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        srv_thread.start()
+        self.addCleanup(httpd.shutdown)
+        self.addCleanup(httpd.server_close)
+
+        driver = CDPBrowserDriver(headless=True, width=1280, height=800, auto_launch=True)
+        self.addCleanup(driver.close)
+
+        cfg = SkyGravityConfig()
+        cfg.models.decider_model = "offline"
+        orch = SkyGravityOrchestrator(config=cfg, driver=driver)
+
+        # 1. Open slow-loading tab & advanced lab tab concurrently with wait_until="load"
+        opened = await orch.open_tabs(
+            [f"http://127.0.0.1:{port}/slow", f"http://127.0.0.1:{port}/advanced"],
+            background=False,
+            wait_until="load",
+        )
+        self.assertTrue(all(r["ok"] for r in opened), opened)
+        slow_tid = opened[0]["tab"]["tab_id"]
+        adv_tid = opened[1]["tab"]["tab_id"]
+        # Deterministic active tab when background=False -> last opened tab
+        self.assertEqual(orch.active_tab_id, adv_tid)
+
+        # Slow tab DOM is already loaded immediately with zero polling
+        slow_obs, _ = await orch.observe(tab_id=slow_tid)
+        self.assertTrue(any("Slow Ready" in n["label"] for n in slow_obs.nodes), slow_obs.nodes)
+
+        # 2. Observe advanced lab: must detect <select>, Shadow DOM button, and same-origin iframe button
+        adv_obs, _ = await orch.observe(tab_id=adv_tid)
+        adv_labels = [n["label"] for n in adv_obs.nodes]
+        self.assertTrue(any("Plan" in lbl for lbl in adv_labels), f"Missing <select>: {adv_labels}")
+        self.assertTrue(any("Shadow Click" in lbl for lbl in adv_labels), f"Missing Shadow DOM button: {adv_labels}")
+        self.assertTrue(any("Iframe Action" in lbl for lbl in adv_labels), f"Missing iframe button: {adv_labels}")
+
+        # 3. <select> fill selects matching option text ("Pro")
+        sel_out = await orch.execute_lines(['fill @"Plan" "Pro"'], tab_id=adv_tid)
+        self.assertTrue(sel_out[0].ok, sel_out)
+        adv_after_sel, _ = await orch.observe(tab_id=adv_tid)
+        plan_node = next(n for n in adv_after_sel.nodes if "Plan" in n["label"])
+        self.assertEqual(plan_node.get("value"), "Pro")
+
+        # 4. Shadow DOM button click fires with isTrusted=true via CDP Input.dispatchMouseEvent
+        sh_out = await orch.execute_lines(['click @"Shadow Click"'], tab_id=adv_tid)
+        self.assertTrue(sh_out[0].ok, sh_out)
+        adv_after_sh, _ = await orch.observe(tab_id=adv_tid)
+        self.assertTrue(
+            any("ShadowTrusted:true" in n["label"] for n in adv_after_sh.nodes),
+            f"Expected ShadowTrusted:true in {[n['label'] for n in adv_after_sh.nodes]}",
+        )
+
+        # 5. Same-origin iframe button click fires with isTrusted=true using composed iframe offsets
+        if_out = await orch.execute_lines(['click @"Iframe Action"'], tab_id=adv_tid)
+        self.assertTrue(if_out[0].ok, if_out)
+        adv_after_if, _ = await orch.observe(tab_id=adv_tid)
+        self.assertTrue(
+            any("FrameClicked:true" in n["label"] for n in adv_after_if.nodes),
+            f"Expected FrameClicked:true in {[n['label'] for n in adv_after_if.nodes]}",
+        )
+
+        # 6. JS alert() + confirm() dialogs are auto-handled without hanging (confirm safely dismissed as false)
+        dlg_out = await orch.execute_lines(['click @"Trigger Dialog"'], tab_id=adv_tid)
+        self.assertTrue(dlg_out[0].ok, dlg_out)
+        adv_after_dlg, _ = await orch.observe(tab_id=adv_tid)
+        self.assertTrue(
+            any("DialogHandled:false" in n["label"] for n in adv_after_dlg.nodes),
+            f"Expected DialogHandled:false in {[n['label'] for n in adv_after_dlg.nodes]}",
+        )
+        dialogs = driver.cdp.recent_dialogs()
+        self.assertGreaterEqual(len(dialogs), 2, f"Expected recorded alert+confirm dialogs, got {dialogs}")
+        self.assertEqual([d["type"] for d in dialogs[:2]], ["alert", "confirm"])
+
+
+if __name__ == "__main__":
+    unittest.main()

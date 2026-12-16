@@ -371,7 +371,7 @@ class SafetyGate:
     ) -> SafetyVerdict:
         """Evaluate a Command across all 4 safety layers."""
         # Non-mutating draw/noop commands are immediately allowed
-        if command.is_draw_only() or command.verb in {"say", "wait", "move"}:
+        if command.is_draw_only() or command.verb in {"say", "wait", "move", "list_tabs", "switch_tab", "close_tab"}:
             return SafetyVerdict("allow", "non_mutating_command", 0.0, "draw_or_noop")
 
         # ------------------------------------------------------------------
@@ -397,6 +397,34 @@ class SafetyGate:
                 reason="safe_http_navigate",
                 risk_score=0.1,
                 matched_rule="safe_http_navigate",
+            )
+
+        if command.verb == "new_tab":
+            raw_url = (command.text or "").strip()
+            if not raw_url or raw_url.lower() == "about:blank":
+                return SafetyVerdict(
+                    decision="allow",
+                    reason="safe_blank_new_tab",
+                    risk_score=0.05,
+                    matched_rule="safe_http_new_tab",
+                )
+            low_url = raw_url.lower()
+            if (
+                _has_control_or_newline(raw_url)
+                or low_url.startswith(("javascript:", "vbscript:", "data:", "file:"))
+                or not low_url.startswith(("http://", "https://"))
+            ):
+                return SafetyVerdict(
+                    decision="deny",
+                    reason=f"blocked_unsafe_uri_scheme:{raw_url[:48]}",
+                    risk_score=1.0,
+                    matched_rule="hard_deny_uri_scheme",
+                )
+            return SafetyVerdict(
+                decision="allow",
+                reason="safe_http_new_tab",
+                risk_score=0.1,
+                matched_rule="safe_http_new_tab",
             )
 
         if command.verb in {"type", "fill", "cli_bypass"} and command.text:
