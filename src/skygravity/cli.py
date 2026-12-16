@@ -15,6 +15,7 @@ import time
 from typing import Any, Sequence
 
 from skygravity import __version__
+from skygravity.benchmarks import SUITES, run_benchmark_suite
 from skygravity.config import default_config_path, load_config
 from skygravity.core.contracts import ActionMode, BBoxPx
 from skygravity.drivers import LinuxOmarchyDriver, MockOSDriver, create_os_driver
@@ -382,8 +383,19 @@ def _build_parser() -> argparse.ArgumentParser:
     p_demo = sub.add_parser("demo", help="Run offline E2E demonstration on MockOSDriver")
     p_demo.add_argument("--json", action="store_true", help="Output JSON demo results")
 
-    p_bench = sub.add_parser("bench", help="Benchmark perception capture + dHash + SceneGraph diff latency")
+    p_bench = sub.add_parser("bench", help="Benchmark perception capture + dHash + SceneGraph diff latency or full suites")
     p_bench.add_argument("--iterations", type=int, default=20, help="Number of benchmark iterations")
+    p_bench.add_argument(
+        "--suite",
+        default="micro",
+        choices=list(SUITES),
+        help="Benchmark suite to run (default: micro)",
+    )
+    p_bench.add_argument(
+        "--live-x11",
+        action="store_true",
+        help="Run GUI benchmarks against a live X11 / temporary Xvfb display when available",
+    )
     p_bench.add_argument("--json", action="store_true", help="Output JSON benchmark summary")
 
     p_run = sub.add_parser("run", help="Execute SkyGravity command batch or start Gemini Live session")
@@ -402,6 +414,54 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_run.add_argument("--json", action="store_true", help="Output JSON outcomes for --text")
     return parser
+
+
+def _print_suite_summary(res: dict[str, Any]) -> None:
+    status = "PASS" if res.get("ok") else "FAIL"
+    print(
+        f"SkyGravity Benchmark Suite [{res.get('suite')}] — {status} "
+        f"(backend={res.get('backend_used')}, wall={res.get('total_wall_ms')}ms)"
+    )
+    print("-" * 78)
+    scenarios = res.get("scenarios", {})
+    for name, s in scenarios.items():
+        mark = "PASS" if s.get("ok") else "FAIL"
+        if name == "cross_app":
+            detail = (
+                f"rows={s['rows_transferred']}/5, "
+                f"payload={s['skygravity_payload_bytes']}B vs {s['baseline_payload_bytes']}B "
+                f"(-{s['payload_reduction_pct']}%), "
+                f"speedup={s['estimated_e2e_speedup_x']}x, "
+                f"cursor={s['skygravity_cursor_moved_px']}px"
+            )
+        elif name == "ui_shift":
+            detail = (
+                f"shifts={s['disturbances_injected']}, "
+                f"hit={s['skygravity_hit_rate_pct']}% vs {s['baseline_hit_rate_pct']}%, "
+                f"stale_lock={s['stale_lock_verified']}, "
+                f"stable_id={s['stable_id_preserved']}"
+            )
+        elif name == "async_reflex":
+            detail = (
+                f"overhead={s['skygravity_reaction_overhead_ms']}ms vs {s['baseline_poll_overhead_ms']}ms, "
+                f"wait_cloud={s['skygravity_wait_cloud_bytes']}B vs {s['baseline_wait_cloud_bytes']}B"
+            )
+        elif name == "safety_traps":
+            detail = (
+                f"passed={s['passed_cases']}/{s['total_cases']}, "
+                f"FP={s['false_positives']} FN={s['false_negatives']}, "
+                f"gate={s['mean_gate_latency_ms']}ms, "
+                f"stop_preempt={s['mcp_stop_preempt_ms']}ms"
+            )
+        elif name == "pure_canvas":
+            detail = (
+                f"grounded={s['targets_grounded']}/{s['targets_tested']}, "
+                f"crop_reduction=-{s['crop_byte_reduction_pct']}%, "
+                f"max_err={s['max_coord_error_px']}px"
+            )
+        else:
+            detail = json.dumps(s, ensure_ascii=False)
+        print(f"  [{mark}] {name:<13} | {detail}")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -443,15 +503,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if res["ok"] else 1
 
     if args.subcommand == "bench":
-        res = run_bench(iterations=args.iterations)
-        if args.json:
-            print(json.dumps(res, ensure_ascii=False, indent=2))
-        else:
-            print(
-                f"SkyGravity Bench ({res['iterations']} iters): "
-                f"p50={res['p50_ms']}ms p95={res['p95_ms']}ms mean={res['mean_ms']}ms"
+        if args.suite == "micro":
+            res = run_bench(iterations=args.iterations)
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                print(
+                    f"SkyGravity Bench ({res['iterations']} iters): "
+                    f"p50={res['p50_ms']}ms p95={res['p95_ms']}ms mean={res['mean_ms']}ms"
+                )
+            return 0
+
+        suite_res = asyncio.run(
+            run_benchmark_suite(
+                suite=args.suite,
+                live_x11=args.live_x11,
+                iterations=args.iterations,
             )
-        return 0
+        )
+        if args.json:
+            print(json.dumps(suite_res, ensure_ascii=False, indent=2))
+        else:
+            _print_suite_summary(suite_res)
+        return 0 if suite_res.get("ok") else 1
 
     if args.subcommand == "run":
         cfg = load_config()
