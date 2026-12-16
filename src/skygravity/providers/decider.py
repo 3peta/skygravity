@@ -107,6 +107,18 @@ def _tokenize_for_choice(text: str) -> set[str]:
 class OfflineHeuristicDecider:
     """Zero-latency deterministic fallback decider for EN/JA safety & UI questions."""
 
+    def __init__(self) -> None:
+        self.last_diagnostic: dict[str, Any] = {
+            "status": "ok",
+            "reason": "offline_heuristic",
+            "provider": "offline",
+            "model": "heuristic",
+            "used_model": "offline_heuristic",
+            "http_status": None,
+            "detail": "",
+            "latency_ms": 0.0,
+        }
+
     def _score_risk(self, text: str) -> tuple[float, str]:
         for pat in _HIGH_RISK_PATTERNS:
             m = pat.search(text)
@@ -179,7 +191,11 @@ class OfflineHeuristicDecider:
         self,
         questions: Sequence[DecisionQuestion],
         context_text: str = "",
+        *,
+        frames: Sequence[Frame] = (),
+        timeout_s: float | None = None,
     ) -> list[DecisionAnswer]:
+        _ = (frames, timeout_s)
         return [self.decide_one(q, context_text=context_text) for q in questions]
 
 

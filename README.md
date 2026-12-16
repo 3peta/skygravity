@@ -101,6 +101,21 @@ skygravity run --ptt
 skygravity run --no-audio
 ```
 
+マルチプロバイダー指定＆自律プランナー (`--goal`) の実行：
+```bash
+# OpenAI / OpenRouter / Groq / Anthropic / ローカル Ollama・vLLM・LM Studio / offline を役割別に組み合わせ可能
+skygravity run --platform mock --goal "タイトルを入力して下書き保存" \
+  --planner openrouter:anthropic/claude-sonnet-4-6 \
+  --decider groq:llama-3.3-70b-versatile \
+  --grounder ollama:qwen2.5vl:7b
+
+# OpenAI Realtime API を音声セッションに利用
+skygravity run --live-model openai:gpt-4o-realtime-preview --decider openai:gpt-4o-mini
+
+# 完全オフラインヒューリスティック判定
+skygravity run --decider offline --text 'click @"タイトル"'
+```
+
 MCP サーバーモードの起動：
 ```bash
 skygravity mcp
