@@ -1070,7 +1070,27 @@ class LinuxOmarchyDriver:
                 ed = acc.get_editable_text_iface()
                 if ed is None:
                     return (False, "AT-SPI EditableText unavailable")
-                ok = bool(ed.set_text_contents(command.text or ""))
+                new_text = command.text or ""
+                if verb == "type":
+                    existing = ""
+                    try:
+                        txt_iface = acc.get_text_iface()
+                        if txt_iface is not None:
+                            char_count = int(txt_iface.get_character_count() or 0)
+                            if char_count > 0:
+                                existing = str(txt_iface.get_text(0, char_count) or "")
+                    except Exception:
+                        existing = ""
+                    set_fn = getattr(ed, "set_text_contents", None)
+                    if callable(set_fn):
+                        ok = bool(set_fn(existing + new_text))
+                        return (ok, "AT-SPI append set_text_contents" if ok else "AT-SPI append set_text_contents failed")
+                    ins_fn = getattr(ed, "insert_text", None)
+                    if callable(ins_fn):
+                        ok = bool(ins_fn(len(existing), new_text, len(new_text)))
+                        return (ok, "AT-SPI insert_text" if ok else "AT-SPI insert_text failed")
+                    return (False, "AT-SPI EditableText lacks set_text_contents and insert_text")
+                ok = bool(ed.set_text_contents(new_text))
                 return (ok, "AT-SPI set_text_contents" if ok else "AT-SPI set_text_contents failed")
             if verb in {"click", "double"}:
                 act = acc.get_action_iface()

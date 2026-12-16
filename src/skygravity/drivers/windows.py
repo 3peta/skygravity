@@ -357,11 +357,17 @@ function Invoke-ActBg($req) {
   if ($act -eq "focus") {
     $target.SetFocus()
     return @{ ok = $true; detail = "focused" }
-  } elseif ($act -eq "set_value") {
+  } elseif ($act -eq "set_value" -or $act -eq "append_value") {
     $vp = $null
     if ($target.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
-      $vp.SetValue([string]($req.text))
-      return @{ ok = $true; detail = "value_set" }
+      $nextVal = [string]($req.text)
+      if ($act -eq "append_value") {
+        $curVal = ""
+        try { if ($vp.Current.Value -ne $null) { $curVal = [string]$vp.Current.Value } } catch {}
+        $nextVal = $curVal + $nextVal
+      }
+      $vp.SetValue($nextVal)
+      return @{ ok = $true; detail = $(if ($act -eq "append_value") { "value_appended" } else { "value_set" }) }
     }
     return @{ ok = $false; detail = "ValuePattern_unsupported" }
   } else {
@@ -966,7 +972,14 @@ class WindowsDriver:
         auto_id = str(node.native_handle or "")
         name = node.label or ""
         bx = node.bbox_px
-        action = "focus" if verb == "focus" else ("set_value" if verb in {"fill", "type"} else "invoke")
+        if verb == "focus":
+            action = "focus"
+        elif verb == "fill":
+            action = "set_value"
+        elif verb == "type":
+            action = "append_value"
+        else:
+            action = "invoke"
         hwnd = 0
         if node.window_id:
             try:
@@ -1054,11 +1067,18 @@ $act = '{action}'
 if ($act -eq 'focus') {{
   $target.SetFocus()
   Write-Output '{{"ok":true,"detail":"focused"}}'
-}} elseif ($act -eq 'set_value') {{
+}} elseif ($act -eq 'set_value' -or $act -eq 'append_value') {{
   $vp = $null
   if ($target.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {{
-    $vp.SetValue('{text_literal}')
-    Write-Output '{{"ok":true,"detail":"value_set"}}'
+    $nextVal = '{text_literal}'
+    if ($act -eq 'append_value') {{
+      $curVal = ''
+      try {{ if ($vp.Current.Value -ne $null) {{ $curVal = [string]$vp.Current.Value }} }} catch {{}}
+      $nextVal = $curVal + $nextVal
+    }}
+    $vp.SetValue($nextVal)
+    $det = if ($act -eq 'append_value') {{ 'value_appended' }} else {{ 'value_set' }}
+    Write-Output ('{{"ok":true,"detail":"' + $det + '"}}')
   }} else {{
     Write-Output '{{"ok":false,"detail":"ValuePattern_unsupported"}}'
   }}

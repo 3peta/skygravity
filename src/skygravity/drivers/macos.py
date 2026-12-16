@@ -986,7 +986,12 @@ class MacOSDriver:
                 return (err == 0, f"AXFocused err={err}")
             if verb in {"fill", "type"}:
                 ApplicationServices.AXUIElementSetAttributeValue(el, "AXFocused", True)
-                err = ApplicationServices.AXUIElementSetAttributeValue(el, "AXValue", command.text or "")
+                next_text = command.text or ""
+                if verb == "type":
+                    err_cur, cur_val = ApplicationServices.AXUIElementCopyAttributeValue(el, "AXValue", None)
+                    existing = str(cur_val) if (err_cur == 0 and cur_val is not None) else ""
+                    next_text = existing + next_text
+                err = ApplicationServices.AXUIElementSetAttributeValue(el, "AXValue", next_text)
                 return (err == 0, f"AXValue err={err}")
             if verb in {"click", "double"}:
                 err = ApplicationServices.AXUIElementPerformAction(el, "AXPress")
@@ -1033,7 +1038,8 @@ if (!el) {{ JSON.stringify({{ok:false, detail:"element_not_found"}}); }}
 else {{
   var v = {json.dumps(verb)};
   if (v === "focus") {{ el.focused = true; JSON.stringify({{ok:true, detail:"focused"}}); }}
-  else if (v === "fill" || v === "type") {{ el.focused = true; el.value = {text_val}; JSON.stringify({{ok:true, detail:"set_value"}}); }}
+  else if (v === "fill") {{ el.focused = true; el.value = {text_val}; JSON.stringify({{ok:true, detail:"set_value"}}); }}
+  else if (v === "type") {{ el.focused = true; var cur = ""; try {{ var cv = el.value(); cur = (cv === null || cv === undefined) ? "" : String(cv); }} catch(e) {{}} el.value = cur + {text_val}; JSON.stringify({{ok:true, detail:"append_value"}}); }}
   else {{ el.actions.byName("AXPress").perform(); JSON.stringify({{ok:true, detail:"ax_press"}}); }}
 }}
 """

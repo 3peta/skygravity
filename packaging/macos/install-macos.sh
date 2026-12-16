@@ -21,7 +21,10 @@ if [ -f "pyproject.toml" ]; then
     fi
 fi
 
+mkdir -p "${HOME}/.local/bin"
+ln -sf "${INSTALL_DIR}/venv/bin/skygravity" "${HOME}/.local/bin/skygravity"
+
 echo "Running skygravity doctor..."
 "${INSTALL_DIR}/venv/bin/python3" -m skygravity.cli doctor --json || true
-echo "Tip: add ${INSTALL_DIR}/venv/bin to your PATH to run 'skygravity' directly."
+echo "Tip: ensure ${HOME}/.local/bin (or ${INSTALL_DIR}/venv/bin) is on your PATH to run 'skygravity' directly."
 echo "SkyGravity macOS installation complete."
