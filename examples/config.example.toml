@@ -32,8 +32,32 @@ exclude_apps = [
 ]
 
 [models]
-# Gemini 4 Multi-Model Routing Configuration
+# Role-aware model routing (defaults to Gemini 4; supports `provider:model` shorthand)
+# Supported providers: gemini, openai, openai_compat, openrouter, groq, cerebras,
+#                      deepseek, together, ollama, vllm, lmstudio, anthropic, offline
 live_model = "gemini-4-live"
 decider_model = "gemini-decision-2"
 grounder_model = "gemini-3.5-flash-lite"
 fallback_planner_model = "gemini-4-hydrogen"
+
+# --- Optional Multi-Provider Examples ---
+# Mix OpenAI Realtime / OpenRouter / Groq / Anthropic / Local Ollama without changing code:
+# live_model = "openai:gpt-4o-realtime-preview"
+# decider_model = "groq:llama-3.3-70b-versatile"
+# grounder_model = "ollama:qwen2.5vl:7b"
+# fallback_planner_model = "openrouter:anthropic/claude-sonnet-4-6"
+
+# [endpoints.decider]
+# provider = "ollama"
+# base_url = "http://127.0.0.1:11434/v1"
+# use_logprobs = true
+#
+# [endpoints.grounder]
+# provider = "openai_compat"
+# base_url = "http://127.0.0.1:8000/v1"
+# api_key_env = "VLLM_API_KEY"
+#
+# [endpoints.planner]
+# provider = "anthropic"
+# api_key_env = "ANTHROPIC_API_KEY"
+

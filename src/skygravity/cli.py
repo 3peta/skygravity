@@ -30,7 +30,8 @@ from skygravity.drivers import (
 from skygravity.drivers.mock import _MockWidget
 from skygravity.perception.capture import compute_diff_box
 from skygravity.perception.scene_graph import SceneGraph
-from skygravity.providers.gemini_live import GeminiLiveClient, LiveSessionConfig
+from skygravity.providers.factory import create_live_client
+from skygravity.providers.gemini_live import LiveSessionConfig
 from skygravity.runtime.audio_io import create_audio_backend, detect_audio_backend
 from skygravity.runtime.live_runner import LiveRunnerConfig, LiveSessionRunner
 from skygravity.runtime.mcp_server import SkyGravityMCPServer
@@ -100,6 +101,32 @@ def run_doctor(platform: str = "auto") -> dict[str, Any]:
                 ""
                 if has_key
                 else "Set GEMINI_API_KEY in environment or ~/.config/skygravity/env (offline mock/demo/MCP local tools still work)."
+            ),
+        }
+    )
+
+    routing_summary: dict[str, dict[str, Any]] = {}
+    for role in ("live", "decider", "grounder", "planner"):
+        ep = cfg.resolve_role_endpoint(role)
+        routing_summary[role] = {
+            "spec": f"{ep.provider}:{ep.model}",
+            "protocol": ep.protocol,
+            "base_url": ep.base_url,
+            "ready": bool(ep.has_api_key or ep.keyless_allowed),
+        }
+    routing_ok = routing_summary["decider"]["ready"] and routing_summary["grounder"]["ready"]
+    checks.append(
+        {
+            "name": "model_routing",
+            "ok": routing_ok,
+            "detail": ", ".join(
+                f"{r}={routing_summary[r]['spec']}({'ready' if routing_summary[r]['ready'] else 'missing_key'})"
+                for r in ("live", "decider", "grounder", "planner")
+            ),
+            "fix": (
+                ""
+                if routing_ok
+                else "Set the required provider API key(s) or switch decider/grounder to local Ollama/vLLM or offline."
             ),
         }
     )
@@ -439,10 +466,11 @@ async def _run_interactive_live(
     ptt: bool = False,
     delta_hz: float = 4.0,
 ) -> int:
-    api_key = orch.config.gemini_api_key()
-    if not api_key:
+    live_ep = orch.config.resolve_role_endpoint("live")
+    if not live_ep.api_key() and not live_ep.keyless_allowed:
         print(
-            "GEMINI_API_KEY is required for interactive Gemini Live mode (or pass --text for one-shot commands).",
+            f"API key is required for interactive live mode ({live_ep.provider}:{live_ep.model}) "
+            "(or pass --text / --goal).",
             file=sys.stderr,
         )
         return 1
@@ -463,14 +491,10 @@ async def _run_interactive_live(
         orch.confirm_responder = _terminal_confirm
 
     live_cfg = LiveSessionConfig(
-        model=orch.config.models.live_model,
+        model=live_ep.model,
         max_fps=orch.config.max_fps,
     )
-    client = GeminiLiveClient(
-        cfg=live_cfg,
-        api_key=api_key,
-        base_url=orch.config.gemini_base_url,
-    )
+    client = create_live_client(orch.config, live_cfg=live_cfg)
     audio = create_audio_backend("null" if no_audio else audio_backend)
     runner_cfg = LiveRunnerConfig(
         delta_hz=delta_hz,
@@ -554,8 +578,14 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_bench.add_argument("--json", action="store_true", help="Output JSON benchmark summary")
 
-    p_run = sub.add_parser("run", help="Execute SkyGravity command batch or start Gemini Live session")
+    p_run = sub.add_parser("run", help="Execute SkyGravity command batch, --goal planner, or live voice session")
     p_run.add_argument("--text", default="", help="One-shot newline-separated SkyGravity command lines")
+    p_run.add_argument("--goal", default="", help="Execute a natural-language multi-step goal with the configured planner")
+    p_run.add_argument("--max-steps", type=int, default=8, help="Maximum planner steps for --goal (default: 8)")
+    p_run.add_argument("--live-model", default="", help="Override live voice model (e.g. openai:gpt-4o-realtime-preview)")
+    p_run.add_argument("--decider", default="", help="Override decider model (e.g. openai:gpt-4o-mini, ollama:qwen2.5:7b, offline)")
+    p_run.add_argument("--grounder", default="", help="Override grounder model (e.g. openai:gpt-4o-mini, ollama:qwen2.5vl:7b)")
+    p_run.add_argument("--planner", default="", help="Override --goal planner model (e.g. openrouter:anthropic/claude-sonnet-4-6)")
     p_run.add_argument(
         "--mode",
         default=None,
@@ -578,7 +608,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--half-duplex", action="store_true", help="Skip mic streaming while speaker is playing")
     p_run.add_argument("--ptt", action="store_true", help="Enable push-to-talk mode")
     p_run.add_argument("--delta-hz", type=float, default=4.0, help="Local UI SceneDelta poll rate in Hz")
-    p_run.add_argument("--json", action="store_true", help="Output JSON outcomes for --text")
+    p_run.add_argument("--json", action="store_true", help="Output JSON outcomes for --text or --goal")
     return parser
 
 
@@ -697,6 +727,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         cfg = load_config()
         if args.mode:
             cfg.default_mode = args.mode
+        if args.live_model:
+            cfg.models.live_model = args.live_model
+        if args.decider:
+            cfg.models.decider_model = args.decider
+        if args.grounder:
+            cfg.models.grounder_model = args.grounder
+        if args.planner:
+            cfg.models.fallback_planner_model = args.planner
         driver = create_os_driver(args.platform)
         orch = SkyGravityOrchestrator(config=cfg, driver=driver)
 
@@ -714,6 +752,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 for item in out:
                     print(f"[{item['status']}] {item['tier_used']} -> {item['detail']}")
             return 0 if all_ok else 1
+
+        if args.goal:
+            res = asyncio.run(orch.run_goal(args.goal, max_steps=args.max_steps, mode=args.mode))
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                state_tag = "DONE" if res.get("ok") else "STOPPED"
+                print(f"[{state_tag}] {res.get('summary', '')}")
+            return 0 if res.get("ok") else 1
 
         try:
             return asyncio.run(

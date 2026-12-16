@@ -36,15 +36,13 @@ from skygravity.drivers import OverlayHUD, create_os_driver
 from skygravity.perception.capture import FrameRingBuffer, crop_frame, hamming_distance
 from skygravity.perception.resolver import PIDQueryLimiter, TargetResolver
 from skygravity.perception.scene_graph import SceneGraph
-from skygravity.providers.decider import GeminiDecisionClient
-from skygravity.providers.gemini_live import GeminiLiveClient
-from skygravity.providers.grounder import GeminiVisionGrounder
+from skygravity.providers.factory import create_decider, create_grounder, create_planner
 from skygravity.safety.gate import SafetyGate
 from skygravity.safety.utterance_buffer import UtteranceSpeculativeBuffer
 
 
 class SkyGravityOrchestrator:
-    """Coordinates OS perception, 4-layer safety, 5-tier actuation, verification, and Gemini Live."""
+    """Coordinates OS perception, 4-layer safety, 5-tier actuation, verification, and Live/Planner routing."""
 
     def __init__(
         self,
@@ -52,35 +50,24 @@ class SkyGravityOrchestrator:
         driver: OSDriver | None = None,
         decider: Any = None,
         grounder: Any = None,
-        live_client: GeminiLiveClient | None = None,
+        live_client: Any = None,
         overlay: OverlayHUD | None = None,
         confirm_responder: Callable[[str, str, str], Awaitable[bool]] | None = None,
     ) -> None:
         self.config: SkyGravityConfig = config or load_config()
         self.driver: OSDriver = driver or create_os_driver()
-        api_key = self.config.gemini_api_key() or ""
 
         if decider is None:
-            self.decider: Any = GeminiDecisionClient(
-                api_key=api_key,
-                model=self.config.models.decider_model or "gemini-decision-2",
-                base_url=self.config.gemini_base_url,
-                api_key_provider=self.config.gemini_api_key,
-            )
+            self.decider: Any = create_decider(self.config)
         else:
             self.decider = decider
 
         if grounder is None:
-            self.grounder: Any = GeminiVisionGrounder(
-                api_key=api_key,
-                model=self.config.models.grounder_model,
-                base_url=self.config.gemini_base_url,
-                api_key_provider=self.config.gemini_api_key,
-            )
+            self.grounder: Any = create_grounder(self.config)
         else:
             self.grounder = grounder
 
-        self.live_client: GeminiLiveClient | None = live_client
+        self.live_client: Any = live_client
         self.overlay: OverlayHUD = overlay if overlay is not None else OverlayHUD()
         self.confirm_responder = confirm_responder
 
@@ -447,7 +434,12 @@ class SkyGravityOrchestrator:
         )
         if self.decider is None:
             return []
-        if isinstance(self.decider, GeminiDecisionClient):
+        try:
+            sig = inspect.signature(self.decider.decide)
+            has_timeout = "timeout_s" in sig.parameters
+        except (TypeError, ValueError):
+            has_timeout = False
+        if has_timeout:
             res = self.decider.decide(qs, frames=frames, context_text=context_text, timeout_s=5.0)
         else:
             res = self.decider.decide(qs, frames=frames, context_text=context_text)
@@ -964,6 +956,143 @@ class SkyGravityOrchestrator:
                 running_rev = outcome.new_scene_revision
 
         return outcomes
+
+    async def run_goal(
+        self,
+        goal: str,
+        *,
+        max_steps: int = 8,
+        mode: str | None = None,
+        planner: Any = None,
+    ) -> dict[str, Any]:
+        """Execute a natural-language multi-step goal turn-by-turn using SceneGraph JSON + SafetyGate."""
+        eff_planner = planner if planner is not None else create_planner(self.config)
+        eff_mode = mode if (mode and mode in ActionMode.ALL) else self.mode
+        steps_limit = max(1, int(max_steps))
+
+        need_image = True
+        step_history: list[str] = []
+        steps_taken: list[dict[str, Any]] = []
+        image_bytes_by_step: list[int] = []
+        last_summary = ""
+
+        for step_idx in range(1, steps_limit + 1):
+            interrupt = self.check_interrupts()
+            if interrupt is not None or self.state in {SessionState.PAUSED, SessionState.TERMINATED}:
+                return {
+                    "ok": False,
+                    "done": False,
+                    "goal": goal,
+                    "status": "paused",
+                    "summary": f"Execution blocked: session state is {self.state}",
+                    "steps": steps_taken,
+                    "final_rev": self.scene_graph.rev,
+                    "image_bytes_by_step": image_bytes_by_step,
+                }
+
+            include_frame = (step_idx == 1) or need_image
+            obs, _ = await self.observe(include_frame=include_frame)
+            if not include_frame and len(obs.nodes) == 0:
+                obs, _ = await self.observe(include_frame=True)
+
+            img_bytes = len(obs.frame.jpeg_bytes) if obs.frame is not None else 0
+            image_bytes_by_step.append(img_bytes)
+
+            plan_call = eff_planner.plan_step(
+                goal=goal,
+                observation=obs,
+                recent_deltas=list(self.delta_history)[-5:],
+                step_history=step_history,
+            )
+            plan_res = await plan_call if inspect.isawaitable(plan_call) else plan_call
+            if not isinstance(plan_res, dict):
+                return {
+                    "ok": False,
+                    "done": False,
+                    "goal": goal,
+                    "summary": "Planner returned invalid response",
+                    "error": "invalid_planner_response",
+                    "steps": steps_taken,
+                    "final_rev": self.scene_graph.rev,
+                    "image_bytes_by_step": image_bytes_by_step,
+                }
+
+            last_summary = str(plan_res.get("summary", "") or "")
+            need_image = bool(plan_res.get("need_image", False))
+
+            if plan_res.get("error"):
+                return {
+                    "ok": False,
+                    "done": False,
+                    "goal": goal,
+                    "summary": last_summary,
+                    "error": plan_res.get("error"),
+                    "steps": steps_taken,
+                    "final_rev": self.scene_graph.rev,
+                    "image_bytes_by_step": image_bytes_by_step,
+                }
+
+            lines = [str(ln).strip() for ln in (plan_res.get("lines") or ()) if str(ln).strip()]
+            outcomes: list[ExecOutcome] = []
+            if lines:
+                outcomes = await self.execute_lines(
+                    lines,
+                    scene_revision=obs.scene_revision,
+                    mode=eff_mode,
+                )
+                for ln, out in zip(lines, outcomes):
+                    step_history.append(f"step {step_idx}: {ln} -> {out.status} ({out.detail})")
+
+            steps_taken.append(
+                {
+                    "step": step_idx,
+                    "rev": obs.scene_revision,
+                    "image_bytes": img_bytes,
+                    "summary": last_summary,
+                    "lines": lines,
+                    "outcomes": [dataclasses.asdict(o) for o in outcomes],
+                    "done": bool(plan_res.get("done", False)),
+                    "need_image": need_image,
+                }
+            )
+
+            if outcomes and any(not o.ok for o in outcomes):
+                failed = next(o for o in outcomes if not o.ok)
+                return {
+                    "ok": False,
+                    "done": False,
+                    "goal": goal,
+                    "status": failed.status,
+                    "summary": last_summary or failed.detail,
+                    "detail": failed.detail,
+                    "steps": steps_taken,
+                    "final_rev": self.scene_graph.rev,
+                    "image_bytes_by_step": image_bytes_by_step,
+                }
+
+            if plan_res.get("done"):
+                return {
+                    "ok": True,
+                    "done": True,
+                    "goal": goal,
+                    "summary": last_summary,
+                    "steps": steps_taken,
+                    "final_rev": self.scene_graph.rev,
+                    "image_bytes_by_step": image_bytes_by_step,
+                }
+
+            if not lines and not need_image:
+                break
+
+        return {
+            "ok": False,
+            "done": False,
+            "goal": goal,
+            "summary": last_summary or "max_steps reached",
+            "steps": steps_taken,
+            "final_rev": self.scene_graph.rev,
+            "image_bytes_by_step": image_bytes_by_step,
+        }
 
     # --- Gemini Live event integration ---
 
