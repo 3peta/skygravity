@@ -623,6 +623,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--text", default="", help="One-shot newline-separated SkyGravity command lines")
     p_run.add_argument("--goal", default="", help="Execute a natural-language multi-step goal with the configured planner")
     p_run.add_argument("--max-steps", type=int, default=8, help="Maximum planner steps for --goal (default: 8)")
+    p_run.add_argument("--max-workers", type=int, default=5, help="Upper bound on recommended workers during --goal pre-flight triage")
+    p_run.add_argument("--no-triage", action="store_true", help="Skip pre-flight decision-model task triage before --goal")
     p_run.add_argument("--live-model", default="", help="Override live voice model (e.g. openai:gpt-4o-realtime-preview)")
     p_run.add_argument("--decider", default="", help="Override decider model (e.g. openai:gpt-4o-mini, ollama:qwen2.5:7b, offline)")
     p_run.add_argument("--grounder", default="", help="Override grounder model (e.g. openai:gpt-4o-mini, ollama:qwen2.5vl:7b)")
@@ -650,6 +652,30 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--ptt", action="store_true", help="Enable push-to-talk mode")
     p_run.add_argument("--delta-hz", type=float, default=4.0, help="Local UI SceneDelta poll rate in Hz")
     p_run.add_argument("--json", action="store_true", help="Output JSON outcomes for --text or --goal")
+
+    p_triage = sub.add_parser(
+        "triage",
+        help="Run pre-flight decision-model triage to recommend execution mode and parallel agent count",
+    )
+    p_triage.add_argument("goal", help="Natural-language task goal to triage")
+    p_triage.add_argument("--url", dest="urls", action="append", default=[], help="Candidate URL (repeatable)")
+    p_triage.add_argument("--subtask", dest="subtasks", action="append", default=[], help="Explicit subtask (repeatable)")
+    p_triage.add_argument("--max-workers", type=int, default=5, help="Upper bound on recommended workers (default: 5)")
+    p_triage.add_argument("--min-confidence", type=float, default=0.60, help="Fail-closed confidence threshold (default: 0.60)")
+    p_triage.add_argument("--solo-threshold", type=float, default=120.0, help="0ms intuition gate solo seconds threshold (default: 120s)")
+    p_triage.add_argument("--force-decider", action="store_true", help="Bypass 0ms intuition shortcut and always invoke decider")
+    p_triage.add_argument("--elapsed", type=float, default=0.0, help="Elapsed seconds so far (for mid-task escalation check)")
+    p_triage.add_argument("--steps-taken", type=int, default=0, help="Steps already taken (for mid-task escalation check)")
+    p_triage.add_argument("--discovered-items", type=int, default=0, help="Newly discovered candidate items/links on page")
+    p_triage.add_argument("--decider", default="", help="Override decider model (e.g. openai:gpt-4o-mini, ollama:qwen2.5:7b, offline)")
+    p_triage.add_argument("--context", default="", help="Optional extra context string")
+    p_triage.add_argument(
+        "--platform",
+        default="mock",
+        choices=["auto", "browser", "cdp", "headless", "macos", "windows", "linux", "mock"],
+        help="Target OS driver platform (default: mock for zero-overhead text triage)",
+    )
+    p_triage.add_argument("--json", action="store_true", help="Output JSON triage payload")
 
     p_prof = sub.add_parser("profiles", help="List, inspect, or clear cached Per-Page Profiles")
     p_prof.add_argument(
@@ -811,7 +837,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return 0 if all_ok else 1
 
             if args.goal:
-                res = asyncio.run(orch.run_goal(args.goal, max_steps=args.max_steps, mode=args.mode))
+                res = asyncio.run(
+                    orch.run_goal(
+                        args.goal,
+                        max_steps=args.max_steps,
+                        mode=args.mode,
+                        preflight_triage=not bool(args.no_triage),
+                        max_workers=args.max_workers,
+                    )
+                )
                 if args.json:
                     print(json.dumps(res, ensure_ascii=False, indent=2))
                 else:
@@ -832,6 +866,51 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             except KeyboardInterrupt:
                 return 0
+        finally:
+            close_fn = getattr(driver, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+    if args.subcommand == "triage":
+        cfg = load_config()
+        if args.decider:
+            cfg.models.decider_model = args.decider
+        driver = create_os_driver(args.platform)
+        orch = SkyGravityOrchestrator(config=cfg, driver=driver)
+        try:
+            triage_res = asyncio.run(
+                orch.triage_task(
+                    args.goal,
+                    urls=list(args.urls or ()),
+                    subtasks=list(args.subtasks or ()),
+                    max_workers=args.max_workers,
+                    min_confidence=args.min_confidence,
+                    include_tabs=(args.platform != "mock"),
+                    include_frame=False,
+                    context=args.context,
+                    respect_intuition=not bool(args.force_decider),
+                    solo_threshold_s=args.solo_threshold,
+                    elapsed_s=args.elapsed,
+                    steps_taken=args.steps_taken,
+                    discovered_items=args.discovered_items,
+                )
+            )
+            payload = triage_res.to_wire_dict()
+            payload["ok"] = True
+            if args.json:
+                print(json.dumps(payload, ensure_ascii=False, indent=2))
+            else:
+                int_dec = triage_res.intuition.get("decision", "")
+                est_s = triage_res.intuition.get("estimated_solo_seconds", 0.0)
+                print(
+                    f"Intuition: {int_dec} (~{est_s:.0f}s) | Mode: {triage_res.execution_mode} | "
+                    f"Agents: {triage_res.recommended_agents}/{triage_res.max_workers} | "
+                    f"Confidence: {triage_res.confidence:.2f} | SideEffects: {triage_res.side_effect_policy} | "
+                    f"SkippedDecider: {triage_res.skipped_decider} | Via: {triage_res.via}"
+                )
+                if triage_res.rationale:
+                    print(f"Rationale: {triage_res.rationale}")
+            return 0
         finally:
             close_fn = getattr(driver, "close", None)
             if callable(close_fn):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import time
 import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Protocol, Sequence, runtime_checkable
@@ -440,6 +441,121 @@ class DecisionAnswer:
     choice: str = ""
     reason: str = ""
     via: str = "gemini-decision-1"
+
+
+EXECUTION_MODES: frozenset[str] = frozenset({"single_tab", "batch_tabs", "multi_agent"})
+SIDE_EFFECT_POLICIES: frozenset[str] = frozenset(
+    {"read_only_ok", "collect_parallel_confirm_parent", "serial_confirm_required"}
+)
+
+
+@dataclass(slots=True)
+class TabLease:
+    """Exclusive ownership lease binding a browser tab's lifecycle to a worker agent."""
+
+    lease_id: str
+    tab_id: str
+    owner_id: str
+    ephemeral: bool = True
+    acquired_at: float = 0.0
+    expires_at: float = 0.0
+    label: str = ""
+
+    def is_expired(self, now: float | None = None) -> bool:
+        ts = time.time() if now is None else float(now)
+        return self.expires_at > 0.0 and ts >= self.expires_at
+
+    def to_wire_dict(self, now: float | None = None) -> dict[str, Any]:
+        ts = time.time() if now is None else float(now)
+        remaining = max(0.0, self.expires_at - ts) if self.expires_at > 0.0 else 0.0
+        return {
+            "lease_id": self.lease_id,
+            "tab_id": self.tab_id,
+            "owner_id": self.owner_id,
+            "ephemeral": bool(self.ephemeral),
+            "acquired_at": round(float(self.acquired_at), 3),
+            "expires_at": round(float(self.expires_at), 3),
+            "remaining_s": round(remaining, 2),
+            "expired": self.is_expired(ts),
+            "label": self.label,
+        }
+
+
+@dataclass(slots=True)
+class IntuitionAssessment:
+    """Zero-latency System-1 gate deciding whether to act immediately or pause and plan via decider."""
+
+    should_plan: bool
+    decision: str = "act_now"  # "act_now" | "needs_plan"
+    estimated_solo_seconds: float = 0.0
+    estimated_turns: int = 1
+    threshold_seconds: float = 120.0
+    escalated_mid_task: bool = False
+    triggers: list[str] = field(default_factory=list)
+    rationale: str = ""
+
+    def to_wire_dict(self) -> dict[str, Any]:
+        return {
+            "should_plan": bool(self.should_plan),
+            "decision": self.decision,
+            "estimated_solo_seconds": round(float(self.estimated_solo_seconds), 1),
+            "estimated_turns": int(self.estimated_turns),
+            "threshold_seconds": round(float(self.threshold_seconds), 1),
+            "escalated_mid_task": bool(self.escalated_mid_task),
+            "triggers": list(self.triggers),
+            "rationale": self.rationale,
+        }
+
+
+@dataclass(slots=True)
+class TaskTriage:
+    """Pre-flight execution strategy and agent-count recommendation from the decision model."""
+
+    goal: str
+    execution_mode: str = "single_tab"  # "single_tab" | "batch_tabs" | "multi_agent"
+    recommended_agents: int = 1
+    max_workers: int = 5
+    has_side_effects: bool = False
+    needs_visual_check: bool = False
+    confidence: float = 0.0
+    downgraded_from: str = ""
+    side_effect_policy: str = "read_only_ok"
+    rationale: str = ""
+    via: str = ""
+    skipped_decider: bool = False
+    intuition: dict[str, Any] = field(default_factory=dict)
+    answers: list[DecisionAnswer] = field(default_factory=list)
+    diagnostic: dict[str, Any] = field(default_factory=dict)
+    latency_ms: float = 0.0
+
+    def to_wire_dict(self) -> dict[str, Any]:
+        return {
+            "goal": self.goal,
+            "execution_mode": self.execution_mode,
+            "recommended_agents": int(self.recommended_agents),
+            "max_workers": int(self.max_workers),
+            "has_side_effects": bool(self.has_side_effects),
+            "needs_visual_check": bool(self.needs_visual_check),
+            "confidence": round(float(self.confidence), 4),
+            "downgraded_from": self.downgraded_from,
+            "side_effect_policy": self.side_effect_policy,
+            "rationale": self.rationale,
+            "via": self.via,
+            "skipped_decider": bool(self.skipped_decider),
+            "intuition": dict(self.intuition),
+            "answers": [
+                {
+                    "name": a.name,
+                    "probability": round(float(a.probability), 4),
+                    "choice": a.choice,
+                    "reason": a.reason,
+                    "via": a.via,
+                }
+                for a in self.answers
+            ],
+            "diagnostic": dict(self.diagnostic),
+            "latency_ms": round(float(self.latency_ms), 3),
+        }
 
 
 @runtime_checkable

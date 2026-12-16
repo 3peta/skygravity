@@ -171,19 +171,22 @@ MCP_TOOLS: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "sky_tabs",
-        "description": "Manage multiple concurrent Chromium browser tabs via CDP (list, open single/multiple URLs, switch, or close).",
+        "description": (
+            "Manage multiple concurrent Chromium browser tabs and exclusive worker tab leases via CDP "
+            "(list, open, switch, close, lease, renew, release, release_owner, leases, reap)."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["list", "open", "switch", "close"],
-                    "description": "Tab operation to perform (default: 'list').",
+                    "enum": ["list", "open", "switch", "close", "lease", "renew", "release", "release_owner", "leases", "reap"],
+                    "description": "Tab or lease operation to perform (default: 'list').",
                     "default": "list",
                 },
                 "url": {
                     "type": "string",
-                    "description": "Single URL to open when action='open' (defaults to 'about:blank').",
+                    "description": "Single URL to open when action='open' or action='lease' (defaults to 'about:blank').",
                 },
                 "urls": {
                     "type": "array",
@@ -192,17 +195,43 @@ MCP_TOOLS: tuple[dict[str, Any], ...] = (
                 },
                 "tab_id": {
                     "type": "string",
-                    "description": "Target tab ID, prefix, numeric index, or title/URL query for action='switch' or 'close'.",
+                    "description": "Target tab ID, prefix, numeric index, or title/URL query for switch/close/lease/renew/release.",
+                },
+                "owner_id": {
+                    "type": "string",
+                    "description": "Worker/agent identifier owning an exclusive tab lease (required for lease/renew/release_owner).",
+                },
+                "auto_close": {
+                    "type": "boolean",
+                    "description": "When true, automatically close the tab on lease release or TTL expiry (defaults to true for newly opened leased tabs, false for pre-existing tabs).",
+                },
+                "close_tab": {
+                    "type": "boolean",
+                    "description": "Optional explicit override for whether action='release' closes the tab.",
+                },
+                "close_ephemeral": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "When true with action='release_owner' or 'reap', auto-close ephemeral worker tabs.",
+                },
+                "ttl_s": {
+                    "type": "number",
+                    "default": 180.0,
+                    "description": "Lease TTL in seconds before automatic orphan reaping (1..3600, default: 180).",
+                },
+                "label": {
+                    "type": "string",
+                    "description": "Optional human-readable worker role or subtask label stored on the lease.",
                 },
                 "background": {
                     "type": "boolean",
-                    "description": "When true with action='open', keep the current active tab focused while opening new tab(s) in the background.",
+                    "description": "When true with action='open' or 'lease', keep the current active tab focused while opening new tab(s) in the background.",
                     "default": False,
                 },
                 "wait_until": {
                     "type": "string",
                     "enum": ["none", "domcontentloaded", "load", "networkidle"],
-                    "description": "Page load readiness to wait for when action='open' (default: 'domcontentloaded').",
+                    "description": "Page load readiness to wait for when opening a tab (default: 'domcontentloaded').",
                     "default": "domcontentloaded",
                 },
                 "wait_timeout_s": {
@@ -213,7 +242,7 @@ MCP_TOOLS: tuple[dict[str, Any], ...] = (
                 },
                 "force": {
                     "type": "boolean",
-                    "description": "Bypass CDP target list cache when action='list'.",
+                    "description": "Bypass CDP cache (list) or force release/close across lease owners.",
                     "default": True,
                 },
             },
@@ -239,7 +268,7 @@ MCP_TOOLS: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "sky_act",
-        "description": "Execute ordered SkyGravity DSL commands (single tab or parallel multi-tab batch) with stale-scene lock and 4-layer Safety Gate.",
+        "description": "Execute ordered SkyGravity DSL commands (single tab or parallel multi-tab batch) with stale-scene lock, exclusive tab-lease check, and 4-layer Safety Gate.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -269,9 +298,13 @@ MCP_TOOLS: tuple[dict[str, Any], ...] = (
                     "type": "string",
                     "description": "Optional CDP browser tab ID, prefix, index, or title/URL query to act on without switching focus.",
                 },
+                "owner_id": {
+                    "type": "string",
+                    "description": "Optional worker/agent owner_id required when acting on an exclusively leased tab.",
+                },
                 "tab_actions": {
                     "type": "array",
-                    "description": "Optional parallel multi-tab batch: each item specifies {tab_id, lines, scene_revision?, mode?} executed concurrently.",
+                    "description": "Optional parallel multi-tab batch: each item specifies {tab_id, lines, scene_revision?, mode?, owner_id?} executed concurrently.",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -279,6 +312,7 @@ MCP_TOOLS: tuple[dict[str, Any], ...] = (
                             "lines": {"type": "array", "items": {"type": "string"}},
                             "scene_revision": {"type": "integer"},
                             "mode": {"type": "string", "enum": ["dry_run", "guide", "background", "drive"]},
+                            "owner_id": {"type": "string"},
                         },
                         "required": ["tab_id", "lines"],
                     },
@@ -303,17 +337,159 @@ MCP_TOOLS: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "sky_check",
-        "description": "Batch one or more yes/no verification questions in a single gemini-decision-2 call.",
+        "description": (
+            "Ask the fast decision model (gemini-decision-2 / configured decider) one or more yes/no, "
+            "multi-choice, or risk_score questions in a single low-latency batched call. "
+            "Supports optional tab_id targeting, extra context, open-tab listing, and text-only mode (include_frame=false)."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "questions": {
                     "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Verification questions evaluated together in one request.",
-                }
+                    "items": {
+                        "oneOf": [
+                            {"type": "string"},
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "name": {"type": "string"},
+                                    "kind": {"type": "string", "enum": ["yes_no", "choice", "risk_score"]},
+                                    "prompt": {"type": "string"},
+                                    "options": {"type": "array", "items": {"type": "string"}},
+                                },
+                                "required": ["prompt"],
+                            },
+                        ]
+                    },
+                    "description": (
+                        "List of plain yes/no question strings or structured decision objects "
+                        "({name, kind: 'yes_no'|'choice'|'risk_score', prompt, options})."
+                    ),
+                },
+                "tab_id": {
+                    "type": "string",
+                    "description": "Optional browser tab ID whose SceneGraph/frame should be inspected.",
+                },
+                "context": {
+                    "type": "string",
+                    "description": "Optional extra context text from the working agent.",
+                },
+                "include_frame": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Attach latest screenshot frame (set false for fastest zero-image text decisions).",
+                },
+                "include_scene": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Include SceneGraph summary for the active or target tab.",
+                },
+                "include_tabs": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Include sanitized open browser tabs list in decision context.",
+                },
+                "timeout_s": {
+                    "type": "number",
+                    "default": 5.0,
+                    "description": "Decision model timeout in seconds (0.5..30.0).",
+                },
             },
             "required": ["questions"],
+        },
+    },
+    {
+        "name": "sky_triage",
+        "description": (
+            "Pre-flight (and mid-task) task triage: runs a 0ms System-1 intuition check first "
+            "(skipping the decision model for small tasks estimated < 2 min solo), and invokes the fast "
+            "decision model when solo work looks >= solo_threshold_s or escalated mid-task to recommend "
+            "execution_mode ('single_tab' | 'batch_tabs' | 'multi_agent'), recommended_agents (1..max_workers), "
+            "side_effect_policy, and needs_visual_check."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "goal": {
+                    "type": "string",
+                    "description": "Natural-language task goal to triage before execution.",
+                },
+                "urls": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional candidate URLs involved in the task (query secrets are auto-sanitized).",
+                },
+                "subtasks": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional explicit subtasks or target items already identified.",
+                },
+                "max_workers": {
+                    "type": "integer",
+                    "default": 5,
+                    "description": "Upper bound on recommended parallel worker agents (1..10, also capped by max_tabs).",
+                },
+                "min_confidence": {
+                    "type": "number",
+                    "default": 0.6,
+                    "description": "Fail-closed confidence threshold (0.0..1.0) required to recommend multi_agent fan-out.",
+                },
+                "respect_intuition": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "When true (default), small tasks (< solo_threshold_s) return act_now in 0ms without calling the remote decider.",
+                },
+                "force_decider": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "When true, bypass the 0ms intuition shortcut and always consult the decision model.",
+                },
+                "solo_threshold_s": {
+                    "type": "number",
+                    "default": 120.0,
+                    "description": "Estimated solo wall-clock seconds above which the intuition gate triggers planning (default: 120s).",
+                },
+                "elapsed_s": {
+                    "type": "number",
+                    "default": 0.0,
+                    "description": "Optional elapsed seconds so far for mid-task escalation checks.",
+                },
+                "steps_taken": {
+                    "type": "integer",
+                    "default": 0,
+                    "description": "Optional turns already taken for mid-task escalation checks.",
+                },
+                "discovered_items": {
+                    "type": "integer",
+                    "default": 0,
+                    "description": "Optional count of newly discovered links/items on the page for mid-task escalation checks.",
+                },
+                "tab_id": {
+                    "type": "string",
+                    "description": "Optional tab ID to include scene/frame context from.",
+                },
+                "include_tabs": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Include sanitized currently open tabs in triage context.",
+                },
+                "include_frame": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Attach latest screenshot frame (default false for lowest latency).",
+                },
+                "context": {
+                    "type": "string",
+                    "description": "Optional extra context or constraints from the working agent.",
+                },
+                "timeout_s": {
+                    "type": "number",
+                    "default": 5.0,
+                    "description": "Decision model timeout in seconds (0.5..30.0).",
+                },
+            },
+            "required": ["goal"],
         },
     },
     {
@@ -458,14 +634,105 @@ class SkyGravityMCPServer:
                         {"ok": False, "action": "switch", "error": "`tab_id` is required for action='switch'"},
                         is_error=True,
                     )
-                res = await self.orchestrator.switch_tab(tab_ref)
+                owner_arg = str(args["owner_id"]).strip() if args.get("owner_id") not in (None, "") else None
+                res = await self.orchestrator.switch_tab(tab_ref, owner_id=owner_arg)
                 res["action"] = "switch"
                 return self._tool_result(res, is_error=not bool(res.get("ok")))
             if action == "close":
                 tab_ref = args.get("tab_id")
-                res = await self.orchestrator.close_tab(tab_ref if (tab_ref is not None and str(tab_ref).strip()) else None)
+                owner_arg = str(args["owner_id"]).strip() if args.get("owner_id") not in (None, "") else None
+                force_close = bool(args.get("force", False))
+                res = await self.orchestrator.close_tab(
+                    tab_ref if (tab_ref is not None and str(tab_ref).strip()) else None,
+                    owner_id=owner_arg,
+                    force=force_close,
+                )
                 res["action"] = "close"
                 return self._tool_result(res, is_error=not bool(res.get("ok")))
+            if action == "lease":
+                owner_arg = str(args.get("owner_id") or "").strip()
+                if not owner_arg:
+                    return self._tool_result(
+                        {"ok": False, "action": "lease", "error": "`owner_id` is required for action='lease'"},
+                        is_error=True,
+                    )
+                tab_id_arg = str(args["tab_id"]).strip() if args.get("tab_id") not in (None, "") else None
+                url_arg = str(args.get("url") or "about:blank")
+                auto_close_arg = bool(args["auto_close"]) if args.get("auto_close") is not None else None
+                ttl_s = float(args.get("ttl_s", 180.0) or 180.0)
+                background = bool(args.get("background", True))
+                wait_until = str(args.get("wait_until") or "domcontentloaded").strip().lower()
+                raw_wt = args.get("wait_timeout_s")
+                wait_timeout_s = max(0.2, float(raw_wt)) if raw_wt is not None else 8.0
+                label = str(args.get("label") or "")
+                res = await self.orchestrator.acquire_tab_lease(
+                    owner_arg,
+                    tab_id=tab_id_arg,
+                    url=url_arg,
+                    auto_close=auto_close_arg,
+                    ttl_s=ttl_s,
+                    background=background,
+                    wait_until=wait_until,
+                    wait_timeout_s=wait_timeout_s,
+                    label=label,
+                )
+                res["action"] = "lease"
+                return self._tool_result(res, is_error=not bool(res.get("ok")))
+            if action == "renew":
+                tab_id_arg = str(args.get("tab_id") or "").strip()
+                owner_arg = str(args.get("owner_id") or "").strip()
+                ttl_s = float(args.get("ttl_s", 180.0) or 180.0)
+                res = self.orchestrator.renew_tab_lease(tab_id_arg, owner_arg, ttl_s=ttl_s)
+                res["action"] = "renew"
+                return self._tool_result(res, is_error=not bool(res.get("ok")))
+            if action == "release":
+                tab_id_arg = str(args.get("tab_id") or "").strip()
+                if not tab_id_arg:
+                    return self._tool_result(
+                        {"ok": False, "action": "release", "error": "`tab_id` is required for action='release'"},
+                        is_error=True,
+                    )
+                owner_arg = str(args["owner_id"]).strip() if args.get("owner_id") not in (None, "") else None
+                close_tab_arg = bool(args["close_tab"]) if args.get("close_tab") is not None else None
+                force_rel = bool(args.get("force", False))
+                res = await self.orchestrator.release_tab_lease(
+                    tab_id_arg,
+                    owner_id=owner_arg,
+                    close_tab=close_tab_arg,
+                    force=force_rel,
+                )
+                res["action"] = "release"
+                return self._tool_result(res, is_error=not bool(res.get("ok")))
+            if action == "release_owner":
+                owner_arg = str(args.get("owner_id") or "").strip()
+                close_ephemeral = bool(args.get("close_ephemeral", True))
+                res = await self.orchestrator.release_owner_leases(owner_arg, close_ephemeral=close_ephemeral)
+                res["action"] = "release_owner"
+                return self._tool_result(res, is_error=not bool(res.get("ok")))
+            if action == "leases":
+                await self.orchestrator.reap_expired_leases(close_ephemeral=True)
+                leases = self.orchestrator.list_tab_leases()
+                return self._tool_result(
+                    {
+                        "ok": True,
+                        "action": "leases",
+                        "count": len(leases),
+                        "leases": leases,
+                        "active_tab_id": self.orchestrator.active_tab_id,
+                    }
+                )
+            if action == "reap":
+                close_ephemeral = bool(args.get("close_ephemeral", True))
+                reaped = await self.orchestrator.reap_expired_leases(close_ephemeral=close_ephemeral)
+                return self._tool_result(
+                    {
+                        "ok": True,
+                        "action": "reap",
+                        "reaped_count": len(reaped),
+                        "reaped": reaped,
+                        "active_tab_id": self.orchestrator.active_tab_id,
+                    }
+                )
             return self._tool_result(
                 {"ok": False, "error": f"Unknown sky_tabs action: {action!r}"},
                 is_error=True,
@@ -723,6 +990,7 @@ class SkyGravityMCPServer:
                 )
 
             mode_arg = str(args["mode"]) if args.get("mode") is not None else None
+            owner_arg = str(args["owner_id"]).strip() if args.get("owner_id") not in (None, "") else None
             raw_tab_actions = args.get("tab_actions")
             if isinstance(raw_tab_actions, list) and raw_tab_actions:
                 for item in raw_tab_actions:
@@ -741,6 +1009,7 @@ class SkyGravityMCPServer:
                         [dict(x) for x in raw_tab_actions if isinstance(x, dict)],
                         mode=mode_arg,
                         from_mcp=True,
+                        owner_id=owner_arg,
                     )
                 )
                 self._cancellable_action_tasks.add(par_task)
@@ -796,6 +1065,7 @@ class SkyGravityMCPServer:
                     expected_app=expected_app,
                     expected_window=expected_window,
                     tab_id=tab_id_arg,
+                    owner_id=owner_arg,
                 )
             )
             self._cancellable_action_tasks.add(act_task)
@@ -865,19 +1135,80 @@ class SkyGravityMCPServer:
             raw_qs = args.get("questions")
             if not isinstance(raw_qs, list):
                 return self._tool_result(
-                    {"ok": False, "error": "`questions` must be a list of strings"},
+                    {"ok": False, "error": "`questions` must be a list of strings or question objects"},
                     is_error=True,
                 )
-            answers = await self.orchestrator.check_questions([str(q) for q in raw_qs])
+            tab_id_arg = str(args["tab_id"]).strip() if args.get("tab_id") not in (None, "") else None
+            context_arg = str(args.get("context") or "")
+            include_frame = bool(args.get("include_frame", True))
+            include_scene = bool(args.get("include_scene", True))
+            include_tabs = bool(args.get("include_tabs", False))
+            timeout_s = float(args.get("timeout_s", 5.0) or 5.0)
+            try:
+                answers = await self.orchestrator.decide_questions(
+                    raw_qs,
+                    tab_id=tab_id_arg,
+                    context=context_arg,
+                    include_frame=include_frame,
+                    include_scene=include_scene,
+                    include_tabs=include_tabs,
+                    timeout_s=timeout_s,
+                )
+            except ValueError as exc:
+                return self._tool_result({"ok": False, "error": str(exc)}, is_error=True)
             payload_check: dict[str, Any] = {
                 "ok": True,
                 "scene_revision": self.orchestrator.scene_graph.rev,
                 "answers": [dataclasses.asdict(a) for a in answers],
             }
+            if tab_id_arg:
+                payload_check["tab_id"] = tab_id_arg
             dec_diag = getattr(self.orchestrator.decider, "last_diagnostic", None)
             if isinstance(dec_diag, dict) and dec_diag:
                 payload_check["diagnostic"] = dict(dec_diag)
             return self._tool_result(payload_check)
+
+        if name == "sky_triage":
+            goal_arg = str(args.get("goal") or "").strip()
+            if not goal_arg:
+                return self._tool_result({"ok": False, "error": "`goal` is required for sky_triage"}, is_error=True)
+            raw_urls = args.get("urls")
+            urls_arg = [str(u) for u in raw_urls] if isinstance(raw_urls, list) else []
+            raw_subtasks = args.get("subtasks")
+            subtasks_arg = [str(s) for s in raw_subtasks] if isinstance(raw_subtasks, list) else []
+            max_workers = int(args.get("max_workers", 5) or 5)
+            min_confidence = float(args.get("min_confidence", 0.60) if args.get("min_confidence") is not None else 0.60)
+            force_decider = bool(args.get("force_decider", False))
+            respect_intuition = False if force_decider else bool(args.get("respect_intuition", True))
+            solo_threshold_s = float(args.get("solo_threshold_s", 120.0) or 120.0)
+            elapsed_s = float(args.get("elapsed_s", 0.0) or 0.0)
+            steps_taken = int(args.get("steps_taken", 0) or 0)
+            discovered_items = int(args.get("discovered_items", 0) or 0)
+            tab_id_arg = str(args["tab_id"]).strip() if args.get("tab_id") not in (None, "") else None
+            include_tabs = bool(args.get("include_tabs", True))
+            include_frame = bool(args.get("include_frame", False))
+            context_arg = str(args.get("context") or "")
+            timeout_s = float(args.get("timeout_s", 5.0) or 5.0)
+            triage = await self.orchestrator.triage_task(
+                goal_arg,
+                urls=urls_arg,
+                subtasks=subtasks_arg,
+                max_workers=max_workers,
+                min_confidence=min_confidence,
+                tab_id=tab_id_arg,
+                include_tabs=include_tabs,
+                include_frame=include_frame,
+                context=context_arg,
+                timeout_s=timeout_s,
+                respect_intuition=respect_intuition,
+                solo_threshold_s=solo_threshold_s,
+                elapsed_s=elapsed_s,
+                steps_taken=steps_taken,
+                discovered_items=discovered_items,
+            )
+            triage_payload = triage.to_wire_dict()
+            triage_payload["ok"] = True
+            return self._tool_result(triage_payload)
 
         if name == "sky_stop":
             return self._tool_result(self.orchestrator.emergency_stop("mcp_stop"))

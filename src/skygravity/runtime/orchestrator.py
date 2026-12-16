@@ -3,18 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import inspect
 import json
 import math
+import threading
 import time
 import uuid
 from collections import deque
-from typing import Any, Awaitable, Callable, Sequence
+from typing import Any, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 
 from skygravity.config import SkyGravityConfig, load_config
 from skygravity.core.commands import CommandParseError, parse_command_batch
 from skygravity.core.contracts import (
+    EXECUTION_MODES,
     MUTATING_VERBS,
     TAB_VERBS,
     ActionEnvelope,
@@ -26,6 +29,7 @@ from skygravity.core.contracts import (
     DecisionQuestion,
     ExecOutcome,
     Frame,
+    IntuitionAssessment,
     LiveEvent,
     OSDriver,
     Observation,
@@ -33,6 +37,8 @@ from skygravity.core.contracts import (
     SceneDelta,
     SceneNode,
     SessionState,
+    TabLease,
+    TaskTriage,
     VerifyVerdict,
     clean_ui_text,
 )
@@ -41,6 +47,7 @@ from skygravity.perception.capture import FrameRingBuffer, crop_frame, hamming_d
 from skygravity.perception.page_profiles import PageProfileStore, normalize_page_key, sanitize_page_url
 from skygravity.perception.resolver import PIDQueryLimiter, TargetResolver
 from skygravity.perception.scene_graph import SceneGraph
+from skygravity.providers.decider import assess_plan_intuition
 from skygravity.providers.factory import create_decider, create_grounder, create_planner
 from skygravity.safety.gate import SafetyGate
 from skygravity.safety.utterance_buffer import UtteranceSpeculativeBuffer
@@ -147,6 +154,8 @@ class SkyGravityOrchestrator:
         self._pending_tool_tasks: dict[str, asyncio.Task[Any]] = {}
 
         self._tab_sessions: dict[str, TabSession] = {}
+        self._tab_leases: dict[str, TabLease] = {}
+        self._lease_lock = threading.RLock()
         self.active_tab_id: str = ""
         self._active_action_count: int = 0
         self._pre_acting_state: str = SessionState.IDLE
@@ -161,6 +170,16 @@ class SkyGravityOrchestrator:
             "act_error_count": 0,
             "local_verify_count": 0,
             "decider_verify_count": 0,
+            "decider_call_count": 0,
+            "decider_triage_count": 0,
+            "decider_latencies_ms": [],
+            "intuition_act_now_count": 0,
+            "intuition_needs_plan_count": 0,
+            "intuition_mid_task_escalations": 0,
+            "leases_acquired": 0,
+            "leases_released": 0,
+            "leases_reaped": 0,
+            "lease_conflicts": 0,
             "grounder_fallback_count": 0,
             "page_cache_hits": 0,
             "action_latencies_ms": [],
@@ -342,6 +361,10 @@ class SkyGravityOrchestrator:
         stale = [tid for tid in self._tab_sessions if tid not in live_tab_ids]
         for tid in stale:
             self._tab_sessions.pop(tid, None)
+        with self._lease_lock:
+            stale_leases = [tid for tid in self._tab_leases if tid not in live_tab_ids]
+            for tid in stale_leases:
+                self._tab_leases.pop(tid, None)
 
     def _tab_wire_entry(self, tab: BrowserTab) -> dict[str, Any]:
         entry = tab.to_wire_dict()
@@ -359,6 +382,8 @@ class SkyGravityOrchestrator:
             entry["scene_revision"] = 0
             entry["node_count"] = 0
             entry["focused_id"] = None
+        lease = self._get_active_lease(tab.tab_id)
+        entry["lease"] = lease.to_wire_dict() if lease is not None else None
         return entry
 
     def _sync_tabs_list(self, tabs: list[BrowserTab]) -> list[dict[str, Any]]:
@@ -540,11 +565,357 @@ class SkyGravityOrchestrator:
 
         return [r for r in results if r is not None]
 
-    async def switch_tab(self, tab_ref: str | int) -> dict[str, Any]:
+    def _get_active_lease(self, tab_id: str, *, now: float | None = None) -> TabLease | None:
+        tid = str(tab_id or "").strip()
+        if not tid:
+            return None
+        ts = time.time() if now is None else float(now)
+        with self._lease_lock:
+            lease = self._tab_leases.get(tid)
+            if lease is None or lease.is_expired(ts):
+                return None
+            return lease
+
+    def _check_tab_lease(
+        self,
+        tab_id: str | None,
+        owner_id: str | None = None,
+        *,
+        renew_ttl_s: float | None = None,
+    ) -> tuple[bool, str]:
+        """Verify exclusive tab lease ownership; slide TTL forward on matching owner activity."""
+        tid = str(tab_id or "").strip()
+        if not tid:
+            return (True, "")
+        caller = str(owner_id or "").strip()
+        now = time.time()
+        with self._lease_lock:
+            lease = self._tab_leases.get(tid)
+            if lease is None or lease.is_expired(now):
+                return (True, "")
+            if lease.owner_id != caller:
+                self.metrics["lease_conflicts"] = int(self.metrics.get("lease_conflicts", 0)) + 1
+                return (
+                    False,
+                    f"Tab {tid} is exclusively leased by owner {lease.owner_id!r} (lease_id={lease.lease_id})",
+                )
+            if renew_ttl_s is not None and renew_ttl_s > 0.0:
+                lease.expires_at = max(lease.expires_at, now + float(renew_ttl_s))
+            return (True, "")
+
+    def list_tab_leases(self, *, include_expired: bool = False) -> list[dict[str, Any]]:
+        """List active (and optionally expired) tab leases."""
+        now = time.time()
+        with self._lease_lock:
+            out: list[dict[str, Any]] = []
+            for lease in self._tab_leases.values():
+                if not include_expired and lease.is_expired(now):
+                    continue
+                out.append(lease.to_wire_dict(now=now))
+            return out
+
+    async def reap_expired_leases(
+        self,
+        *,
+        now: float | None = None,
+        close_ephemeral: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Reap expired leases and auto-close expired ephemeral worker tabs to prevent orphan leaks."""
+        ts = time.time() if now is None else float(now)
+        expired: list[TabLease] = []
+        with self._lease_lock:
+            for tid, lease in list(self._tab_leases.items()):
+                if lease.is_expired(ts):
+                    expired.append(self._tab_leases.pop(tid))
+
+        reaped: list[dict[str, Any]] = []
+        for lease in expired:
+            closed = False
+            close_detail = ""
+            if close_ephemeral and lease.ephemeral:
+                res = await self.close_tab(lease.tab_id, force=True)
+                closed = bool(res.get("ok"))
+                close_detail = str(res.get("detail") or res.get("error") or "")
+            self.metrics["leases_reaped"] = int(self.metrics.get("leases_reaped", 0)) + 1
+            reaped.append(
+                {
+                    "lease_id": lease.lease_id,
+                    "tab_id": lease.tab_id,
+                    "owner_id": lease.owner_id,
+                    "ephemeral": bool(lease.ephemeral),
+                    "closed_tab": closed,
+                    "detail": close_detail,
+                }
+            )
+        return reaped
+
+    async def acquire_tab_lease(
+        self,
+        owner_id: str,
+        *,
+        tab_id: str | None = None,
+        url: str = "about:blank",
+        auto_close: bool | None = None,
+        ttl_s: float = 180.0,
+        background: bool = True,
+        wait_until: str = "domcontentloaded",
+        wait_timeout_s: float = 8.0,
+        label: str = "",
+    ) -> dict[str, Any]:
+        """Acquire an exclusive tab lease for a worker agent (opening a new ephemeral tab if tab_id is omitted)."""
+        owner = str(owner_id or "").strip()
+        if not owner:
+            return {"ok": False, "status": "error", "error": "`owner_id` is required to acquire a tab lease"}
+        eff_ttl = max(1.0, min(3600.0, float(ttl_s)))
+        await self.reap_expired_leases(close_ephemeral=True)
+
+        req_tab_id = str(tab_id).strip() if tab_id not in (None, "") else ""
+        now = time.time()
+
+        if req_tab_id:
+            cdp = await self._get_cdp_async(ensure_started=True)
+            if cdp is None or not callable(getattr(cdp, "resolve_tab", None)):
+                return {"ok": False, "status": "error", "error": "CDP bridge unavailable"}
+            resolved = await asyncio.to_thread(cdp.resolve_tab, req_tab_id, force=False)
+            if resolved is None:
+                resolved = await asyncio.to_thread(cdp.resolve_tab, req_tab_id, force=True)
+            if resolved is None:
+                return {"ok": False, "status": "error", "error": f"Tab not found: {req_tab_id}"}
+
+            with self._lease_lock:
+                existing = self._tab_leases.get(resolved.tab_id)
+                if existing is not None and not existing.is_expired(now):
+                    if existing.owner_id != owner:
+                        self.metrics["lease_conflicts"] = int(self.metrics.get("lease_conflicts", 0)) + 1
+                        return {
+                            "ok": False,
+                            "status": "lease_conflict",
+                            "error": f"Tab {resolved.tab_id} is already leased by owner {existing.owner_id!r}",
+                            "lease": existing.to_wire_dict(now=now),
+                        }
+                    existing.expires_at = now + eff_ttl
+                    if label:
+                        existing.label = str(label).strip()
+                    lease = existing
+                else:
+                    ephemeral = False if auto_close is None else bool(auto_close)
+                    lease = TabLease(
+                        lease_id=f"lease_{uuid.uuid4().hex[:10]}",
+                        tab_id=resolved.tab_id,
+                        owner_id=owner,
+                        ephemeral=ephemeral,
+                        acquired_at=now,
+                        expires_at=now + eff_ttl,
+                        label=str(label or "").strip(),
+                    )
+                    self._tab_leases[resolved.tab_id] = lease
+                    self.metrics["leases_acquired"] = int(self.metrics.get("leases_acquired", 0)) + 1
+
+            return {
+                "ok": True,
+                "status": "ok",
+                "tab_id": resolved.tab_id,
+                "tab": self._tab_wire_entry(resolved),
+                "lease": lease.to_wire_dict(now=now),
+                "active_tab_id": self.active_tab_id,
+            }
+
+        opened = await self.open_tab(
+            url,
+            background=background,
+            wait_until=wait_until,
+            wait_timeout_s=wait_timeout_s,
+        )
+        if not opened.get("ok") or not isinstance(opened.get("tab"), dict):
+            return {
+                "ok": False,
+                "status": str(opened.get("status") or "error"),
+                "error": str(opened.get("error") or opened.get("detail") or "Failed to open leased tab"),
+            }
+        new_tid = str(opened["tab"].get("tab_id") or "")
+        ephemeral = True if auto_close is None else bool(auto_close)
+        now = time.time()
+        lease = TabLease(
+            lease_id=f"lease_{uuid.uuid4().hex[:10]}",
+            tab_id=new_tid,
+            owner_id=owner,
+            ephemeral=ephemeral,
+            acquired_at=now,
+            expires_at=now + eff_ttl,
+            label=str(label or "").strip(),
+        )
+        with self._lease_lock:
+            self._tab_leases[new_tid] = lease
+            self.metrics["leases_acquired"] = int(self.metrics.get("leases_acquired", 0)) + 1
+
+        tab_wire = dict(opened["tab"])
+        tab_wire["lease"] = lease.to_wire_dict(now=now)
+        return {
+            "ok": True,
+            "status": "ok",
+            "tab_id": new_tid,
+            "tab": tab_wire,
+            "lease": lease.to_wire_dict(now=now),
+            "active_tab_id": self.active_tab_id,
+        }
+
+    def renew_tab_lease(self, tab_id: str, owner_id: str, *, ttl_s: float = 180.0) -> dict[str, Any]:
+        """Extend the TTL of an existing tab lease held by `owner_id`."""
+        tid = str(tab_id or "").strip()
+        owner = str(owner_id or "").strip()
+        eff_ttl = max(1.0, min(3600.0, float(ttl_s)))
+        now = time.time()
+        with self._lease_lock:
+            lease = self._tab_leases.get(tid)
+            if lease is None or lease.is_expired(now):
+                return {"ok": False, "status": "error", "error": f"No active lease for tab {tid!r}"}
+            if lease.owner_id != owner:
+                self.metrics["lease_conflicts"] = int(self.metrics.get("lease_conflicts", 0)) + 1
+                return {
+                    "ok": False,
+                    "status": "lease_conflict",
+                    "error": f"Tab {tid} is leased by {lease.owner_id!r}, not {owner!r}",
+                }
+            lease.expires_at = now + eff_ttl
+            return {"ok": True, "status": "ok", "tab_id": tid, "lease": lease.to_wire_dict(now=now)}
+
+    async def release_tab_lease(
+        self,
+        tab_id: str,
+        *,
+        owner_id: str | None = None,
+        close_tab: bool | None = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Release a tab lease and automatically close the tab if ephemeral (or `close_tab=True`)."""
+        tid = str(tab_id or "").strip()
+        caller = str(owner_id or "").strip()
+        with self._lease_lock:
+            lease = self._tab_leases.get(tid)
+            if lease is None:
+                return {"ok": True, "status": "ok", "released": False, "closed_tab": False, "tab_id": tid}
+            if not force and caller and lease.owner_id != caller:
+                self.metrics["lease_conflicts"] = int(self.metrics.get("lease_conflicts", 0)) + 1
+                return {
+                    "ok": False,
+                    "status": "lease_conflict",
+                    "error": f"Tab {tid} is leased by {lease.owner_id!r}, not {caller!r}",
+                    "tab_id": tid,
+                }
+            if not force and not caller:
+                self.metrics["lease_conflicts"] = int(self.metrics.get("lease_conflicts", 0)) + 1
+                return {
+                    "ok": False,
+                    "status": "lease_conflict",
+                    "error": f"`owner_id` (or force=True) is required to release lease on tab {tid}",
+                    "tab_id": tid,
+                }
+            self._tab_leases.pop(tid, None)
+            self.metrics["leases_released"] = int(self.metrics.get("leases_released", 0)) + 1
+
+        should_close = lease.ephemeral if close_tab is None else bool(close_tab)
+        closed_ok = False
+        close_detail = ""
+        if should_close:
+            res = await self.close_tab(tid, force=True)
+            closed_ok = bool(res.get("ok"))
+            close_detail = str(res.get("detail") or res.get("error") or "")
+
+        return {
+            "ok": True,
+            "status": "ok",
+            "released": True,
+            "closed_tab": closed_ok if should_close else False,
+            "close_requested": should_close,
+            "detail": close_detail,
+            "tab_id": tid,
+            "owner_id": lease.owner_id,
+            "lease_id": lease.lease_id,
+            "active_tab_id": self.active_tab_id,
+        }
+
+    async def release_owner_leases(
+        self,
+        owner_id: str,
+        *,
+        close_ephemeral: bool = True,
+    ) -> dict[str, Any]:
+        """Clean up a finished worker agent and all of its leased ephemeral tabs in one call."""
+        owner = str(owner_id or "").strip()
+        if not owner:
+            return {"ok": False, "status": "error", "error": "`owner_id` is required", "released": []}
+        with self._lease_lock:
+            owned_tids = [tid for tid, l in self._tab_leases.items() if l.owner_id == owner]
+
+        results: list[dict[str, Any]] = []
+        for tid in owned_tids:
+            with self._lease_lock:
+                lease = self._tab_leases.get(tid)
+                ephemeral = bool(lease.ephemeral) if lease is not None else False
+            res = await self.release_tab_lease(
+                tid,
+                owner_id=owner,
+                close_tab=(ephemeral and close_ephemeral),
+                force=True,
+            )
+            results.append(res)
+
+        return {
+            "ok": True,
+            "status": "ok",
+            "owner_id": owner,
+            "released_count": len(results),
+            "closed_count": sum(1 for r in results if r.get("closed_tab")),
+            "results": results,
+            "active_tab_id": self.active_tab_id,
+        }
+
+    @contextlib.asynccontextmanager
+    async def leased_tab(
+        self,
+        owner_id: str,
+        *,
+        tab_id: str | None = None,
+        url: str = "about:blank",
+        auto_close: bool | None = None,
+        ttl_s: float = 180.0,
+        background: bool = True,
+        wait_until: str = "domcontentloaded",
+        label: str = "",
+    ) -> AsyncIterator[tuple[dict[str, Any], TabLease]]:
+        """Async context manager coupling a worker agent's lifetime to an exclusively leased tab."""
+        acq = await self.acquire_tab_lease(
+            owner_id,
+            tab_id=tab_id,
+            url=url,
+            auto_close=auto_close,
+            ttl_s=ttl_s,
+            background=background,
+            wait_until=wait_until,
+            label=label,
+        )
+        if not acq.get("ok"):
+            raise RuntimeError(str(acq.get("error") or "Failed to acquire tab lease"))
+        tid = str(acq["tab_id"])
+        lease = self._get_active_lease(tid)
+        if lease is None:
+            raise RuntimeError(f"Lease missing immediately after acquisition for tab {tid}")
+        try:
+            yield (dict(acq["tab"]), lease)
+        finally:
+            await self.release_tab_lease(tid, owner_id=owner_id, force=True)
+
+    async def switch_tab(self, tab_ref: str | int, *, owner_id: str | None = None) -> dict[str, Any]:
         """Switch active browser tab and rebind orchestrator's active SceneGraph."""
         cdp = await self._get_cdp_async(ensure_started=True)
         if cdp is None or not callable(getattr(cdp, "activate_tab", None)):
             return {"ok": False, "status": "error", "error": "CDP bridge unavailable", "tab": None}
+        if callable(getattr(cdp, "resolve_tab", None)):
+            target = await asyncio.to_thread(cdp.resolve_tab, tab_ref, force=False)
+            if target is not None:
+                ok_lease, lease_err = self._check_tab_lease(target.tab_id, owner_id)
+                if not ok_lease:
+                    return {"ok": False, "status": "lease_conflict", "error": lease_err, "tab": None}
         ok, tab, detail = await asyncio.to_thread(cdp.activate_tab, tab_ref)
         if not ok or tab is None:
             return {"ok": False, "status": "error", "error": detail, "tab": None}
@@ -558,16 +929,35 @@ class SkyGravityOrchestrator:
             "active_tab_id": self.active_tab_id,
         }
 
-    async def close_tab(self, tab_ref: str | int | None = None) -> dict[str, Any]:
-        """Close a browser tab and dispose of its isolated TabSession."""
+    async def close_tab(
+        self,
+        tab_ref: str | int | None = None,
+        *,
+        owner_id: str | None = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Close a browser tab and dispose of its isolated TabSession (respecting exclusive tab leases)."""
         cdp = await self._get_cdp_async(ensure_started=True)
         if cdp is None or not callable(getattr(cdp, "close_tab", None)):
             return {"ok": False, "status": "error", "error": "CDP bridge unavailable", "closed_tab_id": ""}
+        if not force and callable(getattr(cdp, "resolve_tab", None)):
+            target = await asyncio.to_thread(cdp.resolve_tab, tab_ref, force=False)
+            if target is not None:
+                ok_lease, lease_err = self._check_tab_lease(target.tab_id, owner_id)
+                if not ok_lease:
+                    return {
+                        "ok": False,
+                        "status": "lease_conflict",
+                        "error": lease_err,
+                        "closed_tab_id": "",
+                    }
         ok, closed_id, detail = await asyncio.to_thread(cdp.close_tab, tab_ref)
         if not ok:
             return {"ok": False, "status": "error", "error": detail, "closed_tab_id": closed_id}
         if closed_id:
             self._tab_sessions.pop(closed_id, None)
+            with self._lease_lock:
+                self._tab_leases.pop(closed_id, None)
         remaining = await asyncio.to_thread(cdp.list_tabs, force=True)
         if remaining:
             next_active = next((t for t in remaining if t.active), remaining[0])
@@ -584,7 +974,7 @@ class SkyGravityOrchestrator:
         }
 
     def status_summary(self) -> dict[str, Any]:
-        """Return non-secret runtime status, scene metadata, open tabs, and latency telemetry."""
+        """Return non-secret runtime status, scene metadata, open tabs, leases, and latency telemetry."""
         page_key = self._current_page_key()
         prof = self.page_profiles.get(page_key) if page_key else None
         tabs_summary: list[dict[str, Any]] = []
@@ -608,6 +998,7 @@ class SkyGravityOrchestrator:
             "node_count": len(self.scene_graph.nodes),
             "active_tab_id": self.active_tab_id,
             "tabs": tabs_summary,
+            "leases": self.list_tab_leases(),
             "metrics": dict(self.metrics),
             "diagnostics": self.provider_diagnostics(),
             "config": self.config.to_public_dict(),
@@ -1117,42 +1508,458 @@ class SkyGravityOrchestrator:
 
         return _call
 
-    # --- Execution & closed-loop verification ---
+    # --- Execution, working-agent decisions & closed-loop verification ---
 
-    async def check_questions(self, questions: Sequence[str]) -> list[DecisionAnswer]:
-        """Batch arbitrary boolean/verification questions into a single gemini-decision-2 call."""
-        qs = [
-            DecisionQuestion(
-                name=f"q_{idx}",
-                kind="yes_no",
-                prompt=str(q),
+    @staticmethod
+    def _normalize_decision_questions(
+        questions: Sequence[DecisionQuestion | Mapping[str, Any] | str],
+    ) -> list[DecisionQuestion]:
+        normalized: list[DecisionQuestion] = []
+        used_names: set[str] = set()
+        for idx, item in enumerate(questions):
+            if isinstance(item, DecisionQuestion):
+                q = DecisionQuestion(
+                    name=str(item.name or f"q_{idx}").strip() or f"q_{idx}",
+                    kind=str(item.kind or "yes_no").strip().lower(),
+                    prompt=str(item.prompt or "").strip(),
+                    options=[str(o).strip() for o in item.options if str(o).strip()],
+                )
+            elif isinstance(item, Mapping):
+                raw_prompt = str(item.get("prompt") or item.get("question") or "").strip()
+                if not raw_prompt:
+                    continue
+                raw_name = str(item.get("name") or f"q_{idx}").strip() or f"q_{idx}"
+                raw_kind = str(item.get("kind") or ("choice" if item.get("options") else "yes_no")).strip().lower()
+                raw_opts = item.get("options") or ()
+                opts = [str(o).strip() for o in raw_opts if str(o).strip()] if isinstance(raw_opts, (list, tuple)) else []
+                q = DecisionQuestion(
+                    name=raw_name,
+                    kind=raw_kind,
+                    prompt=raw_prompt,
+                    options=opts,
+                )
+            else:
+                raw_prompt = str(item or "").strip()
+                if not raw_prompt:
+                    continue
+                q = DecisionQuestion(
+                    name=f"q_{idx}",
+                    kind="yes_no",
+                    prompt=raw_prompt,
+                )
+
+            if not q.prompt:
+                continue
+            if q.kind not in {"yes_no", "choice", "risk_score"}:
+                raise ValueError(f"Unsupported decision question kind {q.kind!r} (expected yes_no, choice, or risk_score)")
+            if q.kind == "choice" and len(q.options) < 2:
+                raise ValueError(f"Decision question {q.name!r} with kind='choice' requires at least 2 options")
+            base_name = q.name
+            suffix = 1
+            while q.name in used_names:
+                q.name = f"{base_name}_{suffix}"
+                suffix += 1
+            used_names.add(q.name)
+            normalized.append(q)
+        return normalized
+
+    async def decide_questions(
+        self,
+        questions: Sequence[DecisionQuestion | Mapping[str, Any] | str],
+        *,
+        tab_id: str | None = None,
+        context: str = "",
+        include_frame: bool = True,
+        include_scene: bool = True,
+        include_tabs: bool = False,
+        timeout_s: float = 5.0,
+    ) -> list[DecisionAnswer]:
+        """Evaluate typed yes/no, choice, or risk_score questions in a single decider call."""
+        qs = self._normalize_decision_questions(questions)
+        if not qs or self.decider is None:
+            return []
+
+        session = self._tab_sessions.get(str(tab_id).strip()) if tab_id else None
+        if session is None and self.active_tab_id:
+            session = self._tab_sessions.get(self.active_tab_id)
+        sg = session.scene_graph if session is not None else self.scene_graph
+        ring = session.ring if session is not None else self.ring
+
+        frames: Sequence[Frame] = ()
+        if include_frame:
+            newest = ring.newest()
+            if newest is not None:
+                frames = [newest]
+
+        context_parts: list[str] = []
+        extra_ctx = str(context or "").strip()
+        if extra_ctx:
+            context_parts.append(extra_ctx)
+
+        if include_tabs:
+            cdp_tabs = getattr(self.driver, "_cdp", None)
+            if cdp_tabs is not None and getattr(cdp_tabs, "enabled", False):
+                try:
+                    open_tabs = await self.list_tabs_async(force=False)
+                except Exception:
+                    open_tabs = []
+                if open_tabs:
+                    compact_tabs = [
+                        {
+                            "tab_id": t.get("tab_id", ""),
+                            "title": t.get("title", ""),
+                            "url": sanitize_page_url(str(t.get("url", "") or "")),
+                            "active": bool(t.get("active", False)),
+                        }
+                        for t in open_tabs[:20]
+                    ]
+                    context_parts.append(
+                        f"OpenTabs({len(compact_tabs)}): {json.dumps(compact_tabs, ensure_ascii=False, separators=(',', ':'))}"
+                    )
+
+        if include_scene:
+            tab_label = f"TabId={session.tab_id!r}, " if session is not None else ""
+            context_parts.append(
+                f"{tab_label}App={sg.app_name!r}, Window={sg.window_title!r}, "
+                f"Rev={sg.rev}, Focused={sg.focused_id!r}, "
+                f"Nodes={[n.to_wire_dict() for n in list(sg.nodes.values())[:40]]}"
             )
-            for idx, q in enumerate(questions)
-            if str(q).strip()
-        ]
-        if not qs:
-            return []
-        newest = self.ring.newest()
-        frames = [newest] if newest is not None else ()
-        context_text = (
-            f"App={self.scene_graph.app_name!r}, Window={self.scene_graph.window_title!r}, "
-            f"Rev={self.scene_graph.rev}, Focused={self.scene_graph.focused_id!r}, "
-            f"Nodes={[n.to_wire_dict() for n in list(self.scene_graph.nodes.values())[:40]]}"
-        )
-        if self.decider is None:
-            return []
+
+        context_text = "\n".join(context_parts)
+        eff_timeout = max(0.5, min(30.0, float(timeout_s)))
+
         try:
             sig = inspect.signature(self.decider.decide)
             has_timeout = "timeout_s" in sig.parameters
         except (TypeError, ValueError):
             has_timeout = False
+
+        t0 = time.perf_counter()
         if has_timeout:
-            res = self.decider.decide(qs, frames=frames, context_text=context_text, timeout_s=5.0)
+            res = self.decider.decide(qs, frames=frames, context_text=context_text, timeout_s=eff_timeout)
         else:
             res = self.decider.decide(qs, frames=frames, context_text=context_text)
         if inspect.isawaitable(res):
             res = await res
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+
+        self.metrics["decider_call_count"] = int(self.metrics.get("decider_call_count", 0)) + 1
+        lats = self.metrics.setdefault("decider_latencies_ms", [])
+        lats.append(elapsed_ms)
+        if len(lats) > 128:
+            del lats[:-128]
+
         return list(res) if isinstance(res, Sequence) else [res]
+
+    async def check_questions(
+        self,
+        questions: Sequence[DecisionQuestion | Mapping[str, Any] | str],
+        *,
+        tab_id: str | None = None,
+        context: str = "",
+        include_frame: bool = True,
+        include_scene: bool = True,
+        include_tabs: bool = False,
+        timeout_s: float = 5.0,
+    ) -> list[DecisionAnswer]:
+        """Batch yes/no, choice, or risk_score verification questions into a single decider call."""
+        return await self.decide_questions(
+            questions,
+            tab_id=tab_id,
+            context=context,
+            include_frame=include_frame,
+            include_scene=include_scene,
+            include_tabs=include_tabs,
+            timeout_s=timeout_s,
+        )
+
+    def _effective_triage_max_workers(self, max_workers: int) -> int:
+        cap = max(1, min(10, int(max_workers)))
+        drv_max_tabs = getattr(self.driver, "max_tabs", None)
+        if isinstance(drv_max_tabs, int) and drv_max_tabs > 0:
+            cap = min(cap, drv_max_tabs)
+        cdp = getattr(self.driver, "_cdp", None)
+        cdp_max_tabs = getattr(cdp, "max_tabs", None)
+        if isinstance(cdp_max_tabs, int) and cdp_max_tabs > 0:
+            cap = min(cap, cdp_max_tabs)
+        return max(1, cap)
+
+    def assess_intuition(
+        self,
+        goal: str,
+        *,
+        urls: Sequence[str] = (),
+        subtasks: Sequence[str] = (),
+        open_tab_count: int = 0,
+        context: str = "",
+        solo_threshold_s: float = 120.0,
+        elapsed_s: float = 0.0,
+        steps_taken: int = 0,
+        discovered_items: int = 0,
+    ) -> IntuitionAssessment:
+        """Zero-latency System-1 check: act immediately on small tasks (<2 min solo), pause to plan on heavy ones."""
+        return assess_plan_intuition(
+            goal,
+            urls=urls,
+            subtasks=subtasks,
+            open_tab_count=open_tab_count,
+            context=context,
+            solo_threshold_s=solo_threshold_s,
+            elapsed_s=elapsed_s,
+            steps_taken=steps_taken,
+            discovered_items=discovered_items,
+        )
+
+    async def triage_task(
+        self,
+        goal: str,
+        *,
+        urls: Sequence[str] = (),
+        subtasks: Sequence[str] = (),
+        max_workers: int = 5,
+        min_confidence: float = 0.60,
+        tab_id: str | None = None,
+        include_tabs: bool = True,
+        include_frame: bool = False,
+        context: str = "",
+        timeout_s: float = 5.0,
+        respect_intuition: bool = False,
+        solo_threshold_s: float = 120.0,
+        elapsed_s: float = 0.0,
+        steps_taken: int = 0,
+        discovered_items: int = 0,
+    ) -> TaskTriage:
+        """Pre-flight task triage: optional 0ms intuition fast-path + single batched decider call."""
+        t0 = time.perf_counter()
+        clean_goal = str(goal or "").strip()
+        eff_max = self._effective_triage_max_workers(max_workers)
+        eff_min_conf = max(0.0, min(1.0, float(min_confidence)))
+
+        sanitized_urls = [sanitize_page_url(str(u).strip()) for u in urls if str(u).strip()]
+        clean_subtasks = [str(s).strip() for s in subtasks if str(s).strip()]
+
+        open_tab_count = len(self._tab_sessions)
+        intuition = self.assess_intuition(
+            clean_goal,
+            urls=sanitized_urls,
+            subtasks=clean_subtasks,
+            open_tab_count=open_tab_count,
+            context=context,
+            solo_threshold_s=solo_threshold_s,
+            elapsed_s=elapsed_s,
+            steps_taken=steps_taken,
+            discovered_items=discovered_items,
+        )
+        intuition_wire = intuition.to_wire_dict()
+
+        if respect_intuition and not intuition.should_plan:
+            self.metrics["intuition_act_now_count"] = int(self.metrics.get("intuition_act_now_count", 0)) + 1
+            return TaskTriage(
+                goal=clean_goal,
+                execution_mode="single_tab",
+                recommended_agents=1,
+                max_workers=eff_max,
+                has_side_effects=False,
+                needs_visual_check=False,
+                confidence=1.0,
+                side_effect_policy="read_only_ok",
+                rationale=intuition.rationale,
+                via="intuition_fast_path",
+                skipped_decider=True,
+                intuition=intuition_wire,
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+            )
+
+        if intuition.should_plan:
+            self.metrics["intuition_needs_plan_count"] = int(self.metrics.get("intuition_needs_plan_count", 0)) + 1
+            if intuition.escalated_mid_task:
+                self.metrics["intuition_mid_task_escalations"] = (
+                    int(self.metrics.get("intuition_mid_task_escalations", 0)) + 1
+                )
+
+        if self.decider is None or not clean_goal:
+            return TaskTriage(
+                goal=clean_goal,
+                execution_mode="single_tab",
+                recommended_agents=1,
+                max_workers=eff_max,
+                has_side_effects=False,
+                needs_visual_check=False,
+                confidence=0.0,
+                side_effect_policy="read_only_ok",
+                rationale="Decider unavailable or empty goal; failing closed to single_tab (1 agent).",
+                via="fail_closed",
+                skipped_decider=True,
+                intuition=intuition_wire,
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+            )
+
+        agent_options = [str(i) for i in range(1, eff_max + 1)]
+        questions: list[DecisionQuestion] = [
+            DecisionQuestion(
+                name="triage_execution_mode",
+                kind="choice",
+                prompt=(
+                    "Choose the best browser execution strategy for this task:\n"
+                    "- single_tab: single site/page, sequential dependencies, shared cart/wizard state, or interactive visual/layout tuning.\n"
+                    "- batch_tabs: multiple independent URLs/pages that only need one-step opening and DOM/text reading or comparison by 1 agent.\n"
+                    "- multi_agent: 2+ independent sites/subtasks where each tab needs its own multi-turn search/filter/navigation/form loop."
+                ),
+                options=["single_tab", "batch_tabs", "multi_agent"],
+            ),
+            DecisionQuestion(
+                name="triage_recommended_agents",
+                kind="choice",
+                prompt=(
+                    f"How many parallel worker agents (1..{eff_max}) should run concurrently? "
+                    "Choose '1' for single_tab or batch_tabs; choose 2..N only for multi_agent tasks with independent multi-turn tabs."
+                ),
+                options=agent_options if len(agent_options) >= 2 else ["1", "2"],
+            ),
+            DecisionQuestion(
+                name="triage_has_side_effects",
+                kind="yes_no",
+                prompt=(
+                    "Does this task include external side effects or irreversible mutations "
+                    "(purchase, payment, submit, publish, post, delete, booking, transfer) that require confirmation?"
+                ),
+            ),
+            DecisionQuestion(
+                name="triage_needs_visual_check",
+                kind="yes_no",
+                prompt=(
+                    "Does this task primarily depend on visual/canvas/map/layout/PDF inspection "
+                    "rather than structured DOM text?"
+                ),
+            ),
+        ]
+
+        ctx_lines = [f"Goal: {clean_goal}"]
+        if sanitized_urls:
+            ctx_lines.append(
+                f"URLs({len(sanitized_urls)}): {json.dumps(sanitized_urls[:20], ensure_ascii=False, separators=(',', ':'))}"
+            )
+        if clean_subtasks:
+            ctx_lines.append(
+                f"Subtasks({len(clean_subtasks)}): {json.dumps(clean_subtasks[:20], ensure_ascii=False, separators=(',', ':'))}"
+            )
+        if discovered_items > 0:
+            ctx_lines.append(f"DiscoveredItems({int(discovered_items)}): newly discovered candidate links/items on page")
+        if elapsed_s > 0.0 or steps_taken > 0:
+            ctx_lines.append(f"Progress: elapsed_s={float(elapsed_s):.1f}, steps_taken={int(steps_taken)}")
+        extra_ctx = str(context or "").strip()
+        if extra_ctx:
+            ctx_lines.append(f"ExtraContext: {extra_ctx}")
+
+        answers = await self.decide_questions(
+            questions,
+            tab_id=tab_id,
+            context="\n".join(ctx_lines),
+            include_frame=include_frame,
+            include_scene=bool(tab_id or include_frame),
+            include_tabs=include_tabs,
+            timeout_s=timeout_s,
+        )
+        self.metrics["decider_triage_count"] = int(self.metrics.get("decider_triage_count", 0)) + 1
+
+        by_name = {a.name: a for a in answers}
+        mode_ans = by_name.get("triage_execution_mode")
+        agents_ans = by_name.get("triage_recommended_agents")
+        side_ans = by_name.get("triage_has_side_effects")
+        visual_ans = by_name.get("triage_needs_visual_check")
+
+        raw_mode = (mode_ans.choice.strip().lower() if mode_ans else "") or "single_tab"
+        if raw_mode not in EXECUTION_MODES:
+            raw_mode = "single_tab"
+        mode_prob = float(mode_ans.probability) if mode_ans else 0.0
+
+        raw_agents = 1
+        if agents_ans and str(agents_ans.choice).strip().isdigit():
+            raw_agents = int(str(agents_ans.choice).strip())
+        agents_prob = float(agents_ans.probability) if agents_ans else 0.0
+
+        has_side_effects = bool(
+            side_ans is not None
+            and (side_ans.choice.strip().lower() == "yes" or side_ans.probability >= 0.5)
+        )
+        needs_visual_check = bool(
+            visual_ans is not None
+            and (visual_ans.choice.strip().lower() == "yes" or visual_ans.probability >= 0.5)
+        )
+
+        explicit_multi = len(sanitized_urls) >= 2 or len(clean_subtasks) >= 2
+        eff_mode = raw_mode
+        eff_agents = max(1, min(eff_max, raw_agents))
+        downgraded_from = ""
+        reasons: list[str] = []
+
+        if mode_ans and mode_ans.reason:
+            reasons.append(mode_ans.reason)
+
+        # Fail-closed guardrails for parallel multi-agent fan-out
+        if eff_mode == "multi_agent":
+            if eff_max < 2:
+                downgraded_from = "multi_agent"
+                eff_mode = "batch_tabs" if explicit_multi else "single_tab"
+                eff_agents = 1
+                reasons.append("Downgraded: max_workers < 2.")
+            elif mode_prob < eff_min_conf or (eff_agents >= 2 and agents_prob < eff_min_conf):
+                downgraded_from = "multi_agent"
+                eff_mode = "batch_tabs" if explicit_multi else "single_tab"
+                eff_agents = 1
+                reasons.append(
+                    f"Fail-closed downgrade: confidence (mode={mode_prob:.2f}, agents={agents_prob:.2f}) < min_confidence={eff_min_conf:.2f}."
+                )
+            elif needs_visual_check and mode_prob < max(eff_min_conf, 0.75):
+                downgraded_from = "multi_agent"
+                eff_mode = "single_tab"
+                eff_agents = 1
+                reasons.append("Fail-closed downgrade: visual inspection task without high multi-agent confidence.")
+            else:
+                if eff_agents < 2:
+                    if agents_prob >= eff_min_conf and raw_agents == 1:
+                        downgraded_from = "multi_agent"
+                        eff_mode = "batch_tabs" if explicit_multi else "single_tab"
+                        eff_agents = 1
+                        reasons.append("Aligned to 1 agent because decider recommended 1 worker.")
+                    else:
+                        eff_agents = min(eff_max, 2)
+                if len(clean_subtasks) >= 2:
+                    eff_agents = min(eff_agents, len(clean_subtasks))
+
+        if eff_mode in {"single_tab", "batch_tabs"}:
+            eff_agents = 1
+
+        if has_side_effects:
+            side_effect_policy = (
+                "collect_parallel_confirm_parent" if eff_mode == "multi_agent" else "serial_confirm_required"
+            )
+        else:
+            side_effect_policy = "read_only_ok"
+
+        confidence = min(mode_prob, agents_prob) if eff_mode == "multi_agent" else mode_prob
+        via = (mode_ans.via if mode_ans and mode_ans.via else (answers[0].via if answers else ""))
+        dec_diag = getattr(self.decider, "last_diagnostic", None)
+        diagnostic = dict(dec_diag) if isinstance(dec_diag, dict) else {}
+
+        return TaskTriage(
+            goal=clean_goal,
+            execution_mode=eff_mode,
+            recommended_agents=eff_agents,
+            max_workers=eff_max,
+            has_side_effects=has_side_effects,
+            needs_visual_check=needs_visual_check,
+            confidence=confidence,
+            downgraded_from=downgraded_from,
+            side_effect_policy=side_effect_policy,
+            rationale=" ".join(r for r in reasons if r).strip(),
+            via=via,
+            skipped_decider=False,
+            intuition=intuition_wire,
+            answers=list(answers),
+            diagnostic=diagnostic,
+            latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+        )
 
     async def _verify_with_decider(
         self,
@@ -1974,6 +2781,7 @@ class SkyGravityOrchestrator:
         expected_app: str = "",
         expected_window: str = "",
         tab_id: str | None = None,
+        owner_id: str | None = None,
     ) -> list[ExecOutcome]:
         """Parse command lines via `parse_command_batch` and execute sequentially until failure."""
         try:
@@ -1999,6 +2807,22 @@ class SkyGravityOrchestrator:
         else:
             running_rev = self.scene_graph.rev
 
+        # Enforce exclusive tab lease ownership before mutating a leased tab
+        check_tid = running_tab_id or self.active_tab_id
+        if check_tid:
+            ok_lease, lease_err = self._check_tab_lease(check_tid, owner_id, renew_ttl_s=180.0)
+            if not ok_lease:
+                return [
+                    ExecOutcome(
+                        ok=False,
+                        command_id=f"cmd_{uuid.uuid4().hex[:8]}",
+                        status="lease_conflict",
+                        detail=lease_err,
+                        new_scene_revision=running_rev,
+                        tab_id=check_tid,
+                    )
+                ]
+
         outcomes: list[ExecOutcome] = []
         address_bar_focused = False
         _ADDR_BAR_CHORDS = frozenset(
@@ -2014,6 +2838,20 @@ class SkyGravityOrchestrator:
         )
 
         for cmd in commands:
+            if cmd.verb in {"close_tab", "switch_tab"} and cmd.text:
+                ok_t, err_t = self._check_tab_lease(cmd.text.strip(), owner_id, renew_ttl_s=180.0)
+                if not ok_t:
+                    outcomes.append(
+                        ExecOutcome(
+                            ok=False,
+                            command_id=f"cmd_{uuid.uuid4().hex[:8]}",
+                            status="lease_conflict",
+                            detail=err_t,
+                            new_scene_revision=running_rev,
+                            tab_id=cmd.text.strip(),
+                        )
+                    )
+                    break
             eff_cmd = cmd
             if address_bar_focused and cmd.verb in {"type", "fill", "press"}:
                 if cmd.verb != "press" or frozenset(k.lower() for k in cmd.keys) in {
@@ -2065,10 +2903,12 @@ class SkyGravityOrchestrator:
         *,
         mode: str | None = None,
         from_mcp: bool = False,
+        owner_id: str | None = None,
     ) -> list[dict[str, Any]]:
         """Execute independent DSL command batches concurrently across multiple browser tabs."""
         async def _run_one(item: dict[str, Any]) -> dict[str, Any]:
             tid = str(item.get("tab_id") or "").strip()
+            item_owner = str(item.get("owner_id") or owner_id or "").strip() or None
             raw_lines = item.get("lines") or []
             if isinstance(raw_lines, str):
                 lines: list[str] | str = raw_lines
@@ -2090,6 +2930,7 @@ class SkyGravityOrchestrator:
                 mode=item_mode,
                 from_mcp=from_mcp,
                 tab_id=tid or None,
+                owner_id=item_owner,
             )
             sess = self._tab_sessions.get(tid)
             return {
@@ -2112,11 +2953,41 @@ class SkyGravityOrchestrator:
         max_steps: int = 8,
         mode: str | None = None,
         planner: Any = None,
+        preflight_triage: bool = True,
+        respect_intuition: bool = True,
+        solo_threshold_s: float = 120.0,
+        escalate_mid_task: bool = True,
+        max_workers: int = 5,
+        urls: Sequence[str] = (),
+        subtasks: Sequence[str] = (),
     ) -> dict[str, Any]:
         """Execute a natural-language multi-step goal turn-by-turn using SceneGraph JSON + SafetyGate."""
         eff_planner = planner if planner is not None else create_planner(self.config)
         eff_mode = mode if (mode and mode in ActionMode.ALL) else self.mode
         steps_limit = max(1, int(max_steps))
+        goal_t0 = time.monotonic()
+
+        triage_wire: dict[str, Any] | None = None
+        escalated_once = False
+        if preflight_triage and self.decider is not None:
+            try:
+                triage_obj = await self.triage_task(
+                    goal,
+                    urls=urls,
+                    subtasks=subtasks,
+                    max_workers=max_workers,
+                    include_frame=False,
+                    respect_intuition=respect_intuition,
+                    solo_threshold_s=solo_threshold_s,
+                )
+                triage_wire = triage_obj.to_wire_dict()
+            except Exception:
+                triage_wire = None
+
+        def _with_triage(payload: dict[str, Any]) -> dict[str, Any]:
+            if triage_wire is not None:
+                payload["triage"] = triage_wire
+            return payload
 
         need_image = True
         step_history: list[str] = []
@@ -2127,21 +2998,66 @@ class SkyGravityOrchestrator:
         for step_idx in range(1, steps_limit + 1):
             interrupt = self.check_interrupts()
             if interrupt is not None or self.state in {SessionState.PAUSED, SessionState.TERMINATED}:
-                return {
-                    "ok": False,
-                    "done": False,
-                    "goal": goal,
-                    "status": "paused",
-                    "summary": f"Execution blocked: session state is {self.state}",
-                    "steps": steps_taken,
-                    "final_rev": self.scene_graph.rev,
-                    "image_bytes_by_step": image_bytes_by_step,
-                }
+                return _with_triage(
+                    {
+                        "ok": False,
+                        "done": False,
+                        "goal": goal,
+                        "status": "paused",
+                        "summary": f"Execution blocked: session state is {self.state}",
+                        "steps": steps_taken,
+                        "final_rev": self.scene_graph.rev,
+                        "image_bytes_by_step": image_bytes_by_step,
+                    }
+                )
 
             include_frame = (step_idx == 1) or need_image
             obs, _ = await self.observe(include_frame=include_frame)
             if not include_frame and len(obs.nodes) == 0:
                 obs, _ = await self.observe(include_frame=True)
+
+            # Dynamic Mid-Task Escalation: if initial intuition chose act_now, re-check once if page/time grew big
+            if (
+                escalate_mid_task
+                and not escalated_once
+                and triage_wire is not None
+                and bool(triage_wire.get("skipped_decider"))
+                and self.decider is not None
+            ):
+                elapsed_now = time.monotonic() - goal_t0
+                discovered_links = sum(
+                    1
+                    for n in obs.nodes
+                    if isinstance(n, dict) and str(n.get("role", "")).lower() in {"link", "menuitem", "tab"}
+                )
+                mid_int = self.assess_intuition(
+                    goal,
+                    urls=urls,
+                    subtasks=subtasks,
+                    open_tab_count=len(self._tab_sessions),
+                    solo_threshold_s=solo_threshold_s,
+                    elapsed_s=elapsed_now,
+                    steps_taken=step_idx,
+                    discovered_items=discovered_links if discovered_links >= 6 else 0,
+                )
+                if mid_int.escalated_mid_task:
+                    escalated_once = True
+                    try:
+                        esc_obj = await self.triage_task(
+                            goal,
+                            urls=urls,
+                            subtasks=subtasks,
+                            max_workers=max_workers,
+                            include_frame=False,
+                            respect_intuition=True,
+                            solo_threshold_s=solo_threshold_s,
+                            elapsed_s=elapsed_now,
+                            steps_taken=step_idx,
+                            discovered_items=discovered_links if discovered_links >= 6 else 0,
+                        )
+                        triage_wire = esc_obj.to_wire_dict()
+                    except Exception:
+                        pass
 
             img_bytes = len(obs.frame.jpeg_bytes) if obs.frame is not None else 0
             image_bytes_by_step.append(img_bytes)
@@ -2164,36 +3080,42 @@ class SkyGravityOrchestrator:
                 sig = inspect.signature(eff_planner.plan_step)
                 if "tabs" in sig.parameters:
                     plan_kwargs["tabs"] = open_tabs
+                if "triage" in sig.parameters and triage_wire is not None:
+                    plan_kwargs["triage"] = triage_wire
             except (TypeError, ValueError):
                 pass
             plan_call = eff_planner.plan_step(**plan_kwargs)
             plan_res = await plan_call if inspect.isawaitable(plan_call) else plan_call
             if not isinstance(plan_res, dict):
-                return {
-                    "ok": False,
-                    "done": False,
-                    "goal": goal,
-                    "summary": "Planner returned invalid response",
-                    "error": "invalid_planner_response",
-                    "steps": steps_taken,
-                    "final_rev": self.scene_graph.rev,
-                    "image_bytes_by_step": image_bytes_by_step,
-                }
+                return _with_triage(
+                    {
+                        "ok": False,
+                        "done": False,
+                        "goal": goal,
+                        "summary": "Planner returned invalid response",
+                        "error": "invalid_planner_response",
+                        "steps": steps_taken,
+                        "final_rev": self.scene_graph.rev,
+                        "image_bytes_by_step": image_bytes_by_step,
+                    }
+                )
 
             last_summary = str(plan_res.get("summary", "") or "")
             need_image = bool(plan_res.get("need_image", False))
 
             if plan_res.get("error"):
-                return {
-                    "ok": False,
-                    "done": False,
-                    "goal": goal,
-                    "summary": last_summary,
-                    "error": plan_res.get("error"),
-                    "steps": steps_taken,
-                    "final_rev": self.scene_graph.rev,
-                    "image_bytes_by_step": image_bytes_by_step,
-                }
+                return _with_triage(
+                    {
+                        "ok": False,
+                        "done": False,
+                        "goal": goal,
+                        "summary": last_summary,
+                        "error": plan_res.get("error"),
+                        "steps": steps_taken,
+                        "final_rev": self.scene_graph.rev,
+                        "image_bytes_by_step": image_bytes_by_step,
+                    }
+                )
 
             lines = [str(ln).strip() for ln in (plan_res.get("lines") or ()) if str(ln).strip()]
             outcomes: list[ExecOutcome] = []
@@ -2221,41 +3143,47 @@ class SkyGravityOrchestrator:
 
             if outcomes and any(not o.ok for o in outcomes):
                 failed = next(o for o in outcomes if not o.ok)
-                return {
-                    "ok": False,
-                    "done": False,
-                    "goal": goal,
-                    "status": failed.status,
-                    "summary": last_summary or failed.detail,
-                    "detail": failed.detail,
-                    "steps": steps_taken,
-                    "final_rev": self.scene_graph.rev,
-                    "image_bytes_by_step": image_bytes_by_step,
-                }
+                return _with_triage(
+                    {
+                        "ok": False,
+                        "done": False,
+                        "goal": goal,
+                        "status": failed.status,
+                        "summary": last_summary or failed.detail,
+                        "detail": failed.detail,
+                        "steps": steps_taken,
+                        "final_rev": self.scene_graph.rev,
+                        "image_bytes_by_step": image_bytes_by_step,
+                    }
+                )
 
             if plan_res.get("done"):
-                return {
-                    "ok": True,
-                    "done": True,
-                    "goal": goal,
-                    "summary": last_summary,
-                    "steps": steps_taken,
-                    "final_rev": self.scene_graph.rev,
-                    "image_bytes_by_step": image_bytes_by_step,
-                }
+                return _with_triage(
+                    {
+                        "ok": True,
+                        "done": True,
+                        "goal": goal,
+                        "summary": last_summary,
+                        "steps": steps_taken,
+                        "final_rev": self.scene_graph.rev,
+                        "image_bytes_by_step": image_bytes_by_step,
+                    }
+                )
 
             if not lines and not need_image:
                 break
 
-        return {
-            "ok": False,
-            "done": False,
-            "goal": goal,
-            "summary": last_summary or "max_steps reached",
-            "steps": steps_taken,
-            "final_rev": self.scene_graph.rev,
-            "image_bytes_by_step": image_bytes_by_step,
-        }
+        return _with_triage(
+            {
+                "ok": False,
+                "done": False,
+                "goal": goal,
+                "summary": last_summary or "max_steps reached",
+                "steps": steps_taken,
+                "final_rev": self.scene_graph.rev,
+                "image_bytes_by_step": image_bytes_by_step,
+            }
+        )
 
     # --- Gemini Live event integration ---
 

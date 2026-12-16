@@ -9,7 +9,7 @@ import math
 import re
 import time
 import urllib.error
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from ..config import is_loopback_url
 from ..core.contracts import (
@@ -27,6 +27,7 @@ from .decider import (
     _clamp_prob,
     _classify_provider_error,
     _default_http_post,
+    _normalize_choice_value,
 )
 
 DEFAULT_OPENAI_BASE = "https://api.openai.com/v1"
@@ -193,7 +194,9 @@ def _parse_structured_answers(
             out.append(heuristic.decide_one(q, context_text=context_text))
             continue
 
-        choice = str(item.get("choice", "") or "")
+        choice = str(item.get("choice", "") or "").strip()
+        if q.kind == "choice" and q.options:
+            choice = _normalize_choice_value(choice, q.options)
         raw_prob: Any = None
         for p_key in ("probability", "noul", "prob", "p"):
             if p_key in item and item[p_key] is not None:
@@ -1215,6 +1218,7 @@ class ChatPlannerClient:
         recent_deltas: Sequence[SceneDelta],
         step_history: Sequence[str],
         tabs: Sequence[Mapping[str, Any]] = (),
+        triage: Mapping[str, Any] | None = None,
     ) -> str:
         scene_obj: dict[str, Any] = {
             "rev": observation.scene_revision,
@@ -1243,6 +1247,15 @@ class ChatPlannerClient:
                 for t in list(tabs)[:20]
             ]
             parts.append(f"OpenTabs: {json.dumps(compact_tabs, ensure_ascii=False, separators=(',', ':'))}")
+        if isinstance(triage, Mapping) and triage:
+            compact_triage = {
+                "execution_mode": triage.get("execution_mode", "single_tab"),
+                "recommended_agents": int(triage.get("recommended_agents", 1) or 1),
+                "has_side_effects": bool(triage.get("has_side_effects", False)),
+                "side_effect_policy": triage.get("side_effect_policy", "read_only_ok"),
+                "needs_visual_check": bool(triage.get("needs_visual_check", False)),
+            }
+            parts.append(f"TriageHint: {json.dumps(compact_triage, ensure_ascii=False, separators=(',', ':'))}")
         parts.append(f"RecentDeltas: {json.dumps(deltas_obj, ensure_ascii=False, separators=(',', ':'))}")
         parts.append(f"StepHistory: {json.dumps(history_list, ensure_ascii=False, separators=(',', ':'))}")
         parts.append('Return JSON: {"done": bool, "summary": str, "lines": [str, ...], "need_image": bool}.')
@@ -1256,6 +1269,7 @@ class ChatPlannerClient:
         step_history: Sequence[str] = (),
         timeout_s: float | None = None,
         tabs: Sequence[Mapping[str, Any]] = (),
+        triage: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
         eff_timeout = max(0.1, float(timeout_s if timeout_s is not None else self.timeout_s))
@@ -1302,7 +1316,14 @@ class ChatPlannerClient:
                 "image_bytes_sent": image_bytes_sent,
             }
 
-        prompt = self._build_scene_prompt(goal, observation, recent_deltas, step_history, tabs=tabs)
+        prompt = self._build_scene_prompt(
+            goal,
+            observation,
+            recent_deltas,
+            step_history,
+            tabs=tabs,
+            triage=triage,
+        )
         frame = observation.frame
 
         try:
