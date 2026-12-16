@@ -74,6 +74,7 @@ def parse_command_line(line: str) -> Command:
       - `scroll #e_list 0 -5`
       - `wait 300`
       - `open_app "Calculator"`
+      - `navigate "https://example.com"`
       - `circle #e_pub 32`
       - `label #e_pub "Click here to publish"`
       - `step 1 #e_title "Enter title"`
@@ -112,7 +113,7 @@ def parse_command_line(line: str) -> Command:
         text = " ".join(rest[1:])
         return Command(verb="fill", target_id=tid, target_query=tq, text=text, raw=cleaned)
 
-    if verb in {"type", "say", "open_app"}:
+    if verb in {"type", "say", "open_app", "navigate"}:
         if not rest:
             raise CommandParseError(f"{verb} requires a text argument")
         return Command(verb=verb, text=" ".join(rest), raw=cleaned)

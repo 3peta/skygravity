@@ -18,6 +18,7 @@ from skygravity.core.contracts import (
     SceneNode,
     VerifyVerdict,
     clean_ui_text,
+    is_browser_address_bar,
 )
 
 CANONICAL_ROLES = frozenset(
@@ -270,6 +271,15 @@ class SceneGraph:
         self._last_emitted_window: str = ""
         self._last_emitted_focused: str | None = None
         self._pending_scroll: bool = False
+        self._last_visual_dhash: int = 0
+
+    def clear_visual_nodes(self) -> int:
+        """Remove all visually grounded (`source == 'visual'`) nodes and reset visual dHash."""
+        visual_ids = [nid for nid, node in self.nodes.items() if node.source == "visual"]
+        for nid in visual_ids:
+            del self.nodes[nid]
+        self._last_visual_dhash = 0
+        return len(visual_ids)
 
     def get_node(self, node_id: str) -> SceneNode | None:
         if not node_id:
@@ -328,6 +338,7 @@ class SceneGraph:
         scroll_debounce_s: float = 0.10,
         canvas_dirty_rect: BBoxPx | None = None,
         max_nodes: int = 120,
+        dhash: int = 0,
     ) -> SceneDelta:
         ts = time.monotonic() if now is None else float(now)
         sw, sh = int(screen_size[0]), int(screen_size[1])
@@ -361,6 +372,8 @@ class SceneGraph:
             nid = base_id if count == 1 else f"{base_id}_{count}"
 
             editable = bool(raw.editable or role_editable)
+            if editable and is_browser_address_bar(clean_label, raw.automation_id):
+                canon_role = "searchbox"
             dialog_ctx = clean_ui_text(raw.dialog_context, max_len=MAX_VALUE_LEN)
             risk = classify_node_risk(clean_label, canon_role, dialog_ctx)
             norm_box = raw.bbox_px.to_norm1000(sw, sh)
@@ -400,11 +413,24 @@ class SceneGraph:
 
         new_nodes: dict[str, SceneNode] = {node.id: node for node in built_nodes}
 
-        # Preserve visual nodes within the same app unless overwritten by an ID collision
-        if not app_switched:
+        # Preserve visual nodes ONLY when app, window/tab title, page_url, and frame dHash all stay unchanged
+        preserve_visual = (
+            not app_switched
+            and eff_app == self.app_name
+            and eff_win == self.window_title
+            and ((not raw_page_url and not self.page_url) or (raw_page_url == self.page_url))
+            and not (
+                dhash
+                and self._last_visual_dhash
+                and bin(int(dhash) ^ int(self._last_visual_dhash)).count("1") > 6
+            )
+        )
+        if preserve_visual:
             for nid, existing in self.nodes.items():
                 if existing.source == "visual" and nid not in new_nodes:
                     new_nodes[nid] = existing
+        else:
+            self._last_visual_dhash = 0
 
         new_focused_id = next((n.id for n in built_nodes if n.focused), None)
 
@@ -546,7 +572,12 @@ class SceneGraph:
             removed=removed,
         )
 
-    def merge_visual_nodes(self, visual_nodes: Sequence[SceneNode], now: float | None = None) -> SceneDelta:
+    def merge_visual_nodes(
+        self,
+        visual_nodes: Sequence[SceneNode],
+        now: float | None = None,
+        dhash: int = 0,
+    ) -> SceneDelta:
         """Insert or update visually grounded nodes (`source='visual'`) into the SceneGraph."""
         ts = time.monotonic() if now is None else float(now)
         if not visual_nodes:
@@ -558,6 +589,9 @@ class SceneGraph:
                 window_title=self.window_title,
                 focused_id=self.focused_id,
             )
+
+        if dhash:
+            self._last_visual_dhash = int(dhash)
 
         for vnode in visual_nodes:
             vnode.source = "visual"

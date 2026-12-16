@@ -142,6 +142,60 @@ def _parse_query_hints(query: str) -> tuple[str, int | None, str | None]:
     return (core.lower(), ordinal, role_hint)
 
 
+_QUERY_STOPWORDS = frozenset(
+    {
+        "the",
+        "a",
+        "an",
+        "of",
+        "to",
+        "in",
+        "on",
+        "at",
+        "for",
+        "with",
+        "by",
+        "from",
+        "next",
+        "near",
+        "beside",
+        "under",
+        "above",
+        "left",
+        "right",
+        "top",
+        "bottom",
+        "icon",
+        "button",
+        "btn",
+        "link",
+        "field",
+        "input",
+        "box",
+        "tab",
+        "menu",
+        "item",
+        "element",
+        "隣",
+        "横",
+        "右",
+        "左",
+        "上",
+        "下",
+        "近く",
+        "ボタン",
+        "アイコン",
+        "リンク",
+        "欄",
+    }
+)
+_CONTENT_TOKEN_RE = re.compile(r"[\w\u3040-\u30ff\u4e00-\u9fff]+")
+_SPATIAL_PREPOSITION_RE = re.compile(
+    r"(?:\b(?:next\s+to|near|beside|under|above)\b|隣|横|近く)",
+    re.IGNORECASE,
+)
+
+
 def _score_node(
     node: SceneNode,
     full_query_lower: str,
@@ -151,6 +205,9 @@ def _score_node(
     label_l = clean_ui_text(node.label).lower()
     value_l = clean_ui_text(node.value).lower()
     help_l = clean_ui_text(node.help_text).lower()
+
+    if node.source == "visual" and label_l != full_query_lower:
+        return 0.0
 
     role_matches = role_hint is not None and (
         node.role == role_hint or (role_hint == "searchbox" and node.role == "textbox")
@@ -169,9 +226,35 @@ def _score_node(
     if role_hint is not None and not role_matches and not label_l:
         return 0.0
 
+    q_content = [t for t in _CONTENT_TOKEN_RE.findall(core_query_lower) if t not in _QUERY_STOPWORDS]
+    has_direct_core_match = any(
+        cand
+        and (
+            cand == core_query_lower
+            or cand == full_query_lower
+            or (core_query_lower and core_query_lower in cand)
+        )
+        for cand in (label_l, help_l, value_l)
+    )
+    required_tokens: list[str] = []
+    if q_content and not has_direct_core_match:
+        required_tokens = [q_content[0]] if _SPATIAL_PREPOSITION_RE.search(full_query_lower) else q_content
+        if not any(
+            cand and any(tok in cand for tok in required_tokens)
+            for cand in (label_l, help_l, value_l)
+        ):
+            return 0.0
+
     best_text_score = 0.0
     for candidate_text, weight in ((label_l, 1.0), (help_l, 0.85), (value_l, 0.75)):
         if not candidate_text:
+            continue
+        if required_tokens and not (
+            candidate_text == core_query_lower
+            or candidate_text == full_query_lower
+            or (core_query_lower and core_query_lower in candidate_text)
+            or any(tok in candidate_text for tok in required_tokens)
+        ):
             continue
         if candidate_text == core_query_lower or candidate_text == full_query_lower:
             s = 1.0
@@ -188,6 +271,9 @@ def _score_node(
             seq = difflib.SequenceMatcher(None, core_query_lower, candidate_text).ratio()
             s = max(overlap * 0.78, seq * 0.72)
         best_text_score = max(best_text_score, s * weight)
+
+    if best_text_score <= 0.0:
+        return 0.0
 
     if role_matches:
         best_text_score += 0.15 if node.role == role_hint else 0.08
@@ -277,6 +363,14 @@ class TargetResolver:
 
         scored: list[tuple[float, SceneNode]] = []
         for node in self.scene_graph.nodes.values():
+            if node.source == "visual" and clean_ui_text(node.label).lower() != full_q:
+                continue
+            label_l = clean_ui_text(node.label).lower()
+            value_l = clean_ui_text(node.value).lower()
+            help_l = clean_ui_text(node.help_text).lower()
+            if not label_l and not value_l and not help_l:
+                if not (ordinal is not None and not core_q):
+                    continue
             score = _score_node(node, full_q, core_q, role_hint)
             if score >= 0.55:
                 scored.append((score, node))
@@ -417,7 +511,10 @@ class TargetResolver:
                     window_title=self.scene_graph.window_title,
                     app_name=self.scene_graph.app_name,
                 )
-                self.scene_graph.merge_visual_nodes([vnode])
+                self.scene_graph.merge_visual_nodes(
+                    [vnode],
+                    dhash=frame.dhash if frame is not None else 0,
+                )
                 return ResolvedTarget(
                     node=vnode,
                     x=px,

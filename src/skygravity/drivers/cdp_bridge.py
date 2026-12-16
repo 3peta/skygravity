@@ -812,3 +812,42 @@ class CDPBrowserBridge:
             return (False, f"cdp returned unexpected payload: {res!r}")
         except Exception as exc:
             return (False, f"cdp error: {exc}")
+
+    def navigate(
+        self,
+        url: str,
+        active_window: Mapping[str, Any] | None = None,
+    ) -> tuple[bool, str]:
+        """Navigate the active Chromium tab to `url` in-place via CDP without opening a new tab."""
+        clean_url = (url or "").strip()
+        if not clean_url:
+            return (False, "navigate requires a URL")
+        if not self.enabled:
+            return (False, "CDP bridge disabled or non-loopback URL")
+        active = dict(active_window or {})
+        app_name = str(active.get("app_name") or "")
+        win_title = str(active.get("window_title") or "")
+        if (app_name or win_title) and not is_chromium_browser(app_name, win_title):
+            return (False, f"Active window {app_name!r} is not a Chromium browser")
+
+        ok, detail, pages = self.probe()
+        if not ok or not pages:
+            return (False, detail or "CDP endpoint unavailable")
+        target = self.match_target(pages, win_title)
+        if target is None:
+            return (False, "No matching CDP page target")
+        ws_url = str(target.get("webSocketDebuggerUrl") or "")
+        if not ws_url:
+            return (False, "CDP page target missing webSocketDebuggerUrl")
+        self.last_ws_url = ws_url
+
+        url_js = json.dumps(clean_url)
+        expr = f"(() => {{ window.location.assign({url_js}); return {{ok: true, detail: 'cdp_navigate'}}; }})()"
+        try:
+            res = self._eval_js(ws_url, expr, max(0.8, self.timeout_s * 3.0))
+            if isinstance(res, dict) and res.get("ok"):
+                self._cached_at = None
+                return (True, f"cdp_navigate:{clean_url}")
+            return (False, f"cdp navigate failed: {res!r}")
+        except Exception as exc:
+            return (False, f"cdp navigate error: {exc}")

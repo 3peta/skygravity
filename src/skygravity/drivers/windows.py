@@ -161,6 +161,15 @@ class INPUT(ctypes.Structure):
     _fields_ = [("type", ctypes.c_uint32), ("union", _INPUT_UNION)]
 
 
+class LASTINPUTINFO(ctypes.Structure):
+    _fields_ = [("cbSize", ctypes.c_uint32), ("dwTime", ctypes.c_uint32)]
+
+
+def has_non_ascii(text: str) -> bool:
+    """Return True if `text` contains any non-ASCII character (e.g. Japanese/CJK)."""
+    return any(ord(ch) > 127 for ch in (text or ""))
+
+
 _PS_UIA_SCRIPT = r"""
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
@@ -260,10 +269,39 @@ function Invoke-ReadTree([long]$hwnd, [int]$maxNodes, [int]$timeBudgetMs = 1600)
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
   $fg = Get-TargetRootWindow $hwnd
   if ($fg -eq $null) { $fg = [System.Windows.Automation.AutomationElement]::RootElement }
+  $fgRect = $null
+  $activeDocId = $null
+  try {
+    $fgRect = $fg.Current.BoundingRectangle
+    if ($fgRect.Width -gt 40 -and $fgRect.Height -gt 120 -and -not [double]::IsInfinity($fgRect.X) -and -not [double]::IsInfinity($fgRect.Y)) {
+      $probeX = $fgRect.X + ($fgRect.Width * 0.5)
+      $probeY = $fgRect.Y + [Math]::Min(($fgRect.Height * 0.55), 360.0)
+      $ptEl = [System.Windows.Automation.AutomationElement]::FromPoint((New-Object System.Windows.Point($probeX, $probeY)))
+      $docCand = $ptEl
+      $outerDoc = $null
+      $hop = 0
+      $rawWalker = [System.Windows.Automation.TreeWalker]::RawViewWalker
+      while ($hop -lt 25 -and $docCand -ne $null) {
+        try {
+          $candCt = $docCand.Current.ControlType.ProgrammaticName
+          if ($candCt -eq "ControlType.Document") {
+            $outerDoc = $docCand
+          } elseif ($candCt -eq "ControlType.Window") {
+            break
+          }
+          $docCand = $rawWalker.GetParent($docCand)
+        } catch { break }
+        $hop++
+      }
+      if ($outerDoc -ne $null) {
+        $activeDocId = $outerDoc.GetRuntimeId()
+      }
+    }
+  } catch {}
   $items = New-Object System.Collections.ArrayList
   $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
   $stack = New-Object System.Collections.Stack
-  $stack.Push(@($fg, 0))
+  $stack.Push(@($fg, 0, $false))
   $visited = 0
   $truncated = $false
   $maxVisited = [Math]::Max(1500, $maxNodes * 8)
@@ -273,14 +311,28 @@ function Invoke-ReadTree([long]$hwnd, [int]$maxNodes, [int]$timeBudgetMs = 1600)
       break
     }
     $pair = $stack.Pop()
-    $el = $pair[0]; $depth = $pair[1]
+    $el = $pair[0]; $depth = $pair[1]; $inActiveDoc = [bool]$pair[2]
     if ($el -eq $null -or $depth -gt 24) { continue }
     $visited++
     try {
       $c = $el.Current
       $ctName = $c.ControlType.ProgrammaticName
-      if ($depth -gt 1 -and [bool]$c.IsOffscreen -and $ctName -ne "ControlType.Document" -and $ctName -ne "ControlType.Pane" -and $ctName -ne "ControlType.Window") {
+      if ($depth -gt 0 -and [bool]$c.IsOffscreen -and $ctName -eq "ControlType.Document") {
         continue
+      }
+      if ($depth -gt 1 -and [bool]$c.IsOffscreen -and $ctName -ne "ControlType.Pane" -and $ctName -ne "ControlType.Window") {
+        continue
+      }
+      $nextInActiveDoc = $inActiveDoc
+      if ($ctName -eq "ControlType.Document" -and -not $inActiveDoc) {
+        if ($activeDocId -ne $null) {
+          $elRid = $null
+          try { $elRid = $el.GetRuntimeId() } catch {}
+          if ($elRid -ne $null -and -not [System.Windows.Automation.Automation]::Compare($elRid, $activeDocId)) {
+            continue
+          }
+        }
+        $nextInActiveDoc = $true
       }
       $r = $c.BoundingRectangle
       if ($r.Width -gt 0 -and $r.Height -gt 0 -and -not [double]::IsInfinity($r.X) -and -not [double]::IsInfinity($r.Y)) {
@@ -306,6 +358,7 @@ function Invoke-ReadTree([long]$hwnd, [int]$maxNodes, [int]$timeBudgetMs = 1600)
             IsEnabled = [bool]$c.IsEnabled
             HasKeyboardFocus = $elFocus
             Value = $val
+            InsideDocument = [bool]$inActiveDoc
           })
         }
       }
@@ -316,15 +369,22 @@ function Invoke-ReadTree([long]$hwnd, [int]$maxNodes, [int]$timeBudgetMs = 1600)
         $child = $walker.GetNextSibling($child)
       }
       $children.Reverse()
-      foreach ($ch in $children) { $stack.Push(@($ch, ($depth + 1))) }
+      foreach ($ch in $children) { $stack.Push(@($ch, ($depth + 1), $nextInActiveDoc)) }
     } catch {}
   }
+  $winRectObj = $null
+  try {
+    if ($fgRect -ne $null -and -not [double]::IsInfinity($fgRect.X) -and -not [double]::IsInfinity($fgRect.Y)) {
+      $winRectObj = @{ X = [int]$fgRect.X; Y = [int]$fgRect.Y; Width = [int]$fgRect.Width; Height = [int]$fgRect.Height }
+    }
+  } catch {}
   return @{
     ok = $true
     elements = @($items)
     truncated = $truncated
     elapsed_ms = [int]$sw.ElapsedMilliseconds
     visited = $visited
+    window_rect = $winRectObj
   }
 }
 
@@ -718,6 +778,8 @@ class WindowsDriver:
         app_opener: Callable[[str], None] | None = None,
         use_persistent_uia: bool | None = None,
         cdp_bridge: CDPBrowserBridge | None = None,
+        cjk_clipboard_paste: bool = True,
+        clipboard_paster: Callable[[str], tuple[bool, str]] | None = None,
     ) -> None:
         self._custom_ps_runner = ps_runner is not None
         self._ps_run = ps_runner or _default_ps_runner
@@ -725,6 +787,8 @@ class WindowsDriver:
         self._image_grabber = image_grabber
         self._window_enumerator = window_enumerator
         self._app_opener = app_opener
+        self._cjk_clipboard_paste = bool(cjk_clipboard_paste)
+        self._clipboard_paster = clipboard_paster
         if cdp_bridge is not None:
             self._cdp: CDPBrowserBridge | None = cdp_bridge
         elif not self._custom_ps_runner:
@@ -743,6 +807,7 @@ class WindowsDriver:
         self._uia_last_node_count: int = 0
         self._uia_last_error: str = ""
         self._uia_last_truncated: bool = False
+        self._uia_last_y_offset_px: int = 0
 
         self._user32 = None
         self._gdi32 = None
@@ -757,12 +822,28 @@ class WindowsDriver:
                     self._user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
                 except Exception:
                     pass
+                try:
+                    self._kernel32.GlobalAlloc.argtypes = [ctypes.c_uint32, ctypes.c_size_t]
+                    self._kernel32.GlobalAlloc.restype = ctypes.c_void_p
+                    self._kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+                    self._kernel32.GlobalLock.restype = ctypes.c_void_p
+                    self._kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+                    self._kernel32.GlobalUnlock.restype = ctypes.c_bool
+                    self._kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
+                    self._kernel32.GlobalFree.restype = ctypes.c_void_p
+                    self._user32.GetClipboardData.argtypes = [ctypes.c_uint32]
+                    self._user32.GetClipboardData.restype = ctypes.c_void_p
+                    self._user32.SetClipboardData.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
+                    self._user32.SetClipboardData.restype = ctypes.c_void_p
+                except Exception:
+                    pass
 
         self._frame_seq = 0
         self._held_keys: set[str] = set()
         self._mouse_down = False
         self._esc_prev_down = False
         self._kill_latched = False
+        self._last_synthetic_mono: float = 0.0
 
         self.esc_detector = DoubleEscDetector(window_s=esc_window_s)
         self.takeover_detector = PhysicalTakeoverDetector(deadband_px=deadband_px)
@@ -783,6 +864,7 @@ class WindowsDriver:
             "last_node_count": self._uia_last_node_count,
             "last_truncated": self._uia_last_truncated,
             "last_error": self._uia_last_error,
+            "doc_y_offset_px": self._uia_last_y_offset_px,
         }
 
     # --- Parsing helpers (exposed for unit tests) ---
@@ -826,6 +908,103 @@ class WindowsDriver:
         return BBoxPx(int(round(fx)), int(round(fy)), int(round(fw)), int(round(fh)))
 
     @classmethod
+    def fix_browser_document_y_offset(
+        cls,
+        elements: list[dict[str, Any]],
+        win_y: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Auto-correct Chromium UIA client-relative (0, 0) Document Y coordinates to screen coordinates."""
+        if not elements:
+            return (elements, 0)
+
+        chrome_types = {
+            "ControlType.ToolBar",
+            "ControlType.Tab",
+            "ControlType.TabItem",
+            "ControlType.Edit",
+        }
+        chrome_bottom = win_y
+        found_chrome = False
+        doc_idx: int | None = None
+        doc_bbox: BBoxPx | None = None
+
+        for idx, item in enumerate(elements):
+            if not isinstance(item, dict):
+                continue
+            ct = str(item.get("ControlType") or "")
+            bbox = cls._parse_bounding_rect(item.get("BoundingRectangle"))
+            if bbox is None:
+                continue
+            if not bool(item.get("InsideDocument", False)) and ct in chrome_types:
+                if bbox.y >= win_y and (bbox.y + bbox.h) <= win_y + 220:
+                    chrome_bottom = max(chrome_bottom, bbox.y + bbox.h)
+                    found_chrome = True
+            if doc_idx is None and ct == "ControlType.Document":
+                doc_idx = idx
+                doc_bbox = bbox
+
+        if not found_chrome or doc_idx is None or doc_bbox is None:
+            return (elements, 0)
+
+        if chrome_bottom < win_y + 48 or doc_bbox.y > win_y + 8:
+            return (elements, 0)
+
+        y_shift = chrome_bottom - doc_bbox.y
+        if y_shift <= 0:
+            return (elements, 0)
+
+        out: list[dict[str, Any]] = []
+        for idx, item in enumerate(elements):
+            if not isinstance(item, dict):
+                out.append(item)
+                continue
+            should_shift = False
+            if item.get("InsideDocument") is True:
+                should_shift = True
+            elif idx == doc_idx:
+                should_shift = True
+            elif "InsideDocument" not in item and idx > doc_idx:
+                ct = str(item.get("ControlType") or "")
+                bbox = cls._parse_bounding_rect(item.get("BoundingRectangle"))
+                if (
+                    bbox is not None
+                    and ct not in {"ControlType.Window", "ControlType.TitleBar", "ControlType.MenuBar"}
+                    and doc_bbox.y <= bbox.y < doc_bbox.y + doc_bbox.h
+                ):
+                    should_shift = True
+
+            if not should_shift:
+                out.append(item)
+                continue
+
+            new_item = dict(item)
+            raw_rect = item.get("BoundingRectangle")
+            if isinstance(raw_rect, dict):
+                nr = dict(raw_rect)
+                if "Y" in nr:
+                    nr["Y"] = int(round(float(nr["Y"]))) + y_shift
+                elif "y" in nr:
+                    nr["y"] = int(round(float(nr["y"]))) + y_shift
+                elif "Top" in nr or "Bottom" in nr:
+                    if "Top" in nr:
+                        nr["Top"] = int(round(float(nr["Top"]))) + y_shift
+                    if "Bottom" in nr:
+                        nr["Bottom"] = int(round(float(nr["Bottom"]))) + y_shift
+                elif "top" in nr or "bottom" in nr:
+                    if "top" in nr:
+                        nr["top"] = int(round(float(nr["top"]))) + y_shift
+                    if "bottom" in nr:
+                        nr["bottom"] = int(round(float(nr["bottom"]))) + y_shift
+                new_item["BoundingRectangle"] = nr
+            elif isinstance(raw_rect, (list, tuple)) and len(raw_rect) == 4:
+                nl = list(raw_rect)
+                nl[1] = int(round(float(nl[1]))) + y_shift
+                new_item["BoundingRectangle"] = nl
+            out.append(new_item)
+
+        return (out, y_shift)
+
+    @classmethod
     def parse_uia_json(
         cls,
         raw_json: str,
@@ -835,6 +1014,8 @@ class WindowsDriver:
         pid: int = 0,
         exclude_apps: Sequence[str] = (),
         max_nodes: int = 250,
+        win_y: int = 0,
+        diagnostics_out: dict[str, int] | None = None,
     ) -> list[RawAXNode]:
         """Parse PowerShell UIAutomationClient JSON array into RawAXNode objects."""
         if matches_excluded_app((app_name, window_title), exclude_apps):
@@ -843,13 +1024,27 @@ class WindowsDriver:
         if not text:
             return []
         parsed = json.loads(text)
+        eff_win_y = int(win_y)
         if isinstance(parsed, dict):
+            win_rect = parsed.get("window_rect")
+            if isinstance(win_rect, dict) and eff_win_y == 0 and "Y" in win_rect:
+                try:
+                    eff_win_y = int(win_rect.get("Y", 0))
+                except (TypeError, ValueError):
+                    pass
             # PowerShell ConvertTo-Json emits a single object instead of array if count == 1
             elements = parsed.get("elements") if "elements" in parsed else [parsed]
         elif isinstance(parsed, list):
             elements = parsed
         else:
             return []
+
+        if not isinstance(elements, list):
+            return []
+
+        elements, y_offset = cls.fix_browser_document_y_offset(elements, win_y=eff_win_y)
+        if diagnostics_out is not None:
+            diagnostics_out["doc_y_offset_px"] = y_offset
 
         out: list[RawAXNode] = []
         for idx, item in enumerate(elements):
@@ -949,6 +1144,7 @@ class WindowsDriver:
         t0 = time.perf_counter()
         self._uia_last_op = "read_ax_tree"
         self._uia_last_truncated = False
+        self._uia_last_y_offset_px = 0
         if self._uia_worker is not None:
             try:
                 resp = self._uia_worker.request(
@@ -966,6 +1162,9 @@ class WindowsDriver:
                     self._uia_last_node_count = 0
                     return []
                 self._uia_last_truncated = bool(resp.get("truncated", False))
+                win_rect = resp.get("window_rect")
+                win_y = int(win_rect.get("Y", 0)) if isinstance(win_rect, dict) else 0
+                diag_out: dict[str, int] = {}
                 nodes = self.parse_uia_json(
                     json.dumps(resp.get("elements") or [], ensure_ascii=False),
                     window_id=win_id,
@@ -974,7 +1173,10 @@ class WindowsDriver:
                     pid=pid,
                     exclude_apps=exclude_apps,
                     max_nodes=max_nodes,
+                    win_y=win_y,
+                    diagnostics_out=diag_out,
                 )
+                self._uia_last_y_offset_px = diag_out.get("doc_y_offset_px", 0)
                 self._uia_last_node_count = len(nodes)
                 self._uia_last_error = ""
                 return nodes
@@ -992,6 +1194,7 @@ class WindowsDriver:
                 self._uia_last_error = (res.stderr or "").strip() or f"ps_exit_{res.returncode}"
                 self._uia_last_node_count = 0
                 return []
+            diag_out = {}
             nodes = self.parse_uia_json(
                 res.stdout,
                 window_id=win_id,
@@ -1000,7 +1203,9 @@ class WindowsDriver:
                 pid=pid,
                 exclude_apps=exclude_apps,
                 max_nodes=max_nodes,
+                diagnostics_out=diag_out,
             )
+            self._uia_last_y_offset_px = diag_out.get("doc_y_offset_px", 0)
             self._uia_last_node_count = len(nodes)
             self._uia_last_error = ""
             return nodes
@@ -1335,6 +1540,23 @@ if ($act -eq 'focus') {{
             loc = f" at ({x}, {y})" if (x is not None and y is not None) else ""
             return (ok_t, f"Filled{loc}: {msg_t}")
 
+        if verb == "navigate":
+            url = (command.text or "").strip()
+            if not url:
+                return (False, "navigate requires a URL")
+            ok_chord, msg_chord = self._send_key_chord(("ctrl", "l"), hold=False)
+            if not ok_chord:
+                return (False, f"navigate focus address bar failed: {msg_chord}")
+            time.sleep(0.03)
+            ok_txt, msg_txt = self._send_unicode_text(url)
+            if not ok_txt:
+                return (False, f"navigate type URL failed: {msg_txt}")
+            time.sleep(0.02)
+            ok_ent, msg_ent = self._send_key_chord(("enter",), hold=False)
+            if not ok_ent:
+                return (False, f"navigate submit failed: {msg_ent}")
+            return (True, f"navigated to {url}")
+
         return (False, f"Unsupported Windows drive verb: {verb!r}")
 
     def release_all_inputs(self) -> None:
@@ -1346,6 +1568,24 @@ if ($act -eq 'focus') {{
         self._send_inputs(inputs)
         self._held_keys.clear()
         self._mouse_down = False
+
+    def seconds_since_human_input(self) -> float | None:
+        if self._user32 is None or self._kernel32 is None:
+            return None
+        try:
+            lii = LASTINPUTINFO()
+            lii.cbSize = ctypes.sizeof(LASTINPUTINFO)
+            if not self._user32.GetLastInputInfo(ctypes.byref(lii)):
+                return None
+            tick_now = int(self._kernel32.GetTickCount())
+            elapsed_s = ((tick_now - int(lii.dwTime)) & 0xFFFFFFFF) / 1000.0
+            if self._last_synthetic_mono > 0.0:
+                since_synth = time.monotonic() - self._last_synthetic_mono
+                if elapsed_s >= since_synth - 0.15:
+                    return None
+            return elapsed_s
+        except Exception:
+            return None
 
     def poll_physical_takeover(self) -> bool:
         if self._user32 is None:
@@ -1480,6 +1720,7 @@ if ($act -eq 'focus') {{
     def _send_inputs(self, inputs: Sequence[INPUT]) -> None:
         if self._user32 is None or not inputs:
             return
+        self._last_synthetic_mono = time.monotonic()
         arr = (INPUT * len(inputs))(*inputs)
         self._user32.SendInput(len(inputs), arr, ctypes.sizeof(INPUT))
 
@@ -1516,7 +1757,87 @@ if ($act -eq 'focus') {{
             self._held_keys.difference_update(keys)
         return (True, f"Sent Windows chord {'+'.join(keys)}")
 
+    def _paste_via_win32_clipboard(self, text: str) -> tuple[bool, str]:
+        if self._clipboard_paster is not None:
+            self._last_synthetic_mono = time.monotonic()
+            return self._clipboard_paster(text)
+        if self._user32 is None or self._kernel32 is None:
+            return (False, "Win32 clipboard unavailable")
+
+        CF_UNICODETEXT = 13
+        GMEM_MOVEABLE = 0x0002
+        prev_text: str | None = None
+
+        if not self._user32.OpenClipboard(None):
+            return (False, "OpenClipboard failed")
+        try:
+            h_prev = self._user32.GetClipboardData(CF_UNICODETEXT)
+            if h_prev:
+                ptr_prev = self._kernel32.GlobalLock(h_prev)
+                if ptr_prev:
+                    try:
+                        prev_text = ctypes.wstring_at(ptr_prev)
+                    finally:
+                        self._kernel32.GlobalUnlock(h_prev)
+
+            raw = (text + "\x00").encode("utf-16-le")
+            hmem = self._kernel32.GlobalAlloc(GMEM_MOVEABLE, len(raw))
+            if not hmem:
+                return (False, "GlobalAlloc failed")
+            ptr = self._kernel32.GlobalLock(hmem)
+            if not ptr:
+                self._kernel32.GlobalFree(hmem)
+                return (False, "GlobalLock failed")
+            try:
+                ctypes.memmove(ptr, raw, len(raw))
+            finally:
+                self._kernel32.GlobalUnlock(hmem)
+
+            self._user32.EmptyClipboard()
+            if not self._user32.SetClipboardData(CF_UNICODETEXT, hmem):
+                self._kernel32.GlobalFree(hmem)
+                return (False, "SetClipboardData failed")
+        finally:
+            self._user32.CloseClipboard()
+
+        self._last_synthetic_mono = time.monotonic()
+        ok_paste, msg_paste = self._send_key_chord(("ctrl", "v"), hold=False)
+        time.sleep(0.04)
+
+        if prev_text is not None:
+            try:
+                if self._user32.OpenClipboard(None):
+                    try:
+                        restore_raw = (prev_text + "\x00").encode("utf-16-le")
+                        h_rest = self._kernel32.GlobalAlloc(GMEM_MOVEABLE, len(restore_raw))
+                        if h_rest:
+                            p_rest = self._kernel32.GlobalLock(h_rest)
+                            if p_rest:
+                                try:
+                                    ctypes.memmove(p_rest, restore_raw, len(restore_raw))
+                                finally:
+                                    self._kernel32.GlobalUnlock(h_rest)
+                                self._user32.EmptyClipboard()
+                                if not self._user32.SetClipboardData(CF_UNICODETEXT, h_rest):
+                                    self._kernel32.GlobalFree(h_rest)
+                    finally:
+                        self._user32.CloseClipboard()
+            except Exception:
+                pass
+
+        return (ok_paste, f"Pasted {len(text)} chars via clipboard" if ok_paste else msg_paste)
+
     def _send_unicode_text(self, text: str) -> tuple[bool, str]:
+        if (
+            self._cjk_clipboard_paste
+            and has_non_ascii(text)
+            and not self._custom_ps_runner
+            and (self._clipboard_paster is not None or self._user32 is not None)
+        ):
+            ok_clip, msg_clip = self._paste_via_win32_clipboard(text)
+            if ok_clip:
+                return (True, msg_clip)
+
         events: list[INPUT] = []
         for ch in text:
             code = ord(ch)
