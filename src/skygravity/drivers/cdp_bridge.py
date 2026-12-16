@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import os
 import secrets
@@ -18,7 +19,11 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Sequence
 
-from skygravity.core.contracts import BBoxPx, Command, RawAXNode, SceneNode, clean_ui_text
+from PIL import Image
+
+from skygravity.core.contracts import BBoxPx, Command, Frame, RawAXNode, SceneNode, clean_ui_text
+from skygravity.drivers._utils import compute_dhash
+from skygravity.perception.page_profiles import sanitize_page_url
 
 DEFAULT_CDP_URL = "http://127.0.0.1:9222"
 
@@ -67,6 +72,9 @@ _CDP_ROLE_MAP: dict[str, str] = {
     "h4": "heading",
     "dialog": "static",
     "article": "static",
+    "status": "static",
+    "alert": "static",
+    "region": "static",
     "canvas": "canvas",
 }
 
@@ -97,6 +105,10 @@ _DOM_EXTRACT_JS = r"""
     '[role="checkbox"]',
     '[role="combobox"]',
     '[role="dialog"]',
+    '[role="status"]',
+    '[role="alert"]',
+    '[role="region"]',
+    '[aria-live]',
     '[contenteditable="true"]',
     'h1, h2, h3',
     'article',
@@ -167,7 +179,17 @@ _DOM_EXTRACT_JS = r"""
     const placeholder = el.getAttribute('placeholder') || '';
     const text = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
     const label = (ariaLabel || placeholder || titleAttr || text).slice(0, 180);
-    const val = (typeof el.value === 'string' ? el.value : '').slice(0, 180);
+    let val = (typeof el.value === 'string' ? el.value : '').slice(0, 180);
+    if (
+      !editable &&
+      !val &&
+      ariaLabel &&
+      text &&
+      text !== ariaLabel &&
+      (['region', 'status', 'alert', 'dialog', 'article'].includes(rawRole) || el.hasAttribute('aria-live'))
+    ) {
+      val = text.slice(0, 180);
+    }
 
     if (!label && !val && !editable && rawRole !== 'canvas') continue;
 
@@ -244,6 +266,18 @@ def _default_http_get_json(url: str, timeout: float = 0.25) -> Any:
     req = urllib.request.Request(url, method="GET")
     with urllib.request.urlopen(req, timeout=max(0.05, float(timeout))) as resp:
         return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+
+def _default_http_request_json(url: str, method: str = "GET", timeout: float = 0.5) -> Any:
+    req = urllib.request.Request(url, method=method.upper())
+    with urllib.request.urlopen(req, timeout=max(0.05, float(timeout))) as resp:
+        raw = resp.read().decode("utf-8", errors="replace").strip()
+        if not raw:
+            return {}
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            return {"text": raw}
 
 
 class _CDPWebSocketConnection:
@@ -406,7 +440,12 @@ class _CDPWebSocketConnection:
                 if fin:
                     return b"".join(chunks).decode("utf-8", errors="replace")
 
-    def evaluate(self, expression: str, timeout: float | None = None) -> Any:
+    def call(
+        self,
+        method: str,
+        params: Mapping[str, Any] | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
         t = max(0.1, float(self._timeout if timeout is None else timeout))
         with self._lock:
             try:
@@ -421,12 +460,8 @@ class _CDPWebSocketConnection:
                     json.dumps(
                         {
                             "id": req_id,
-                            "method": "Runtime.evaluate",
-                            "params": {
-                                "expression": expression,
-                                "returnByValue": True,
-                                "awaitPromise": False,
-                            },
+                            "method": method,
+                            "params": dict(params or {}),
                         },
                         ensure_ascii=False,
                     )
@@ -441,14 +476,26 @@ class _CDPWebSocketConnection:
                     if "error" in parsed_msg:
                         raise RuntimeError(str(parsed_msg["error"]))
                     result_obj = parsed_msg.get("result") or {}
-                    if "exceptionDetails" in result_obj:
-                        raise RuntimeError(str(result_obj["exceptionDetails"]))
-                    inner = result_obj.get("result") or {}
-                    return inner.get("value")
-                raise TimeoutError("Timed out waiting for CDP Runtime.evaluate response")
+                    return result_obj if isinstance(result_obj, dict) else {}
+                raise TimeoutError(f"Timed out waiting for CDP {method} response")
             except (ConnectionError, OSError, TimeoutError):
                 self._close_locked()
                 raise
+
+    def evaluate(self, expression: str, timeout: float | None = None) -> Any:
+        result_obj = self.call(
+            "Runtime.evaluate",
+            {
+                "expression": expression,
+                "returnByValue": True,
+                "awaitPromise": False,
+            },
+            timeout=timeout,
+        )
+        if "exceptionDetails" in result_obj:
+            raise RuntimeError(str(result_obj["exceptionDetails"]))
+        inner = result_obj.get("result") or {}
+        return inner.get("value")
 
 
 def _sync_cdp_ws_eval(ws_url: str, expression: str, timeout: float = 1.0) -> Any:
@@ -463,6 +510,8 @@ def _sync_cdp_ws_eval(ws_url: str, expression: str, timeout: float = 1.0) -> Any
 class CDPBrowserBridge:
     """Tier 0.5 bridge exposing live Chromium DOM nodes and cursorless DOM actions via CDP."""
 
+    _WS_POOL_MAX = 16
+
     def __init__(
         self,
         endpoint_url: str | None = None,
@@ -472,6 +521,7 @@ class CDPBrowserBridge:
         backoff_s: float = 3.0,
         target_cache_ttl_s: float = 1.0,
         http_get_json: Callable[[str, float], Any] | None = None,
+        http_request_json: Callable[[str, str, float], Any] | None = None,
         ws_eval: Callable[[str, str, float], Any] | None = None,
     ) -> None:
         environ = os.environ if env is None else env
@@ -484,12 +534,16 @@ class CDPBrowserBridge:
         self.timeout_s = max(0.05, float(timeout_s))
         self.backoff_s = max(0.0, float(backoff_s))
         self.target_cache_ttl_s = max(0.0, float(target_cache_ttl_s))
+        self._custom_http_get_json = http_get_json is not None
         self._http_get_json = http_get_json or _default_http_get_json
+        self._custom_http_request_json = http_request_json is not None
+        self._http_request_json = http_request_json or _default_http_request_json
         self._custom_ws_eval = ws_eval is not None
         self._ws_eval = ws_eval or _sync_cdp_ws_eval
-        self._ws_lock = threading.Lock()
-        self._ws_conn: _CDPWebSocketConnection | None = None
-        self._ws_conn_url: str = ""
+        self._pool_lock = threading.Lock()
+        self._ws_pool: dict[str, _CDPWebSocketConnection] = {}
+        self._probe_lock = threading.Lock()
+        self._tab_frame_seq: int = 0
         self._unavailable_until: float = 0.0
         self._cached_pages: list[dict[str, Any]] = []
         self._cached_detail: str = ""
@@ -518,36 +572,78 @@ class CDPBrowserBridge:
     def enabled(self) -> bool:
         return bool(self.endpoint_url) and _is_loopback_url(self.endpoint_url)
 
+    def _get_pooled_conn(self, ws_url: str, timeout: float) -> _CDPWebSocketConnection:
+        evicted: _CDPWebSocketConnection | None = None
+        with self._pool_lock:
+            conn = self._ws_pool.pop(ws_url, None)
+            if conn is not None:
+                self._ws_pool[ws_url] = conn
+                return conn
+            if len(self._ws_pool) >= self._WS_POOL_MAX:
+                oldest_url = next(iter(self._ws_pool))
+                evicted = self._ws_pool.pop(oldest_url, None)
+            conn = _CDPWebSocketConnection(ws_url, timeout=timeout)
+            self._ws_pool[ws_url] = conn
+        if evicted is not None:
+            try:
+                evicted.close()
+            except Exception:
+                pass
+        return conn
+
+    def _evict_pooled_conn(self, ws_url: str, conn: _CDPWebSocketConnection | None = None) -> None:
+        if not ws_url:
+            return
+        removed: _CDPWebSocketConnection | None = None
+        with self._pool_lock:
+            existing = self._ws_pool.get(ws_url)
+            if existing is not None and (conn is None or existing is conn):
+                removed = self._ws_pool.pop(ws_url, None)
+        if removed is not None:
+            try:
+                removed.close()
+            except Exception:
+                pass
+
     def close(self) -> None:
-        """Close any open persistent loopback CDP WebSocket connection."""
-        with self._ws_lock:
-            if self._ws_conn is not None:
-                try:
-                    self._ws_conn.close()
-                finally:
-                    self._ws_conn = None
-                    self._ws_conn_url = ""
+        """Close all open persistent loopback CDP WebSocket connections."""
+        with self._pool_lock:
+            conns = list(self._ws_pool.values())
+            self._ws_pool.clear()
+        for conn in conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _call_cdp(
+        self,
+        ws_url: str,
+        method: str,
+        params: Mapping[str, Any] | None = None,
+        timeout: float = 1.0,
+    ) -> dict[str, Any]:
+        for attempt in range(2):
+            conn = self._get_pooled_conn(ws_url, timeout=timeout)
+            try:
+                return conn.call(method, params, timeout=timeout)
+            except (ConnectionError, OSError, TimeoutError):
+                self._evict_pooled_conn(ws_url, conn)
+                if attempt == 1:
+                    raise
+        raise ConnectionError(f"CDP WebSocket {method} failed")
 
     def _eval_js(self, ws_url: str, expression: str, timeout: float) -> Any:
         if self._custom_ws_eval or self._ws_eval is not _sync_cdp_ws_eval:
             return self._ws_eval(ws_url, expression, timeout)
-        with self._ws_lock:
-            for attempt in range(2):
-                if self._ws_conn is None or self._ws_conn_url != ws_url:
-                    if self._ws_conn is not None:
-                        self._ws_conn.close()
-                    self._ws_conn = _CDPWebSocketConnection(ws_url, timeout=timeout)
-                    self._ws_conn_url = ws_url
-                conn = self._ws_conn
-                try:
-                    return conn.evaluate(expression, timeout=timeout)
-                except (ConnectionError, OSError, TimeoutError):
-                    conn.close()
-                    if self._ws_conn is conn:
-                        self._ws_conn = None
-                        self._ws_conn_url = ""
-                    if attempt == 1:
-                        raise
+        for attempt in range(2):
+            conn = self._get_pooled_conn(ws_url, timeout=timeout)
+            try:
+                return conn.evaluate(expression, timeout=timeout)
+            except (ConnectionError, OSError, TimeoutError):
+                self._evict_pooled_conn(ws_url, conn)
+                if attempt == 1:
+                    raise
         raise ConnectionError("CDP WebSocket evaluation failed")
 
     def probe(self, *, force: bool = False) -> tuple[bool, str, list[dict[str, Any]]]:
@@ -555,23 +651,25 @@ class CDPBrowserBridge:
         if not self.enabled:
             return (False, "CDP bridge disabled or non-loopback URL", [])
         now = time.monotonic()
-        if not force and now < self._unavailable_until:
-            return (False, self.last_error or "CDP endpoint in backoff", [])
-        if (
-            not force
-            and self._cached_at is not None
-            and self.target_cache_ttl_s > 0.0
-            and (now - self._cached_at) < self.target_cache_ttl_s
-        ):
-            return (True, self._cached_detail, [dict(p) for p in self._cached_pages])
+        with self._probe_lock:
+            if not force and now < self._unavailable_until:
+                return (False, self.last_error or "CDP endpoint in backoff", [])
+            if (
+                not force
+                and self._cached_at is not None
+                and self.target_cache_ttl_s > 0.0
+                and (now - self._cached_at) < self.target_cache_ttl_s
+            ):
+                return (True, self._cached_detail, [dict(p) for p in self._cached_pages])
         try:
             targets = self._http_get_json(f"{self.endpoint_url}/json/list", self.timeout_s)
             if not isinstance(targets, list):
-                self.last_error = "CDP /json/list returned non-list payload"
-                self._unavailable_until = now + self.backoff_s
-                self._cached_at = None
-                self._cached_pages = []
-                return (False, self.last_error, [])
+                with self._probe_lock:
+                    self.last_error = "CDP /json/list returned non-list payload"
+                    self._unavailable_until = now + self.backoff_s
+                    self._cached_at = None
+                    self._cached_pages = []
+                    return (False, self.last_error, [])
             pages = [
                 t
                 for t in targets
@@ -579,19 +677,22 @@ class CDPBrowserBridge:
                 and t.get("type") == "page"
                 and str(t.get("webSocketDebuggerUrl") or "").startswith(("ws://", "wss://"))
             ]
-            self.last_error = ""
-            self._unavailable_until = 0.0
             detail = f"CDP reachable at {self.endpoint_url} ({len(pages)} page targets)"
-            self._cached_pages = [dict(p) for p in pages]
-            self._cached_detail = detail
-            self._cached_at = now
+            with self._probe_lock:
+                self.last_error = ""
+                self._unavailable_until = 0.0
+                self._cached_pages = [dict(p) for p in pages]
+                self._cached_detail = detail
+                self._cached_at = now
             return (True, detail, pages)
         except Exception as exc:
-            self.last_error = f"{type(exc).__name__}: {exc}"
-            self._unavailable_until = now + self.backoff_s
-            self._cached_at = None
-            self._cached_pages = []
-            return (False, f"CDP unreachable at {self.endpoint_url} ({self.last_error})", [])
+            err_str = f"{type(exc).__name__}: {exc}"
+            with self._probe_lock:
+                self.last_error = err_str
+                self._unavailable_until = now + self.backoff_s
+                self._cached_at = None
+                self._cached_pages = []
+            return (False, f"CDP unreachable at {self.endpoint_url} ({err_str})", [])
 
     @staticmethod
     def match_target(pages: Sequence[dict[str, Any]], window_title: str = "") -> dict[str, Any] | None:
@@ -616,6 +717,209 @@ class CDPBrowserBridge:
             if not url.startswith(("devtools://", "chrome-extension://")):
                 return p
         return pages[0]
+
+    def list_tabs(self, *, force: bool = False) -> list[dict[str, Any]]:
+        """List available CDP page tabs with sanitized metadata."""
+        ok, _, pages = self.probe(force=force)
+        if not ok:
+            return []
+        tabs: list[dict[str, Any]] = []
+        for p in pages:
+            tab_id = str(p.get("id") or "")
+            if not tab_id:
+                continue
+            tabs.append(
+                {
+                    "tab_id": tab_id,
+                    "title": clean_ui_text(str(p.get("title") or "")),
+                    "url": sanitize_page_url(str(p.get("url") or "")),
+                    "ws_url": str(p.get("webSocketDebuggerUrl") or ""),
+                }
+            )
+        return tabs
+
+    def resolve_tab(self, tab_id: str, *, force: bool = False) -> dict[str, Any] | None:
+        """Find a CDP page target by exact ID or unique prefix (len >= 6), refreshing once if needed."""
+        tid = str(tab_id or "").strip()
+        if not tid or not self.enabled:
+            return None
+
+        def _match(pages: Sequence[dict[str, Any]]) -> dict[str, Any] | None:
+            for p in pages:
+                if str(p.get("id") or "") == tid:
+                    return dict(p)
+            if len(tid) >= 6:
+                matches = [p for p in pages if str(p.get("id") or "").startswith(tid)]
+                if len(matches) == 1:
+                    return dict(matches[0])
+            return None
+
+        ok, _, pages = self.probe(force=force)
+        if ok:
+            hit = _match(pages)
+            if hit is not None:
+                return hit
+        if not force:
+            ok2, _, pages2 = self.probe(force=True)
+            if ok2:
+                return _match(pages2)
+        return None
+
+    def open_tab(self, url: str = "about:blank", *, background: bool = True) -> dict[str, Any]:
+        """Open a new browser tab via CDP (preferring background Target.createTarget without stealing focus)."""
+        raw_url = str(url or "about:blank").strip() or "about:blank"
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_url):
+            raise ValueError(f"Refusing control characters in tab URL: {raw_url!r}")
+        if raw_url != "about:blank" and not raw_url.lower().startswith(("http://", "https://")):
+            raise ValueError(f"Refusing non-HTTP(S) tab URL: {raw_url!r}")
+        if not self.enabled:
+            raise RuntimeError("CDP bridge disabled or non-loopback URL")
+
+        # Strategy 1: True background tab via browser-level Target.createTarget
+        if background and not self._custom_ws_eval:
+            try:
+                ver = self._http_get_json(f"{self.endpoint_url}/json/version", self.timeout_s)
+                if isinstance(ver, Mapping):
+                    browser_ws = str(ver.get("webSocketDebuggerUrl") or "")
+                    if browser_ws.startswith(("ws://", "wss://")) and _is_loopback_url(browser_ws):
+                        conn = _CDPWebSocketConnection(browser_ws, timeout=max(0.8, self.timeout_s * 3.0))
+                        try:
+                            res = conn.call("Target.createTarget", {"url": raw_url, "background": True})
+                        finally:
+                            conn.close()
+                        target_id = str(res.get("targetId") or "")
+                        if target_id:
+                            ok, _, pages = self.probe(force=True)
+                            matched = (
+                                next((p for p in pages if str(p.get("id") or "") == target_id), None)
+                                if ok
+                                else None
+                            )
+                            return {
+                                "tab_id": target_id,
+                                "title": clean_ui_text(str((matched or {}).get("title") or "")),
+                                "url": sanitize_page_url(str((matched or {}).get("url") or raw_url)),
+                            }
+            except Exception:
+                pass
+
+        # Strategy 2: Fallback to /json/new (PUT -> GET)
+        new_url = f"{self.endpoint_url}/json/new?{urllib.parse.quote(raw_url, safe=':/?&=%')}"
+        req_timeout = max(0.5, self.timeout_s * 2.0)
+        resp: Any
+        if self._custom_http_request_json:
+            try:
+                resp = self._http_request_json(new_url, "PUT", req_timeout)
+            except Exception:
+                resp = self._http_request_json(new_url, "GET", req_timeout)
+        elif self._custom_http_get_json:
+            resp = self._http_get_json(new_url, req_timeout)
+        else:
+            try:
+                resp = self._http_request_json(new_url, "PUT", req_timeout)
+            except Exception:
+                resp = self._http_request_json(new_url, "GET", req_timeout)
+
+        if not isinstance(resp, Mapping) or not resp.get("id"):
+            raise RuntimeError(f"CDP /json/new returned invalid payload: {resp!r}")
+
+        with self._probe_lock:
+            self._cached_at = None
+            self._unavailable_until = 0.0
+        return {
+            "tab_id": str(resp["id"]),
+            "title": clean_ui_text(str(resp.get("title") or "")),
+            "url": sanitize_page_url(str(resp.get("url") or raw_url)),
+        }
+
+    def close_tab(self, tab_id: str) -> bool:
+        """Close a CDP tab by ID, evicting any pooled WebSocket connection."""
+        tid = str(tab_id or "").strip()
+        if not tid or not self.enabled:
+            return False
+        target = self.resolve_tab(tid)
+        resolved_id = str(target.get("id") or tid) if target is not None else tid
+        if target is not None:
+            ws_url = str(target.get("webSocketDebuggerUrl") or "")
+            if ws_url:
+                self._evict_pooled_conn(ws_url)
+        close_url = f"{self.endpoint_url}/json/close/{urllib.parse.quote(resolved_id, safe='')}"
+        req_timeout = max(0.5, self.timeout_s * 2.0)
+        try:
+            if self._custom_http_request_json:
+                self._http_request_json(close_url, "GET", req_timeout)
+            elif self._custom_http_get_json:
+                self._http_get_json(close_url, req_timeout)
+            else:
+                self._http_request_json(close_url, "GET", req_timeout)
+        except Exception:
+            if target is None:
+                return False
+            raise
+        with self._probe_lock:
+            self._cached_at = None
+        return True
+
+    @staticmethod
+    def _build_raw_ax_nodes(
+        raw_items: Sequence[Any],
+        *,
+        max_nodes: int,
+        origin_x: int,
+        origin_y: int,
+        win_id: str,
+        pid: int,
+        page_title: str,
+        win_title: str,
+        app_name: str,
+        ws_url: str,
+        page_url: str,
+    ) -> list[RawAXNode]:
+        out: list[RawAXNode] = []
+        for idx, item in enumerate(raw_items[:max_nodes]):
+            if not isinstance(item, dict):
+                continue
+            rect = item.get("rect")
+            if not isinstance(rect, list) or len(rect) != 4:
+                continue
+            try:
+                rx, ry, rw, rh = (int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3]))
+            except (TypeError, ValueError):
+                continue
+            if rw <= 0 or rh <= 0:
+                continue
+
+            raw_role = str(item.get("raw_role") or "static").lower()
+            role = _CDP_ROLE_MAP.get(raw_role, "static")
+            ref = str(item.get("ref") or "")
+            aid = clean_ui_text(str(item.get("automation_id") or ""))
+            out.append(
+                RawAXNode(
+                    window_id=win_id,
+                    role=role,
+                    raw_role=f"cdp:{raw_role}",
+                    bbox_px=BBoxPx(origin_x + rx, origin_y + ry, rw, rh),
+                    label=clean_ui_text(str(item.get("label") or "")),
+                    value=clean_ui_text(str(item.get("value") or "")),
+                    automation_id=aid or ref,
+                    path=str(item.get("path") or f"cdp/node[{idx}]"),
+                    editable=bool(item.get("editable", False)),
+                    enabled=bool(item.get("enabled", True)),
+                    focused=bool(item.get("focused", False)),
+                    dialog_context=clean_ui_text(str(item.get("dialog_context") or "")),
+                    window_title=page_title or win_title,
+                    app_name=app_name or "chromium",
+                    pid=pid,
+                    native_handle=CDPNodeHandle(
+                        ws_url=ws_url,
+                        ref=ref,
+                        automation_id=aid,
+                        raw_role=raw_role,
+                    ),
+                    page_url=page_url,
+                )
+            )
+        return out
 
     def read_dom_nodes(
         self,
@@ -691,52 +995,96 @@ class CDPBrowserBridge:
         pid = int(active_window.get("pid") or 0)
         page_title = clean_ui_text(str(data.get("title") or win_title))
         page_url = str(data.get("url") or "")
+        return self._build_raw_ax_nodes(
+            raw_items,
+            max_nodes=max_nodes,
+            origin_x=origin_x,
+            origin_y=origin_y,
+            win_id=win_id,
+            pid=pid,
+            page_title=page_title,
+            win_title=win_title,
+            app_name=app_name or "chromium",
+            ws_url=ws_url,
+            page_url=page_url,
+        )
 
-        out: list[RawAXNode] = []
-        for idx, item in enumerate(raw_items[:max_nodes]):
-            if not isinstance(item, dict):
-                continue
-            rect = item.get("rect")
-            if not isinstance(rect, list) or len(rect) != 4:
-                continue
-            try:
-                rx, ry, rw, rh = (int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3]))
-            except (TypeError, ValueError):
-                continue
-            if rw <= 0 or rh <= 0:
-                continue
+    def read_dom_nodes_for_tab(
+        self,
+        tab_id: str,
+        *,
+        max_nodes: int = 200,
+        root_selector: str = "",
+        exclude_selectors: Sequence[str] = (),
+    ) -> tuple[dict[str, Any], list[RawAXNode]]:
+        """Thread-safely extract visible DOM nodes from a specific CDP tab without touching shared scope state."""
+        if not self.enabled:
+            raise RuntimeError("CDP bridge disabled or non-loopback URL")
+        target = self.resolve_tab(tab_id)
+        if target is None:
+            raise KeyError(f"CDP tab not found: {tab_id!r}")
+        target_id = str(target.get("id") or tab_id)
+        ws_url = str(target.get("webSocketDebuggerUrl") or "")
+        if not ws_url:
+            raise KeyError(f"CDP tab missing webSocketDebuggerUrl: {tab_id!r}")
 
-            raw_role = str(item.get("raw_role") or "static").lower()
-            role = _CDP_ROLE_MAP.get(raw_role, "static")
-            ref = str(item.get("ref") or "")
-            aid = clean_ui_text(str(item.get("automation_id") or ""))
-            out.append(
-                RawAXNode(
-                    window_id=win_id,
-                    role=role,
-                    raw_role=f"cdp:{raw_role}",
-                    bbox_px=BBoxPx(origin_x + rx, origin_y + ry, rw, rh),
-                    label=clean_ui_text(str(item.get("label") or "")),
-                    value=clean_ui_text(str(item.get("value") or "")),
-                    automation_id=aid or ref,
-                    path=str(item.get("path") or f"cdp/node[{idx}]"),
-                    editable=bool(item.get("editable", False)),
-                    enabled=bool(item.get("enabled", True)),
-                    focused=bool(item.get("focused", False)),
-                    dialog_context=clean_ui_text(str(item.get("dialog_context") or "")),
-                    window_title=page_title or win_title,
-                    app_name=app_name or "chromium",
-                    pid=pid,
-                    native_handle=CDPNodeHandle(
-                        ws_url=ws_url,
-                        ref=ref,
-                        automation_id=aid,
-                        raw_role=raw_role,
-                    ),
-                    page_url=page_url,
-                )
-            )
-        return out
+        eff_root = str(root_selector or "").strip()
+        eff_excludes = [str(s).strip() for s in exclude_selectors if str(s).strip()]
+        if not eff_root and not eff_excludes and self._scope_resolver is not None:
+            target_url = str(target.get("url") or "")
+            if target_url:
+                try:
+                    res_root, res_excludes = self._scope_resolver(target_url)
+                    eff_root = str(res_root or "").strip()
+                    eff_excludes = [str(s).strip() for s in res_excludes if str(s).strip()]
+                except Exception:
+                    pass
+
+        expr = (
+            _DOM_EXTRACT_JS.replace("__MAX_NODES__", str(max(1, int(max_nodes))))
+            .replace("__ROOT_SELECTOR__", json.dumps(eff_root))
+            .replace("__EXCLUDE_SELECTORS__", json.dumps(eff_excludes))
+        )
+        data = self._eval_js(ws_url, expr, max(0.8, self.timeout_s * 3.0))
+        if not isinstance(data, dict):
+            fallback_meta = {
+                "tab_id": target_id,
+                "title": clean_ui_text(str(target.get("title") or "")),
+                "url": str(target.get("url") or ""),
+                "ws_url": ws_url,
+                "viewport": (1280, 720),
+            }
+            return (fallback_meta, [])
+
+        raw_items = data.get("nodes") or []
+        if not isinstance(raw_items, list):
+            raw_items = []
+        vp = data.get("viewport") or [1280, 720]
+        vw = max(1, int(vp[0])) if isinstance(vp, (list, tuple)) and len(vp) >= 1 else 1280
+        vh = max(1, int(vp[1])) if isinstance(vp, (list, tuple)) and len(vp) >= 2 else 720
+        page_title = clean_ui_text(str(data.get("title") or target.get("title") or ""))
+        raw_url = str(data.get("url") or target.get("url") or "")
+        tab_meta = {
+            "tab_id": target_id,
+            "title": page_title,
+            "url": raw_url,
+            "ws_url": ws_url,
+            "viewport": (vw, vh),
+        }
+        nodes = self._build_raw_ax_nodes(
+            raw_items,
+            max_nodes=max_nodes,
+            origin_x=0,
+            origin_y=0,
+            win_id=f"cdp_tab:{target_id}",
+            pid=0,
+            page_title=page_title,
+            win_title=page_title,
+            app_name="chromium",
+            ws_url=ws_url,
+            page_url=raw_url,
+        )
+        return (tab_meta, nodes)
 
     def act_node(self, node: SceneNode, command: Command) -> tuple[bool, str]:
         """Execute cursorless Tier 0.5 DOM action (`click`, `double`, `focus`, `fill`, `type`, `scroll`)."""
@@ -846,8 +1194,90 @@ class CDPBrowserBridge:
         try:
             res = self._eval_js(ws_url, expr, max(0.8, self.timeout_s * 3.0))
             if isinstance(res, dict) and res.get("ok"):
-                self._cached_at = None
+                with self._probe_lock:
+                    self._cached_at = None
                 return (True, f"cdp_navigate:{clean_url}")
             return (False, f"cdp navigate failed: {res!r}")
         except Exception as exc:
             return (False, f"cdp navigate error: {exc}")
+
+    def navigate_tab(self, tab_id: str, url: str) -> tuple[bool, str]:
+        """Navigate a specific CDP tab in-place without activating it."""
+        clean_url = (url or "").strip()
+        if not clean_url:
+            return (False, "navigate requires a URL")
+        if not self.enabled:
+            return (False, "CDP bridge disabled or non-loopback URL")
+        target = self.resolve_tab(tab_id)
+        if target is None:
+            return (False, f"CDP tab not found: {tab_id!r}")
+        ws_url = str(target.get("webSocketDebuggerUrl") or "")
+        if not ws_url:
+            return (False, "CDP tab missing webSocketDebuggerUrl")
+
+        timeout = max(0.8, self.timeout_s * 3.0)
+        try:
+            if self._custom_ws_eval or self._ws_eval is not _sync_cdp_ws_eval:
+                url_js = json.dumps(clean_url)
+                expr = f"(() => {{ window.location.assign({url_js}); return {{ok: true, detail: 'cdp_navigate'}}; }})()"
+                res = self._eval_js(ws_url, expr, timeout)
+                if isinstance(res, dict) and res.get("ok"):
+                    with self._probe_lock:
+                        self._cached_at = None
+                    return (True, f"cdp_navigate:{clean_url}")
+                return (False, f"cdp navigate failed: {res!r}")
+            res = self._call_cdp(ws_url, "Page.navigate", {"url": clean_url}, timeout=timeout)
+            if isinstance(res, dict) and res.get("errorText"):
+                return (False, f"cdp navigate failed: {res['errorText']}")
+            with self._probe_lock:
+                self._cached_at = None
+            return (True, f"cdp_navigate:{clean_url}")
+        except Exception as exc:
+            return (False, f"cdp navigate error: {exc}")
+
+    def capture_tab_frame(self, tab_id: str, *, quality: int = 70) -> Frame | None:
+        """Capture a JPEG screenshot of a specific CDP tab via Page.captureScreenshot."""
+        if not self.enabled:
+            return None
+        if self._custom_ws_eval or self._ws_eval is not _sync_cdp_ws_eval:
+            return None
+        target = self.resolve_tab(tab_id)
+        if target is None:
+            return None
+        ws_url = str(target.get("webSocketDebuggerUrl") or "")
+        if not ws_url:
+            return None
+
+        q = max(10, min(100, int(quality)))
+        try:
+            res = self._call_cdp(
+                ws_url,
+                "Page.captureScreenshot",
+                {"format": "jpeg", "quality": q},
+                timeout=max(1.5, self.timeout_s * 4.0),
+            )
+        except Exception:
+            return None
+
+        b64_data = res.get("data") if isinstance(res, dict) else None
+        if not isinstance(b64_data, str) or not b64_data:
+            return None
+        try:
+            jpeg_bytes = base64.b64decode(b64_data)
+            with Image.open(io.BytesIO(jpeg_bytes)) as img:
+                width, height = img.size
+                dhash = compute_dhash(img)
+        except Exception:
+            return None
+
+        with self._pool_lock:
+            self._tab_frame_seq += 1
+            seq = self._tab_frame_seq
+        return Frame(
+            jpeg_bytes=jpeg_bytes,
+            width=width,
+            height=height,
+            timestamp=time.monotonic(),
+            seq=seq,
+            dhash=dhash,
+        )

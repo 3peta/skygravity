@@ -339,7 +339,7 @@ class SkyGravityIntegrationTests(unittest.IsolatedAsyncioTestCase):
             tool_names = {t["name"] for t in tools_res["result"]["tools"]}
             self.assertEqual(
                 tool_names,
-                {"sky_observe", "sky_diff", "sky_act", "sky_guide", "sky_check", "sky_stop", "sky_status"},
+                {"sky_observe", "sky_diff", "sky_act", "sky_guide", "sky_check", "sky_stop", "sky_status", "sky_tabs"},
             )
 
             obs_res = await rpc(3, "tools/call", {"name": "sky_observe", "arguments": {"include_image": False}})
