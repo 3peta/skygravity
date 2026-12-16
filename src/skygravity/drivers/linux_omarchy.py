@@ -5,6 +5,8 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import time
@@ -53,11 +55,78 @@ _ATSPI_ROLE_MAP: dict[str, str] = {
 
 _ATSPI_EDITABLE_ROLES = frozenset({"text", "entry", "password text", "combo box"})
 
+_X11_KEYSYM_MAP: dict[str, str] = {
+    "enter": "Return",
+    "return": "Return",
+    "esc": "Escape",
+    "escape": "Escape",
+    "tab": "Tab",
+    "backspace": "BackSpace",
+    "delete": "Delete",
+    "del": "Delete",
+    "space": "space",
+    "up": "Up",
+    "down": "Down",
+    "left": "Left",
+    "right": "Right",
+    "home": "Home",
+    "end": "End",
+    "pageup": "Page_Up",
+    "page_up": "Page_Up",
+    "pagedown": "Page_Down",
+    "page_down": "Page_Down",
+    "insert": "Insert",
+    "ctrl": "ctrl",
+    "control": "ctrl",
+    "alt": "alt",
+    "option": "alt",
+    "shift": "shift",
+    "super": "super",
+    "win": "super",
+    "cmd": "super",
+    "meta": "super",
+    **{f"f{i}": f"F{i}" for i in range(1, 13)},
+}
+
+_WTYPE_MOD_MAP: dict[str, str] = {
+    "ctrl": "ctrl",
+    "control": "ctrl",
+    "shift": "shift",
+    "alt": "alt",
+    "option": "alt",
+    "altgr": "altgr",
+    "super": "logo",
+    "win": "logo",
+    "cmd": "logo",
+    "meta": "logo",
+    "logo": "logo",
+}
+
+
+def _normalize_x11_key(key: str) -> str:
+    k = (key or "").strip()
+    return _X11_KEYSYM_MAP.get(k.lower(), k)
+
+
+def _normalize_wtype_mod(key: str) -> str:
+    k = (key or "").strip()
+    return _WTYPE_MOD_MAP.get(k.lower(), k.lower())
+
+
+def _is_url_or_path(target: str) -> bool:
+    low = target.lower()
+    return (
+        low.startswith(("http://", "https://", "file://", "mailto:"))
+        or target.startswith(("/", "~/", "./", "../"))
+        or os.path.exists(os.path.expanduser(target))
+    )
+
 
 def _default_subprocess_runner(
     args: Sequence[str],
     timeout: float = 0.8,
     text: bool = True,
+    env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[Any]:
     return subprocess.run(
         list(args),
@@ -65,6 +134,7 @@ def _default_subprocess_runner(
         text=text,
         timeout=timeout,
         check=False,
+        env=dict(env) if env is not None else None,
     )
 
 
@@ -82,6 +152,7 @@ class LinuxOmarchyDriver:
         esc_window_s: float = 1.0,
     ) -> None:
         self._env = dict(os.environ if env is None else env)
+        self._custom_runner = subprocess_runner is not None
         self._run = subprocess_runner or _default_subprocess_runner
         self._which = which_fn or shutil.which
         self.backend = self.detect_backend(self._env)
@@ -90,9 +161,28 @@ class LinuxOmarchyDriver:
         self._held_keys: set[str] = set()
         self._mouse_down = False
         self._kill_latched = False
+        self._excluded_cache_key: tuple[str, ...] | None = None
+        self._excluded_cache_ts: float = 0.0
+        self._excluded_cache_rects: list[BBoxPx] = []
 
         self.esc_detector = DoubleEscDetector(window_s=esc_window_s)
         self.takeover_detector = PhysicalTakeoverDetector(deadband_px=deadband_px)
+
+    def _run_cmd(
+        self,
+        args: Sequence[str],
+        *,
+        timeout: float = 0.8,
+        text: bool = True,
+    ) -> subprocess.CompletedProcess[Any]:
+        if not self._custom_runner:
+            return _default_subprocess_runner(args, timeout=timeout, text=text, env=self._env)
+        if text is False:
+            try:
+                return self._run(args, timeout=timeout, text=False)
+            except TypeError:
+                return self._run(args, timeout=timeout)
+        return self._run(args, timeout=timeout)
 
     @staticmethod
     def detect_backend(env: Mapping[str, str]) -> str:
@@ -219,7 +309,7 @@ class LinuxOmarchyDriver:
     def get_screen_size(self) -> tuple[int, int]:
         if self.backend == "hyprland":
             try:
-                res = self._run(["hyprctl", "-j", "monitors"], timeout=0.6)
+                res = self._run_cmd(["hyprctl", "-j", "monitors"], timeout=0.6)
                 if res.returncode == 0 and res.stdout:
                     return self.parse_hypr_monitors(
                         res.stdout.decode("utf-8", "replace") if isinstance(res.stdout, bytes) else res.stdout
@@ -228,7 +318,7 @@ class LinuxOmarchyDriver:
                 pass
         if self.backend == "x11" and self._which("xdotool"):
             try:
-                res = self._run(["xdotool", "getdisplaygeometry"], timeout=0.6)
+                res = self._run_cmd(["xdotool", "getdisplaygeometry"], timeout=0.6)
                 if res.returncode == 0 and res.stdout:
                     parts = res.stdout.strip().split()
                     if len(parts) == 2:
@@ -237,10 +327,32 @@ class LinuxOmarchyDriver:
                 pass
         return (1920, 1080)
 
+    def _get_x11_window_bbox(self, wid: str) -> BBoxPx | None:
+        if not wid or not self._which("xdotool"):
+            return None
+        try:
+            res = self._run_cmd(["xdotool", "getwindowgeometry", "--shell", wid], timeout=0.4)
+            if res.returncode != 0 or not res.stdout:
+                return None
+            kv: dict[str, str] = {}
+            for line in res.stdout.splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    kv[k.strip()] = v.strip()
+            x = int(kv["X"])
+            y = int(kv["Y"])
+            w = int(kv["WIDTH"])
+            h = int(kv["HEIGHT"])
+            if w > 0 and h > 0:
+                return BBoxPx(x, y, w, h)
+        except Exception:
+            pass
+        return None
+
     def get_active_window(self) -> dict[str, Any]:
         if self.backend == "hyprland":
             try:
-                res = self._run(["hyprctl", "-j", "activewindow"], timeout=0.6)
+                res = self._run_cmd(["hyprctl", "-j", "activewindow"], timeout=0.6)
                 if res.returncode == 0 and res.stdout:
                     raw = res.stdout.decode("utf-8", "replace") if isinstance(res.stdout, bytes) else res.stdout
                     return self.parse_hypr_activewindow(raw)
@@ -248,19 +360,26 @@ class LinuxOmarchyDriver:
                 pass
         if self.backend == "x11" and self._which("xdotool"):
             try:
-                wid_res = self._run(["xdotool", "getactivewindow"], timeout=0.5)
-                if wid_res.returncode == 0 and wid_res.stdout.strip():
-                    wid = wid_res.stdout.strip()
-                    name_res = self._run(["xdotool", "getwindowname", wid], timeout=0.5)
-                    pid_res = self._run(["xdotool", "getwindowpid", wid], timeout=0.5)
+                wid_res = self._run_cmd(["xdotool", "getactivewindow"], timeout=0.5)
+                wid = wid_res.stdout.strip() if wid_res.returncode == 0 and wid_res.stdout else ""
+                if not wid:
+                    focus_res = self._run_cmd(["xdotool", "getwindowfocus"], timeout=0.5)
+                    wid = focus_res.stdout.strip() if focus_res.returncode == 0 and focus_res.stdout else ""
+                if wid and wid != "0":
+                    name_res = self._run_cmd(["xdotool", "getwindowname", wid], timeout=0.5)
+                    pid_res = self._run_cmd(["xdotool", "getwindowpid", wid], timeout=0.5)
                     title = clean_ui_text(name_res.stdout if name_res.returncode == 0 else "")
                     pid = int(pid_res.stdout.strip()) if pid_res.returncode == 0 and pid_res.stdout.strip().isdigit() else 0
-                    return {
+                    bbox = self._get_x11_window_bbox(wid)
+                    out: dict[str, Any] = {
                         "app_name": title.split(" - ")[-1] if " - " in title else title,
                         "window_title": title,
                         "window_id": wid,
                         "pid": pid,
                     }
+                    if bbox is not None:
+                        out["bbox"] = bbox
+                    return out
             except Exception:
                 pass
         return {"app_name": "", "window_title": "", "window_id": "", "pid": 0}
@@ -290,7 +409,7 @@ class LinuxOmarchyDriver:
         # 2. Fallback to Hyprland window-level landmarks
         if self.backend == "hyprland":
             try:
-                res = self._run(["hyprctl", "-j", "clients"], timeout=0.6)
+                res = self._run_cmd(["hyprctl", "-j", "clients"], timeout=0.6)
                 if res.returncode == 0 and res.stdout:
                     raw = res.stdout.decode("utf-8", "replace") if isinstance(res.stdout, bytes) else res.stdout
                     clients, _ = self.parse_hypr_clients(
@@ -378,10 +497,68 @@ class LinuxOmarchyDriver:
             return (False, "AT-SPI2 native handle unavailable for cursorless background execution")
         return self._act_atspi(node.native_handle, command)
 
+    def _open_app(self, target: str) -> tuple[bool, str]:
+        app = (target or "").strip()
+        if not app:
+            return (False, "Missing app name")
+
+        # URLs and paths use xdg-open directly so shell metacharacters (&, ?) are never interpreted
+        if _is_url_or_path(app):
+            if self._which("xdg-open"):
+                if self._custom_runner:
+                    res = self._run_cmd(["xdg-open", app], timeout=1.5)
+                    return (res.returncode == 0, f"xdg-open {app}")
+                try:
+                    subprocess.Popen(
+                        ["xdg-open", app],
+                        env=self._env,
+                        start_new_session=True,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    return (True, f"xdg-open {app}")
+                except Exception as exc:
+                    return (False, f"xdg-open failed: {exc}")
+            if self.backend == "hyprland":
+                res = self._run_cmd(["hyprctl", "dispatch", "exec", f"xdg-open {shlex.quote(app)}"], timeout=1.0)
+                return (res.returncode == 0, f"hyprctl exec xdg-open {app}")
+            return (False, f"No URL opener (xdg-open) available on backend {self.backend}")
+
+        if self.backend == "hyprland":
+            res = self._run_cmd(["hyprctl", "dispatch", "exec", app], timeout=1.0)
+            return (res.returncode == 0, f"hyprctl exec {app}")
+
+        if self.backend in {"x11", "wayland"}:
+            try:
+                parts = shlex.split(app)
+            except ValueError:
+                parts = [app]
+            if not parts:
+                return (False, "Missing app name")
+            exe = parts[0]
+            if not self._which(exe):
+                return (False, f"Executable not found on PATH: {exe}")
+            if self._custom_runner:
+                res = self._run_cmd(parts, timeout=1.5)
+                return (res.returncode == 0, f"launch {' '.join(parts)}")
+            try:
+                subprocess.Popen(
+                    parts,
+                    env=self._env,
+                    start_new_session=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                return (True, f"launch {' '.join(parts)}")
+            except Exception as exc:
+                return (False, f"Failed to launch {exe}: {exc}")
+
+        return (False, f"open_app unsupported on backend {self.backend}")
+
     def act_drive(self, command: Command) -> tuple[bool, str]:
         """Execute Drive-tier synthetic input on Hyprland/Wayland or X11."""
         verb = command.verb
-        if verb in {"move", "click", "double", "scroll"}:
+        if verb in {"move", "click", "double", "scroll", "focus"}:
             x, y = command.x, command.y
             if x is None or y is None:
                 meta_bbox = command.meta.get("bbox_px")
@@ -398,6 +575,28 @@ class LinuxOmarchyDriver:
                 return (False, f"Drive {verb} requires target coordinates")
             return self._click(double=(verb == "double"))
 
+        if verb == "fill":
+            x, y = command.x, command.y
+            if x is None or y is None:
+                meta_bbox = command.meta.get("bbox_px")
+                if isinstance(meta_bbox, BBoxPx):
+                    x, y = meta_bbox.center
+            if x is not None and y is not None:
+                self.takeover_detector.record_synthetic_cursor(x, y)
+                self._move_cursor(x, y)
+                ok_click, click_msg = self._click(double=False)
+                if not ok_click:
+                    return (False, f"fill focus click failed: {click_msg}")
+            ok_sel, sel_msg = self._press_keys(("ctrl", "a"), hold=False)
+            if not ok_sel:
+                return (False, f"fill select-all failed: {sel_msg}")
+            text = command.text or ""
+            if not text:
+                ok_clr, clr_msg = self._press_keys(("backspace",), hold=False)
+                return (ok_clr, "fill cleared (0 chars)" if ok_clr else f"fill clear failed: {clr_msg}")
+            ok_type, type_msg = self._type_text(text)
+            return (ok_type, f"fill via drive ({len(text)} chars)" if ok_type else f"fill type failed: {type_msg}")
+
         if verb == "type":
             return self._type_text(command.text or "")
 
@@ -405,13 +604,7 @@ class LinuxOmarchyDriver:
             return self._press_keys(command.keys, hold=bool(command.meta.get("hold")))
 
         if verb == "open_app":
-            app = (command.text or "").strip()
-            if not app:
-                return (False, "Missing app name")
-            if self.backend == "hyprland":
-                res = self._run(["hyprctl", "dispatch", "exec", app], timeout=1.0)
-                return (res.returncode == 0, f"hyprctl exec {app}")
-            return (False, f"open_app unsupported on backend {self.backend}")
+            return self._open_app(command.text or "")
 
         return (False, f"Unsupported Linux drive verb: {verb!r}")
 
@@ -420,15 +613,17 @@ class LinuxOmarchyDriver:
             if self._which("ydotool"):
                 # Release common modifier keycodes (29=LCtrl, 42=LShift, 56=LAlt, 125=LSuper)
                 try:
-                    self._run(["ydotool", "key", "29:0", "42:0", "56:0", "125:0"], timeout=0.5)
+                    self._run_cmd(["ydotool", "key", "29:0", "42:0", "56:0", "125:0"], timeout=0.5)
                 except Exception:
                     pass
         elif self.backend == "x11" and self._which("xdotool"):
+            keys_to_release = ["Control_L", "Shift_L", "Alt_L", "Super_L"]
+            for k in sorted(self._held_keys):
+                nk = _normalize_x11_key(k)
+                if nk and nk not in keys_to_release:
+                    keys_to_release.append(nk)
             try:
-                self._run(
-                    ["xdotool", "keyup", "Control_L", "Shift_L", "Alt_L", "Super_L"],
-                    timeout=0.5,
-                )
+                self._run_cmd(["xdotool", "keyup", *keys_to_release], timeout=0.5)
             except Exception:
                 pass
         self._held_keys.clear()
@@ -449,30 +644,62 @@ class LinuxOmarchyDriver:
     # --- Internal Linux helpers ---
 
     def _get_excluded_rects(self, exclude_apps: Sequence[str]) -> list[BBoxPx]:
-        if not exclude_apps or self.backend != "hyprland":
+        if not exclude_apps:
             return []
-        try:
-            active = self.get_active_window()
-            res = self._run(["hyprctl", "-j", "clients"], timeout=0.6)
-            if res.returncode != 0 or not res.stdout:
+        if self.backend == "hyprland":
+            try:
+                active = self.get_active_window()
+                res = self._run_cmd(["hyprctl", "-j", "clients"], timeout=0.6)
+                if res.returncode != 0 or not res.stdout:
+                    return []
+                raw = res.stdout.decode("utf-8", "replace") if isinstance(res.stdout, bytes) else res.stdout
+                _, rects = self.parse_hypr_clients(
+                    raw,
+                    exclude_apps=exclude_apps,
+                    active_workspace_id=active.get("workspace_id"),
+                )
+                return rects
+            except Exception:
                 return []
-            raw = res.stdout.decode("utf-8", "replace") if isinstance(res.stdout, bytes) else res.stdout
-            _, rects = self.parse_hypr_clients(
-                raw,
-                exclude_apps=exclude_apps,
-                active_workspace_id=active.get("workspace_id"),
-            )
+        if self.backend == "x11" and self._which("xdotool"):
+            key = tuple(str(a).strip() for a in exclude_apps if str(a).strip())
+            if not key:
+                return []
+            now = time.monotonic()
+            if (
+                not self._custom_runner
+                and self._excluded_cache_key == key
+                and (now - self._excluded_cache_ts) < 0.5
+            ):
+                return list(self._excluded_cache_rects)
+            pattern = "|".join(re.escape(a) for a in key)
+            rects: list[BBoxPx] = []
+            try:
+                search_res = self._run_cmd(
+                    ["xdotool", "search", "--onlyvisible", "--name", pattern],
+                    timeout=0.4,
+                )
+                if search_res.returncode == 0 and search_res.stdout:
+                    for wid in search_res.stdout.splitlines()[:20]:
+                        wid = wid.strip()
+                        if not wid:
+                            continue
+                        bx = self._get_x11_window_bbox(wid)
+                        if bx is not None:
+                            rects.append(bx)
+            except Exception:
+                pass
+            if not self._custom_runner:
+                self._excluded_cache_key = key
+                self._excluded_cache_ts = now
+                self._excluded_cache_rects = list(rects)
             return rects
-        except Exception:
-            return []
+        return []
 
     def _capture_via_grim(self, region: BBoxPx | None) -> Image.Image | None:
         cmd = self.build_grim_command(region=region, output_path="-")
         try:
-            res = self._run(cmd, timeout=2.0, text=False)
-        except TypeError:
-            # Support test runners with signature (args, timeout=...)
-            res = self._run(cmd, timeout=2.0)
+            res = self._run_cmd(cmd, timeout=2.0, text=False)
         except Exception:
             return None
 
@@ -503,7 +730,7 @@ class LinuxOmarchyDriver:
     def _get_cursor_pos(self) -> tuple[int, int] | None:
         if self.backend == "hyprland":
             try:
-                res = self._run(["hyprctl", "-j", "cursorpos"], timeout=0.4)
+                res = self._run_cmd(["hyprctl", "-j", "cursorpos"], timeout=0.4)
                 if res.returncode == 0 and res.stdout:
                     raw = res.stdout.decode("utf-8", "replace") if isinstance(res.stdout, bytes) else res.stdout
                     data = json.loads(raw)
@@ -513,7 +740,7 @@ class LinuxOmarchyDriver:
                 pass
         if self.backend == "x11" and self._which("xdotool"):
             try:
-                res = self._run(["xdotool", "getmouselocation", "--shell"], timeout=0.4)
+                res = self._run_cmd(["xdotool", "getmouselocation", "--shell"], timeout=0.4)
                 if res.returncode == 0 and res.stdout:
                     kv = {}
                     for line in res.stdout.splitlines():
@@ -528,9 +755,11 @@ class LinuxOmarchyDriver:
 
     def _move_cursor(self, x: int, y: int) -> None:
         if self.backend == "hyprland":
-            self._run(["hyprctl", "dispatch", "movecursor", str(x), str(y)], timeout=0.5)
+            self._run_cmd(["hyprctl", "dispatch", "movecursor", str(x), str(y)], timeout=0.5)
+        elif self.backend == "wayland" and self._which("ydotool"):
+            self._run_cmd(["ydotool", "mousemove", "--absolute", "-x", str(x), "-y", str(y)], timeout=0.5)
         elif self.backend == "x11" and self._which("xdotool"):
-            self._run(["xdotool", "mousemove", str(x), str(y)], timeout=0.5)
+            self._run_cmd(["xdotool", "mousemove", str(x), str(y)], timeout=0.5)
 
     def _click(self, double: bool = False) -> tuple[bool, str]:
         self._mouse_down = True
@@ -538,11 +767,11 @@ class LinuxOmarchyDriver:
             if self.backend in {"hyprland", "wayland"} and self._which("ydotool"):
                 code = "0xC0"
                 args = ["ydotool", "click", code] + ([code] if double else [])
-                res = self._run(args, timeout=0.8)
+                res = self._run_cmd(args, timeout=0.8)
                 return (res.returncode == 0, "ydotool click")
             if self.backend == "x11" and self._which("xdotool"):
                 args = ["xdotool", "click"] + (["--repeat", "2"] if double else []) + ["1"]
-                res = self._run(args, timeout=0.8)
+                res = self._run_cmd(args, timeout=0.8)
                 return (res.returncode == 0, "xdotool click")
             return (False, f"No click tool available for backend {self.backend}")
         finally:
@@ -550,24 +779,24 @@ class LinuxOmarchyDriver:
 
     def _scroll(self, dx: int, dy: int) -> tuple[bool, str]:
         if self.backend in {"hyprland", "wayland"} and self._which("ydotool"):
-            res = self._run(["ydotool", "mousemove", "-w", "--", str(dx), str(dy)], timeout=0.8)
+            res = self._run_cmd(["ydotool", "mousemove", "-w", "--", str(dx), str(dy)], timeout=0.8)
             return (res.returncode == 0, f"ydotool scroll ({dx}, {dy})")
         if self.backend == "x11" and self._which("xdotool"):
             btn = "4" if dy > 0 else "5"
-            res = self._run(["xdotool", "click", "--repeat", str(max(1, abs(dy))), btn], timeout=0.8)
+            res = self._run_cmd(["xdotool", "click", "--repeat", str(max(1, abs(dy))), btn], timeout=0.8)
             return (res.returncode == 0, f"xdotool scroll ({dx}, {dy})")
         return (False, f"No scroll tool available for backend {self.backend}")
 
     def _type_text(self, text: str) -> tuple[bool, str]:
         if self.backend in {"hyprland", "wayland"}:
             if self._which("wtype"):
-                res = self._run(["wtype", text], timeout=1.5)
+                res = self._run_cmd(["wtype", "--", text], timeout=1.5)
                 return (res.returncode == 0, f"wtype ({len(text)} chars)")
             if self._which("ydotool"):
-                res = self._run(["ydotool", "type", text], timeout=1.5)
+                res = self._run_cmd(["ydotool", "type", "--", text], timeout=1.5)
                 return (res.returncode == 0, f"ydotool type ({len(text)} chars)")
         if self.backend == "x11" and self._which("xdotool"):
-            res = self._run(["xdotool", "type", "--clearmodifiers", text], timeout=1.5)
+            res = self._run_cmd(["xdotool", "type", "--clearmodifiers", "--", text], timeout=1.5)
             return (res.returncode == 0, f"xdotool type ({len(text)} chars)")
         return (False, f"No typing tool available for backend {self.backend}")
 
@@ -578,17 +807,29 @@ class LinuxOmarchyDriver:
             if hold:
                 self._held_keys.add(k)
         if self.backend in {"hyprland", "wayland"} and self._which("wtype"):
+            mods = [_normalize_wtype_mod(k) for k in keys[:-1]]
+            main_key = _normalize_x11_key(keys[-1])
             args = ["wtype"]
-            for k in keys[:-1]:
-                args.extend(["-M", k])
-            args.extend(["-k", keys[-1]])
-            for k in reversed(keys[:-1]):
-                args.extend(["-m", k])
-            res = self._run(args, timeout=0.8)
-            return (res.returncode == 0, f"wtype {'+'.join(keys)}")
+            for m in mods:
+                args.extend(["-M", m])
+            args.extend(["-k", main_key])
+            for m in reversed(mods):
+                args.extend(["-m", m])
+            res = self._run_cmd(args, timeout=0.8)
+            return (res.returncode == 0, f"wtype {'+'.join((*mods, main_key))}")
         if self.backend == "x11" and self._which("xdotool"):
-            res = self._run(["xdotool", "key", "+".join(keys)], timeout=0.8)
-            return (res.returncode == 0, f"xdotool key {'+'.join(keys)}")
+            norm_keys = [_normalize_x11_key(k) for k in keys]
+            chord = "+".join(norm_keys)
+            verb = "keydown" if hold else "key"
+            res = self._run_cmd(["xdotool", verb, chord], timeout=0.8)
+            stderr_text = (
+                res.stderr.decode("utf-8", "replace")
+                if isinstance(res.stderr, bytes)
+                else str(res.stderr or "")
+            )
+            if "No such key name" in stderr_text:
+                return (False, f"xdotool rejected key chord {chord!r}: {stderr_text.strip()}")
+            return (res.returncode == 0, f"xdotool {verb} {chord}")
         return (False, f"No key tool available for backend {self.backend}")
 
     def _read_atspi_tree(

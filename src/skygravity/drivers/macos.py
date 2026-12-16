@@ -91,10 +91,51 @@ _MAC_KEYCODES: dict[str, int] = {
     "r": 0x0F,
     "y": 0x10,
     "t": 0x11,
+    "1": 0x12,
+    "2": 0x13,
+    "3": 0x14,
+    "4": 0x15,
+    "6": 0x16,
+    "5": 0x17,
+    "equal": 0x18,
+    "=": 0x18,
+    "9": 0x19,
+    "7": 0x1A,
+    "minus": 0x1B,
+    "-": 0x1B,
+    "8": 0x1C,
+    "0": 0x1D,
+    "rightbracket": 0x1E,
+    "]": 0x1E,
+    "o": 0x1F,
+    "u": 0x20,
+    "leftbracket": 0x21,
+    "[": 0x21,
+    "i": 0x22,
+    "p": 0x23,
     "return": 0x24,
     "enter": 0x24,
+    "l": 0x25,
+    "j": 0x26,
+    "quote": 0x27,
+    "'": 0x27,
+    "k": 0x28,
+    "semicolon": 0x29,
+    ";": 0x29,
+    "backslash": 0x2A,
+    "\\": 0x2A,
+    "comma": 0x2B,
+    ",": 0x2B,
+    "slash": 0x2C,
+    "/": 0x2C,
+    "n": 0x2D,
+    "m": 0x2E,
+    "period": 0x2F,
+    ".": 0x2F,
     "tab": 0x30,
     "space": 0x31,
+    "grave": 0x32,
+    "`": 0x32,
     "backspace": 0x33,
     "delete": 0x33,
     "esc": 0x35,
@@ -108,6 +149,25 @@ _MAC_KEYCODES: dict[str, int] = {
     "alt": 0x3A,
     "ctrl": 0x3B,
     "control": 0x3B,
+    "f5": 0x60,
+    "f6": 0x61,
+    "f7": 0x62,
+    "f3": 0x63,
+    "f8": 0x64,
+    "f9": 0x65,
+    "f11": 0x67,
+    "f10": 0x6D,
+    "f12": 0x6F,
+    "home": 0x73,
+    "pageup": 0x74,
+    "page_up": 0x74,
+    "forwarddelete": 0x75,
+    "f4": 0x76,
+    "end": 0x77,
+    "f2": 0x78,
+    "pagedown": 0x79,
+    "page_down": 0x79,
+    "f1": 0x7A,
     "left": 0x7B,
     "right": 0x7C,
     "down": 0x7D,
@@ -120,6 +180,18 @@ _MODIFIER_KEYCODES: tuple[tuple[str, int], ...] = (
     ("option", 0x3A),
     ("control", 0x3B),
 )
+
+_MODIFIER_FLAG_NAMES: dict[str, str] = {
+    "cmd": "kCGEventFlagMaskCommand",
+    "command": "kCGEventFlagMaskCommand",
+    "meta": "kCGEventFlagMaskCommand",
+    "super": "kCGEventFlagMaskCommand",
+    "shift": "kCGEventFlagMaskShift",
+    "option": "kCGEventFlagMaskAlternate",
+    "alt": "kCGEventFlagMaskAlternate",
+    "ctrl": "kCGEventFlagMaskControl",
+    "control": "kCGEventFlagMaskControl",
+}
 
 _JXA_AX_SCRIPT = r"""
 ObjC.import('stdlib');
@@ -172,7 +244,7 @@ if (!front) {
 
 def _default_subprocess_runner(
     args: Sequence[str],
-    timeout: float = 0.4,
+    timeout: float = 2.0,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         list(args),
@@ -214,7 +286,7 @@ class MacOSDriver:
     def __init__(
         self,
         subprocess_runner: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
-        jxa_timeout_s: float = 0.4,
+        jxa_timeout_s: float = 2.0,
         deadband_px: float = 14.0,
         esc_window_s: float = 1.0,
         capture_provider: Callable[[BBoxPx | None, Sequence[str]], Image.Image] | None = None,
@@ -333,6 +405,23 @@ class MacOSDriver:
                 pass
         return (1920, 1080)
 
+    def _query_active_window_title_pyobjc(self, pid: int) -> str:
+        if ApplicationServices is None or pid <= 0:
+            return ""
+        try:
+            app_el = ApplicationServices.AXUIElementCreateApplication(pid)
+            err, focused_win = ApplicationServices.AXUIElementCopyAttributeValue(
+                app_el, "AXFocusedWindow", None
+            )
+            if err != 0 or focused_win is None:
+                return ""
+            _, win_title_raw = ApplicationServices.AXUIElementCopyAttributeValue(
+                focused_win, "AXTitle", None
+            )
+            return clean_ui_text(str(win_title_raw or ""))
+        except Exception:
+            return ""
+
     def get_active_window(self) -> dict[str, Any]:
         if AppKit is not None:
             try:
@@ -340,9 +429,14 @@ class MacOSDriver:
                 if app is not None:
                     app_name = clean_ui_text(app.localizedName() or "")
                     pid = int(app.processIdentifier())
+                    win_title = (
+                        self._query_active_window_title_pyobjc(pid)
+                        if ApplicationServices is not None
+                        else self._query_active_window_title_jxa()
+                    )
                     return {
                         "app_name": app_name,
-                        "window_title": self._query_active_window_title_jxa() or app_name,
+                        "window_title": win_title or app_name,
                         "window_id": f"macos_{pid}",
                         "pid": pid,
                     }
@@ -454,7 +548,7 @@ class MacOSDriver:
     def act_drive(self, command: Command) -> tuple[bool, str]:
         """Synthetic input tagged with kCGEventSourceUserData = SKY_USER_DATA_TAG."""
         verb = command.verb
-        if verb in {"move", "click", "double", "scroll"}:
+        if verb in {"move", "click", "double", "scroll", "focus"}:
             x = command.x
             y = command.y
             if x is None or y is None:
@@ -476,6 +570,29 @@ class MacOSDriver:
             self._mouse_down = False
             return (True, f"{verb} at ({x}, {y})")
 
+        if verb == "fill":
+            x = command.x
+            y = command.y
+            if x is None or y is None:
+                meta_bbox = command.meta.get("bbox_px")
+                if isinstance(meta_bbox, BBoxPx):
+                    x, y = meta_bbox.center
+            if x is not None and y is not None:
+                self.takeover_detector.record_synthetic_cursor(x, y)
+                self._post_mouse_event("move", x, y)
+                self._mouse_down = True
+                self._post_mouse_event("click", x, y, click_count=1)
+                self._mouse_down = False
+            ok_sel, sel_msg = self._post_key_chord(("cmd", "a"), hold=False)
+            if not ok_sel:
+                return (False, f"fill select-all failed: {sel_msg}")
+            text = command.text or ""
+            if not text:
+                ok_clr, clr_msg = self._post_key_chord(("backspace",), hold=False)
+                return (ok_clr, "fill cleared (0 chars)" if ok_clr else f"fill clear failed: {clr_msg}")
+            ok_type, type_msg = self._post_unicode_text(text)
+            return (ok_type, f"fill via drive ({len(text)} chars)" if ok_type else f"fill type failed: {type_msg}")
+
         if verb == "press":
             return self._post_key_chord(command.keys, hold=bool(command.meta.get("hold")))
 
@@ -486,8 +603,16 @@ class MacOSDriver:
             app = (command.text or "").strip()
             if not app:
                 return (False, "Missing app name")
-            res = self._run(["open", "-a", app], timeout=2.0)
-            return (res.returncode == 0, f"open -a {app}" if res.returncode == 0 else (res.stderr or "open failed"))
+            low = app.lower()
+            is_url_or_path = (
+                low.startswith(("http://", "https://", "file://", "mailto:"))
+                or app.startswith(("/", "~/"))
+                or os.path.exists(os.path.expanduser(app))
+            )
+            cmd_args = ["open", app] if is_url_or_path else ["open", "-a", app]
+            res = self._run(cmd_args, timeout=2.0)
+            label = " ".join(cmd_args)
+            return (res.returncode == 0, label if res.returncode == 0 else (res.stderr or "open failed"))
 
         return (False, f"Unsupported drive verb: {verb!r}")
 
@@ -718,7 +843,20 @@ class MacOSDriver:
             with Image.open(tmp_path) as im:
                 img = im.convert("RGB")
             if region is not None and (img.width > region.w or img.height > region.h):
-                img = img.crop((region.x, region.y, region.x + region.w, region.y + region.h))
+                sw, sh = self.get_screen_size()
+                is_full_screen = (
+                    (img.width == sw and img.height == sh)
+                    or (
+                        img.width >= region.x + region.w
+                        and img.height >= region.y + region.h
+                        and abs((img.width / max(1, region.w)) - (img.height / max(1, region.h))) >= 0.05
+                    )
+                )
+                if is_full_screen:
+                    img = img.crop((region.x, region.y, region.x + region.w, region.y + region.h))
+                else:
+                    # `screencapture -R` already cropped to `region`; Retina displays return 2x pixels.
+                    img = img.resize((region.w, region.h), Image.Resampling.LANCZOS)
             return img
         except Exception:
             return None
@@ -843,17 +981,25 @@ else {{
     def _post_key_chord(self, keys: tuple[str, ...], hold: bool = False) -> tuple[bool, str]:
         if not keys:
             return (False, "No keys provided")
+        unknown = [k for k in keys if k.lower() not in _MAC_KEYCODES]
+        if unknown:
+            return (False, f"Unknown macOS keys: {tuple(unknown)}")
         if Quartz is None:
             for k in keys:
                 if hold:
                     self._held_keys.add(k)
             return (True, f"Simulated macOS chord {'+'.join(keys)}")
         src = self._tagged_event_source()
-        codes = [_MAC_KEYCODES[k.lower()] for k in keys if k.lower() in _MAC_KEYCODES]
-        if not codes:
-            return (False, f"Unknown macOS keys: {keys}")
+        codes = [_MAC_KEYCODES[k.lower()] for k in keys]
+        mod_flags = 0
+        for k in keys:
+            flag_attr = _MODIFIER_FLAG_NAMES.get(k.lower())
+            if flag_attr:
+                mod_flags |= int(getattr(Quartz, flag_attr, 0))
         for code in codes:
             ev = Quartz.CGEventCreateKeyboardEvent(src, code, True)
+            if mod_flags and hasattr(Quartz, "CGEventSetFlags"):
+                Quartz.CGEventSetFlags(ev, mod_flags)
             Quartz.CGEventSetIntegerValueField(ev, Quartz.kCGEventSourceUserData, SKY_USER_DATA_TAG)
             Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
         for k in keys:
@@ -861,6 +1007,8 @@ else {{
         if not hold:
             for code in reversed(codes):
                 ev = Quartz.CGEventCreateKeyboardEvent(src, code, False)
+                if mod_flags and hasattr(Quartz, "CGEventSetFlags"):
+                    Quartz.CGEventSetFlags(ev, mod_flags)
                 Quartz.CGEventSetIntegerValueField(ev, Quartz.kCGEventSourceUserData, SKY_USER_DATA_TAG)
                 Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
             self._held_keys.difference_update(keys)
