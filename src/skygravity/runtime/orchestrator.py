@@ -255,7 +255,11 @@ class SkyGravityOrchestrator:
         else:
             raw_nodes = self._last_raw_nodes
 
-        canvas_rect = diff_box if (changed_frac > 0.005 and diff_box is not None) else None
+        canvas_rect = (
+            diff_box
+            if (diff_box is not None and changed_frac > 0.0005 and diff_box.w >= 12 and diff_box.h >= 12)
+            else None
+        )
         delta = self.scene_graph.ingest_ax(
             raw_nodes,
             screen_size=screen_size,
