@@ -1,0 +1,39 @@
+# SkyGravity Configuration Example
+# Place this file at ~/.config/skygravity/config.toml (Linux/macOS) or %APPDATA%\SkyGravity\config.toml (Windows)
+
+# Default execution mode: "background" (Accessibility API), "interactive", or "guided"
+default_mode = "background"
+
+# Maximum frames per second for UI Scene Graph capture
+max_fps = 1.0
+
+# Scroll debounce interval in seconds
+scroll_debounce_s = 0.10
+
+# Pause between speech clauses before evaluating speculative intent
+clause_pause_s = 0.32
+
+# Confidence threshold for 4-Layer Safety Gate execution
+confirm_threshold = 0.65
+
+# Require explicit confirmation for sensitive actions (Publish, Publish, Send, etc.)
+require_confirmations = true
+
+# Google Gemini API endpoint base URL
+gemini_base_url = "https://generativelanguage.googleapis.com/v1beta"
+
+# Applications excluded from UI observation and automation for privacy and security
+exclude_apps = [
+    "1Password",
+    "Bitwarden",
+    "KeePassXC",
+    "Keychain Access",
+    "Windows Security"
+]
+
+[models]
+# Gemini 4 Multi-Model Routing Configuration
+live_model = "gemini-4-live"
+decider_model = "gemini-decision-2"
+grounder_model = "gemini-3.5-flash-lite"
+fallback_planner_model = "gemini-4-hydrogen"

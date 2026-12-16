@@ -1,0 +1,465 @@
+"""Line-delimited JSON-RPC 2.0 MCP Server for SkyGravity with priority `sky_stop` preemption."""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import json
+import sys
+from typing import Any
+
+from skygravity import __version__
+from skygravity.core.contracts import ActionMode
+from skygravity.runtime.orchestrator import SkyGravityOrchestrator
+
+MCP_PROTOCOL_VERSION = "2024-11-05"
+
+MCP_TOOLS: tuple[dict[str, Any], ...] = (
+    {
+        "name": "sky_observe",
+        "description": "Capture the current Live UI Scene Graph snapshot, dHash, and optional screen frame.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "include_image": {
+                    "type": "boolean",
+                    "description": "Include base64 JPEG screen frame when true.",
+                    "default": False,
+                }
+            },
+        },
+    },
+    {
+        "name": "sky_diff",
+        "description": "Return compact SceneDeltas recorded since `since_rev`.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "since_rev": {
+                    "type": "integer",
+                    "description": "Return deltas strictly newer than this revision.",
+                    "default": 0,
+                }
+            },
+        },
+    },
+    {
+        "name": "sky_act",
+        "description": "Execute ordered SkyGravity DSL commands with stale-scene lock and 4-layer Safety Gate.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "lines": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Ordered SkyGravity DSL command lines.",
+                },
+                "scene_revision": {
+                    "type": "integer",
+                    "description": "Expected SceneGraph revision for stale-scene protection.",
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["dry_run", "guide", "background", "drive"],
+                    "description": "Execution mode override.",
+                },
+            },
+            "required": ["lines"],
+        },
+    },
+    {
+        "name": "sky_guide",
+        "description": "Render non-destructive visual guidance annotations on the Overlay HUD.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "lines": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Overlay drawing DSL lines (circle, box, label, step, clear).",
+                }
+            },
+            "required": ["lines"],
+        },
+    },
+    {
+        "name": "sky_check",
+        "description": "Batch one or more yes/no verification questions in a single gemini-decision-2 call.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "questions": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Verification questions evaluated together in one request.",
+                }
+            },
+            "required": ["questions"],
+        },
+    },
+    {
+        "name": "sky_stop",
+        "description": "Priority emergency stop: immediately pre-empt active actions, release inputs, and clear overlay.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+        },
+    },
+    {
+        "name": "sky_status",
+        "description": "Return session state, mode, active window metadata, and latency telemetry (no secrets).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+        },
+    },
+)
+
+
+class SkyGravityMCPServer:
+    """Async line-delimited JSON-RPC 2.0 MCP server with out-of-band `sky_stop` preemption."""
+
+    def __init__(self, orchestrator: SkyGravityOrchestrator) -> None:
+        self.orchestrator = orchestrator
+        self._write_lock = asyncio.Lock()
+        self._active_tasks: set[asyncio.Task[None]] = set()
+        self._cancellable_action_tasks: set[asyncio.Task[Any]] = set()
+
+    @staticmethod
+    def _is_priority_stop(msg: dict[str, Any]) -> bool:
+        if msg.get("method") != "tools/call":
+            return False
+        params = msg.get("params")
+        return isinstance(params, dict) and params.get("name") == "sky_stop"
+
+    async def _send_json(self, writer: Any, payload: dict[str, Any]) -> None:
+        raw = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        async with self._write_lock:
+            writer.write(raw)
+            drain = getattr(writer, "drain", None)
+            if callable(drain):
+                res = drain()
+                if asyncio.iscoroutine(res):
+                    await res
+
+    @staticmethod
+    def _tool_result(
+        payload: dict[str, Any],
+        *,
+        is_error: bool = False,
+        extra_content: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        content: list[dict[str, Any]] = [
+            {"type": "text", "text": json.dumps(payload, ensure_ascii=False)}
+        ]
+        if extra_content:
+            content.extend(extra_content)
+        return {
+            "content": content,
+            "structuredContent": payload,
+            "isError": is_error,
+        }
+
+    async def _handle_priority_stop(self, msg: dict[str, Any], writer: Any) -> None:
+        stop_summary = self.orchestrator.emergency_stop("mcp_stop")
+        for task in list(self._cancellable_action_tasks):
+            if not task.done():
+                task.cancel()
+        req_id = msg.get("id")
+        if req_id is not None:
+            await self._send_json(
+                writer,
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": self._tool_result(stop_summary, is_error=False),
+                },
+            )
+
+    async def _handle_tool_call(self, params: dict[str, Any]) -> dict[str, Any]:
+        name = str(params.get("name", "") or "")
+        args = params.get("arguments")
+        if not isinstance(args, dict):
+            args = {}
+
+        if name == "sky_observe":
+            include_image = bool(args.get("include_image", False))
+            obs, delta = await self.orchestrator.observe(include_frame=include_image)
+            payload: dict[str, Any] = {
+                "ok": True,
+                "scene_revision": obs.scene_revision,
+                "dhash": obs.dhash,
+                "timestamp": obs.timestamp,
+                "app": obs.app_name,
+                "window": obs.window_title,
+                "screen_size": [obs.screen_width, obs.screen_height],
+                "focused_id": obs.focused_id,
+                "nodes": obs.nodes,
+                "delta": delta.to_wire_dict(),
+            }
+            extra: list[dict[str, Any]] = []
+            if include_image and obs.frame is not None:
+                b64_img = obs.frame.b64()
+                payload["image"] = {
+                    "mime_type": obs.frame.mime_type,
+                    "width": obs.frame.width,
+                    "height": obs.frame.height,
+                    "data_b64": b64_img,
+                }
+                extra.append(
+                    {
+                        "type": "image",
+                        "data": b64_img,
+                        "mimeType": obs.frame.mime_type,
+                    }
+                )
+            return self._tool_result(payload, extra_content=extra)
+
+        if name == "sky_diff":
+            since_rev = int(args.get("since_rev", 0) or 0)
+            payload = self.orchestrator.diff_since(since_rev)
+            payload["ok"] = True
+            return self._tool_result(payload)
+
+        if name == "sky_act":
+            # Security invariant: MCP callers can NEVER auto-confirm gated actions.
+            if args.get("auto_confirm"):
+                return self._tool_result(
+                    {
+                        "ok": False,
+                        "status": "denied",
+                        "error": "auto_confirm is forbidden for MCP callers",
+                        "scene_revision": self.orchestrator.scene_graph.rev,
+                    },
+                    is_error=True,
+                )
+
+            raw_lines = args.get("lines")
+            if isinstance(raw_lines, str):
+                lines: list[str] | str = raw_lines
+            elif isinstance(raw_lines, list):
+                lines = [str(x) for x in raw_lines]
+            else:
+                return self._tool_result(
+                    {"ok": False, "status": "error", "error": "`lines` must be a list of command strings"},
+                    is_error=True,
+                )
+
+            scene_rev = args.get("scene_revision")
+            parsed_rev = int(scene_rev) if scene_rev is not None else None
+            mode_arg = str(args["mode"]) if args.get("mode") is not None else None
+
+            act_task = asyncio.create_task(
+                self.orchestrator.execute_lines(
+                    lines,
+                    scene_revision=parsed_rev,
+                    mode=mode_arg,
+                    from_mcp=True,
+                )
+            )
+            self._cancellable_action_tasks.add(act_task)
+            try:
+                outcomes = await act_task
+            except asyncio.CancelledError:
+                return self._tool_result(
+                    {
+                        "ok": False,
+                        "status": "paused",
+                        "detail": "Preempted by sky_stop",
+                        "scene_revision": self.orchestrator.scene_graph.rev,
+                        "outcomes": [],
+                    },
+                    is_error=True,
+                )
+            finally:
+                self._cancellable_action_tasks.discard(act_task)
+
+            all_ok = all(o.ok for o in outcomes)
+            return self._tool_result(
+                {
+                    "ok": all_ok,
+                    "scene_revision": self.orchestrator.scene_graph.rev,
+                    "outcomes": [dataclasses.asdict(o) for o in outcomes],
+                },
+                is_error=not all_ok,
+            )
+
+        if name == "sky_guide":
+            raw_lines = args.get("lines")
+            if isinstance(raw_lines, str):
+                lines = raw_lines
+            elif isinstance(raw_lines, list):
+                lines = [str(x) for x in raw_lines]
+            else:
+                return self._tool_result(
+                    {"ok": False, "status": "error", "error": "`lines` must be a list of command strings"},
+                    is_error=True,
+                )
+            outcomes = await self.orchestrator.execute_lines(
+                lines,
+                mode=ActionMode.GUIDE,
+                from_mcp=True,
+            )
+            all_ok = all(o.ok for o in outcomes)
+            return self._tool_result(
+                {
+                    "ok": all_ok,
+                    "scene_revision": self.orchestrator.scene_graph.rev,
+                    "outcomes": [dataclasses.asdict(o) for o in outcomes],
+                },
+                is_error=not all_ok,
+            )
+
+        if name == "sky_check":
+            raw_qs = args.get("questions")
+            if not isinstance(raw_qs, list):
+                return self._tool_result(
+                    {"ok": False, "error": "`questions` must be a list of strings"},
+                    is_error=True,
+                )
+            answers = await self.orchestrator.check_questions([str(q) for q in raw_qs])
+            return self._tool_result(
+                {
+                    "ok": True,
+                    "scene_revision": self.orchestrator.scene_graph.rev,
+                    "answers": [dataclasses.asdict(a) for a in answers],
+                }
+            )
+
+        if name == "sky_stop":
+            return self._tool_result(self.orchestrator.emergency_stop("mcp_stop"))
+
+        if name == "sky_status":
+            return self._tool_result(self.orchestrator.status_summary())
+
+        raise KeyError(f"Unknown tool: {name!r}")
+
+    async def _dispatch_message(self, msg: dict[str, Any]) -> dict[str, Any] | None:
+        req_id = msg.get("id")
+        method = msg.get("method")
+        params = msg.get("params")
+        if not isinstance(params, dict):
+            params = {}
+
+        if method == "notifications/initialized":
+            if req_id is None:
+                return None
+            return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+
+        if method == "initialize":
+            result = {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "skygravity", "version": __version__},
+            }
+            return {"jsonrpc": "2.0", "id": req_id, "result": result} if req_id is not None else None
+
+        if method == "ping":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {}} if req_id is not None else None
+
+        if method == "tools/list":
+            result = {"tools": list(MCP_TOOLS)}
+            return {"jsonrpc": "2.0", "id": req_id, "result": result} if req_id is not None else None
+
+        if method == "tools/call":
+            try:
+                result = await self._handle_tool_call(params)
+                return {"jsonrpc": "2.0", "id": req_id, "result": result} if req_id is not None else None
+            except KeyError as exc:
+                if req_id is None:
+                    return None
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32601, "message": str(exc)},
+                }
+            except Exception as exc:
+                if req_id is None:
+                    return None
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32000, "message": f"Tool execution error: {exc}"},
+                }
+
+        if req_id is None:
+            return None
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32601, "message": f"Method not found: {method!r}"},
+        }
+
+    async def _dispatch_and_reply(self, msg: dict[str, Any], writer: Any) -> None:
+        resp = await self._dispatch_message(msg)
+        if resp is not None:
+            await self._send_json(writer, resp)
+
+    async def serve_streams(self, reader: Any, writer: Any) -> None:
+        """Serve line-delimited JSON-RPC 2.0 MCP requests over async `reader`/`writer` streams."""
+        try:
+            while True:
+                raw_line = await reader.readline()
+                if not raw_line:
+                    break
+                line = (
+                    raw_line.decode("utf-8", errors="replace")
+                    if isinstance(raw_line, (bytes, bytearray))
+                    else str(raw_line)
+                ).strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    await self._send_json(
+                        writer,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {"code": -32700, "message": f"Parse error: {exc}"},
+                        },
+                    )
+                    continue
+
+                if not isinstance(msg, dict):
+                    await self._send_json(
+                        writer,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {"code": -32600, "message": "Invalid Request"},
+                        },
+                    )
+                    continue
+
+                if self._is_priority_stop(msg):
+                    await self._handle_priority_stop(msg, writer)
+                    continue
+
+                task = asyncio.create_task(self._dispatch_and_reply(msg, writer))
+                self._active_tasks.add(task)
+                task.add_done_callback(self._active_tasks.discard)
+        finally:
+            if self._active_tasks:
+                await asyncio.gather(*list(self._active_tasks), return_exceptions=True)
+            close_fn = getattr(writer, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+    async def serve_stdio(self) -> None:
+        """Serve MCP over process stdin/stdout."""
+        loop = asyncio.get_running_loop()
+        reader = asyncio.StreamReader()
+        protocol = asyncio.StreamReaderProtocol(reader)
+        await loop.connect_read_pipe(lambda: protocol, sys.stdin.buffer)
+
+        write_transport, write_protocol = await loop.connect_write_pipe(
+            asyncio.streams.FlowControlMixin,
+            sys.stdout.buffer,
+        )
+        writer = asyncio.StreamWriter(write_transport, write_protocol, reader, loop)
+        try:
+            await self.serve_streams(reader, writer)
+        finally:
+            writer.close()

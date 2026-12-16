@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "skygravity"
+version = "0.1.0"
+description = "Gemini 4 & Antigravity native real-time voice + UI Scene Graph computer-use runtime (macOS, Windows, Linux/Omarchy)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "MIT"}
+dependencies = [
+    "Pillow>=10.0.0",
+]
+
+[project.optional-dependencies]
+live = [
+    "websockets>=12.0",
+    "wsproto>=1.2.0",
+]
+macos = [
+    "pyobjc-framework-Cocoa>=10.0; sys_platform == 'darwin'",
+    "pyobjc-framework-Quartz>=10.0; sys_platform == 'darwin'",
+    "pyobjc-framework-ApplicationServices>=10.0; sys_platform == 'darwin'",
+]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+skygravity = "skygravity.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

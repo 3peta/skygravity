@@ -1,0 +1,698 @@
+"""Linux / Omarchy (Arch + Hyprland Wayland) OSDriver with AT-SPI2 and X11 fallback."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import shutil
+import subprocess
+import time
+from typing import Any, Callable, Mapping, Sequence
+
+from PIL import Image, ImageGrab
+
+from skygravity.core.contracts import (
+    BBoxPx,
+    Command,
+    Frame,
+    RawAXNode,
+    SceneNode,
+    clean_ui_text,
+)
+from ._utils import compute_dhash, encode_jpeg, mask_excluded_rects, matches_excluded_app
+from .mock import DoubleEscDetector, PhysicalTakeoverDetector
+
+try:  # pragma: no cover - optional GI / AT-SPI2 bindings
+    import gi  # type: ignore[import-not-found]
+
+    gi.require_version("Atspi", "2.0")
+    from gi.repository import Atspi  # type: ignore[import-not-found]
+except Exception:
+    Atspi = None
+
+_ATSPI_ROLE_MAP: dict[str, str] = {
+    "push button": "button",
+    "toggle button": "button",
+    "check box": "checkbox",
+    "radio button": "radio",
+    "text": "textbox",
+    "entry": "textbox",
+    "password text": "textbox",
+    "combo box": "combobox",
+    "menu item": "menuitem",
+    "link": "link",
+    "label": "text",
+    "frame": "window",
+    "dialog": "dialog",
+    "alert": "dialog",
+    "page tab": "tab",
+    "slider": "slider",
+    "list item": "listitem",
+}
+
+_ATSPI_EDITABLE_ROLES = frozenset({"text", "entry", "password text", "combo box"})
+
+
+def _default_subprocess_runner(
+    args: Sequence[str],
+    timeout: float = 0.8,
+    text: bool = True,
+) -> subprocess.CompletedProcess[Any]:
+    return subprocess.run(
+        list(args),
+        capture_output=True,
+        text=text,
+        timeout=timeout,
+        check=False,
+    )
+
+
+class LinuxOmarchyDriver:
+    """Linux OSDriver with first-class Omarchy (Hyprland Wayland) and X11 fallback support."""
+
+    platform_name: str = "linux"
+
+    def __init__(
+        self,
+        env: Mapping[str, str] | None = None,
+        subprocess_runner: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
+        which_fn: Callable[[str], str | None] | None = None,
+        deadband_px: float = 14.0,
+        esc_window_s: float = 1.0,
+    ) -> None:
+        self._env = dict(os.environ if env is None else env)
+        self._run = subprocess_runner or _default_subprocess_runner
+        self._which = which_fn or shutil.which
+        self.backend = self.detect_backend(self._env)
+
+        self._frame_seq = 0
+        self._held_keys: set[str] = set()
+        self._mouse_down = False
+        self._kill_latched = False
+
+        self.esc_detector = DoubleEscDetector(window_s=esc_window_s)
+        self.takeover_detector = PhysicalTakeoverDetector(deadband_px=deadband_px)
+
+    @staticmethod
+    def detect_backend(env: Mapping[str, str]) -> str:
+        if env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+            return "hyprland"
+        if env.get("WAYLAND_DISPLAY"):
+            return "wayland"
+        if env.get("DISPLAY"):
+            return "x11"
+        return "headless"
+
+    # --- Hyprland JSON & grim helpers (exposed for unit tests) ---
+
+    @staticmethod
+    def parse_hypr_monitors(raw_json: str) -> tuple[int, int]:
+        """Extract focused/primary monitor logical resolution from `hyprctl -j monitors`."""
+        data = json.loads(raw_json or "[]")
+        if not isinstance(data, list) or not data:
+            return (1920, 1080)
+        chosen = next((m for m in data if isinstance(m, dict) and m.get("focused")), data[0])
+        if not isinstance(chosen, dict):
+            return (1920, 1080)
+        w = int(chosen.get("width") or 1920)
+        h = int(chosen.get("height") or 1080)
+        scale = float(chosen.get("scale") or 1.0)
+        if scale > 0 and scale != 1.0:
+            # Hyprland logical coordinates divide physical pixels by monitor scale
+            w = max(1, int(round(w / scale)))
+            h = max(1, int(round(h / scale)))
+        return (w, h)
+
+    @staticmethod
+    def parse_hypr_activewindow(raw_json: str) -> dict[str, Any]:
+        """Parse `hyprctl -j activewindow` JSON into normalized window metadata."""
+        data = json.loads(raw_json or "{}")
+        if not isinstance(data, dict) or not data:
+            return {"app_name": "", "window_title": "", "window_id": "", "pid": 0}
+        at = data.get("at") or [0, 0]
+        size = data.get("size") or [0, 0]
+        ws = data.get("workspace")
+        ws_id = ws.get("id") if isinstance(ws, dict) else None
+        return {
+            "app_name": clean_ui_text(str(data.get("class") or data.get("initialClass") or "")),
+            "window_title": clean_ui_text(str(data.get("title") or data.get("initialTitle") or "")),
+            "window_id": str(data.get("address") or ""),
+            "pid": int(data.get("pid") or 0),
+            "workspace_id": ws_id,
+            "bbox": BBoxPx(int(at[0]), int(at[1]), int(size[0]), int(size[1]))
+            if len(at) == 2 and len(size) == 2
+            else None,
+        }
+
+    @staticmethod
+    def parse_hypr_clients(
+        raw_json: str,
+        exclude_apps: Sequence[str] = (),
+        active_workspace_id: Any = None,
+    ) -> tuple[list[dict[str, Any]], list[BBoxPx]]:
+        """Parse `hyprctl -j clients` into visible client dicts and excluded window rects."""
+        data = json.loads(raw_json or "[]")
+        if not isinstance(data, list):
+            return ([], [])
+
+        clients: list[dict[str, Any]] = []
+        excluded_rects: list[BBoxPx] = []
+
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            if item.get("hidden", False) or not item.get("mapped", True):
+                continue
+            at = item.get("at") or [0, 0]
+            size = item.get("size") or [0, 0]
+            try:
+                bx = BBoxPx(int(at[0]), int(at[1]), int(size[0]), int(size[1]))
+            except (IndexError, TypeError, ValueError):
+                continue
+            if bx.w <= 0 or bx.h <= 0:
+                continue
+
+            ws = item.get("workspace")
+            ws_id = ws.get("id") if isinstance(ws, dict) else None
+            pinned = bool(item.get("pinned", False))
+            if (
+                active_workspace_id is not None
+                and ws_id is not None
+                and not pinned
+                and ws_id != active_workspace_id
+            ):
+                continue
+
+            app_cls = clean_ui_text(str(item.get("class") or item.get("initialClass") or ""))
+            title = clean_ui_text(str(item.get("title") or item.get("initialTitle") or ""))
+            init_cls = clean_ui_text(str(item.get("initialClass") or ""))
+            init_title = clean_ui_text(str(item.get("initialTitle") or ""))
+
+            if matches_excluded_app((app_cls, title, init_cls, init_title), exclude_apps):
+                excluded_rects.append(bx)
+                continue
+
+            clients.append(
+                {
+                    "window_id": str(item.get("address") or ""),
+                    "app_name": app_cls,
+                    "window_title": title,
+                    "pid": int(item.get("pid") or 0),
+                    "bbox": bx,
+                    "workspace_id": ws_id,
+                }
+            )
+        return (clients, excluded_rects)
+
+    @staticmethod
+    def build_grim_command(region: BBoxPx | None = None, output_path: str = "-") -> list[str]:
+        """Build `grim` CLI args with native `-g "x,y wxh"` crop when `region` is given."""
+        cmd = ["grim", "-t", "jpeg"]
+        if region is not None:
+            cmd.extend(["-g", f"{region.x},{region.y} {max(1, region.w)}x{max(1, region.h)}"])
+        cmd.append(output_path)
+        return cmd
+
+    # --- OSDriver protocol ---
+
+    def get_screen_size(self) -> tuple[int, int]:
+        if self.backend == "hyprland":
+            try:
+                res = self._run(["hyprctl", "-j", "monitors"], timeout=0.6)
+                if res.returncode == 0 and res.stdout:
+                    return self.parse_hypr_monitors(
+                        res.stdout.decode("utf-8", "replace") if isinstance(res.stdout, bytes) else res.stdout
+                    )
+            except Exception:
+                pass
+        if self.backend == "x11" and self._which("xdotool"):
+            try:
+                res = self._run(["xdotool", "getdisplaygeometry"], timeout=0.6)
+                if res.returncode == 0 and res.stdout:
+                    parts = res.stdout.strip().split()
+                    if len(parts) == 2:
+                        return (int(parts[0]), int(parts[1]))
+            except Exception:
+                pass
+        return (1920, 1080)
+
+    def get_active_window(self) -> dict[str, Any]:
+        if self.backend == "hyprland":
+            try:
+                res = self._run(["hyprctl", "-j", "activewindow"], timeout=0.6)
+                if res.returncode == 0 and res.stdout:
+                    raw = res.stdout.decode("utf-8", "replace") if isinstance(res.stdout, bytes) else res.stdout
+                    return self.parse_hypr_activewindow(raw)
+            except Exception:
+                pass
+        if self.backend == "x11" and self._which("xdotool"):
+            try:
+                wid_res = self._run(["xdotool", "getactivewindow"], timeout=0.5)
+                if wid_res.returncode == 0 and wid_res.stdout.strip():
+                    wid = wid_res.stdout.strip()
+                    name_res = self._run(["xdotool", "getwindowname", wid], timeout=0.5)
+                    pid_res = self._run(["xdotool", "getwindowpid", wid], timeout=0.5)
+                    title = clean_ui_text(name_res.stdout if name_res.returncode == 0 else "")
+                    pid = int(pid_res.stdout.strip()) if pid_res.returncode == 0 and pid_res.stdout.strip().isdigit() else 0
+                    return {
+                        "app_name": title.split(" - ")[-1] if " - " in title else title,
+                        "window_title": title,
+                        "window_id": wid,
+                        "pid": pid,
+                    }
+            except Exception:
+                pass
+        return {"app_name": "", "window_title": "", "window_id": "", "pid": 0}
+
+    def read_ax_tree(
+        self,
+        exclude_apps: Sequence[str] = (),
+        max_nodes: int = 250,
+    ) -> list[RawAXNode]:
+        active = self.get_active_window()
+        if matches_excluded_app(
+            (str(active.get("app_name") or ""), str(active.get("window_title") or "")),
+            exclude_apps,
+        ):
+            return []
+
+        # 1. Try AT-SPI2 accessible tree when available
+        if Atspi is not None:
+            atspi_nodes = self._read_atspi_tree(
+                active_window=active,
+                exclude_apps=exclude_apps,
+                max_nodes=max_nodes,
+            )
+            if atspi_nodes:
+                return atspi_nodes
+
+        # 2. Fallback to Hyprland window-level landmarks
+        if self.backend == "hyprland":
+            try:
+                res = self._run(["hyprctl", "-j", "clients"], timeout=0.6)
+                if res.returncode == 0 and res.stdout:
+                    raw = res.stdout.decode("utf-8", "replace") if isinstance(res.stdout, bytes) else res.stdout
+                    clients, _ = self.parse_hypr_clients(
+                        raw,
+                        exclude_apps=exclude_apps,
+                        active_workspace_id=active.get("workspace_id"),
+                    )
+                    nodes: list[RawAXNode] = []
+                    for idx, c in enumerate(clients[:max_nodes]):
+                        nodes.append(
+                            RawAXNode(
+                                window_id=c["window_id"],
+                                role="window",
+                                raw_role="hypr_client",
+                                bbox_px=c["bbox"],
+                                label=c["window_title"] or c["app_name"],
+                                path=f"hyprland/client[{idx}]",
+                                enabled=True,
+                                focused=(c["window_id"] == active.get("window_id")),
+                                window_title=c["window_title"],
+                                app_name=c["app_name"],
+                                pid=c["pid"],
+                            )
+                        )
+                    return nodes
+            except Exception:
+                pass
+
+        # 3. Fallback single active window landmark on X11/headless
+        bbox = active.get("bbox")
+        if isinstance(bbox, BBoxPx) and bbox.w > 0 and bbox.h > 0:
+            return [
+                RawAXNode(
+                    window_id=str(active.get("window_id") or "win_0"),
+                    role="window",
+                    raw_role="window",
+                    bbox_px=bbox,
+                    label=str(active.get("window_title") or active.get("app_name") or ""),
+                    focused=True,
+                    window_title=str(active.get("window_title") or ""),
+                    app_name=str(active.get("app_name") or ""),
+                    pid=int(active.get("pid") or 0),
+                )
+            ]
+        return []
+
+    def capture_frame(
+        self,
+        region: BBoxPx | None = None,
+        exclude_apps: Sequence[str] = (),
+    ) -> Frame:
+        self._frame_seq += 1
+        excluded_rects = self._get_excluded_rects(exclude_apps)
+        img: Image.Image | None = None
+
+        if self.backend in {"hyprland", "wayland"}:
+            img = self._capture_via_grim(region)
+
+        if img is None and self.backend == "x11":
+            img = self._capture_x11(region)
+
+        if img is None:
+            sw, sh = self.get_screen_size()
+            w = region.w if region is not None else sw
+            h = region.h if region is not None else sh
+            img = Image.new("RGB", (max(1, w), max(1, h)), (0, 0, 0))
+
+        if excluded_rects:
+            img = mask_excluded_rects(img, excluded_rects, crop_region=region)
+
+        crop_box = BBoxPx(region.x, region.y, img.width, img.height) if region is not None else None
+        return Frame(
+            jpeg_bytes=encode_jpeg(img),
+            width=img.width,
+            height=img.height,
+            timestamp=time.monotonic(),
+            seq=self._frame_seq,
+            dhash=compute_dhash(img),
+            crop_box=crop_box,
+        )
+
+    def act_background(self, node: SceneNode, command: Command) -> tuple[bool, str]:
+        """Cursorless AT-SPI2 Action / EditableText execution."""
+        if Atspi is None or node.native_handle is None:
+            return (False, "AT-SPI2 native handle unavailable for cursorless background execution")
+        return self._act_atspi(node.native_handle, command)
+
+    def act_drive(self, command: Command) -> tuple[bool, str]:
+        """Execute Drive-tier synthetic input on Hyprland/Wayland or X11."""
+        verb = command.verb
+        if verb in {"move", "click", "double", "scroll"}:
+            x, y = command.x, command.y
+            if x is None or y is None:
+                meta_bbox = command.meta.get("bbox_px")
+                if isinstance(meta_bbox, BBoxPx):
+                    x, y = meta_bbox.center
+            if x is not None and y is not None:
+                self.takeover_detector.record_synthetic_cursor(x, y)
+                self._move_cursor(x, y)
+            if verb == "move":
+                return (True, f"Moved cursor to ({x}, {y})")
+            if verb == "scroll":
+                return self._scroll(command.dx, command.dy)
+            if x is None or y is None:
+                return (False, f"Drive {verb} requires target coordinates")
+            return self._click(double=(verb == "double"))
+
+        if verb == "type":
+            return self._type_text(command.text or "")
+
+        if verb == "press":
+            return self._press_keys(command.keys, hold=bool(command.meta.get("hold")))
+
+        if verb == "open_app":
+            app = (command.text or "").strip()
+            if not app:
+                return (False, "Missing app name")
+            if self.backend == "hyprland":
+                res = self._run(["hyprctl", "dispatch", "exec", app], timeout=1.0)
+                return (res.returncode == 0, f"hyprctl exec {app}")
+            return (False, f"open_app unsupported on backend {self.backend}")
+
+        return (False, f"Unsupported Linux drive verb: {verb!r}")
+
+    def release_all_inputs(self) -> None:
+        if self.backend in {"hyprland", "wayland"}:
+            if self._which("ydotool"):
+                # Release common modifier keycodes (29=LCtrl, 42=LShift, 56=LAlt, 125=LSuper)
+                try:
+                    self._run(["ydotool", "key", "29:0", "42:0", "56:0", "125:0"], timeout=0.5)
+                except Exception:
+                    pass
+        elif self.backend == "x11" and self._which("xdotool"):
+            try:
+                self._run(
+                    ["xdotool", "keyup", "Control_L", "Shift_L", "Alt_L", "Super_L"],
+                    timeout=0.5,
+                )
+            except Exception:
+                pass
+        self._held_keys.clear()
+        self._mouse_down = False
+
+    def poll_physical_takeover(self) -> bool:
+        pos = self._get_cursor_pos()
+        if pos is None:
+            return False
+        return self.takeover_detector.check(pos[0], pos[1])
+
+    def poll_kill_switch(self) -> bool:
+        if self._kill_latched:
+            self._kill_latched = False
+            return True
+        return False
+
+    # --- Internal Linux helpers ---
+
+    def _get_excluded_rects(self, exclude_apps: Sequence[str]) -> list[BBoxPx]:
+        if not exclude_apps or self.backend != "hyprland":
+            return []
+        try:
+            active = self.get_active_window()
+            res = self._run(["hyprctl", "-j", "clients"], timeout=0.6)
+            if res.returncode != 0 or not res.stdout:
+                return []
+            raw = res.stdout.decode("utf-8", "replace") if isinstance(res.stdout, bytes) else res.stdout
+            _, rects = self.parse_hypr_clients(
+                raw,
+                exclude_apps=exclude_apps,
+                active_workspace_id=active.get("workspace_id"),
+            )
+            return rects
+        except Exception:
+            return []
+
+    def _capture_via_grim(self, region: BBoxPx | None) -> Image.Image | None:
+        cmd = self.build_grim_command(region=region, output_path="-")
+        try:
+            res = self._run(cmd, timeout=2.0, text=False)
+        except TypeError:
+            # Support test runners with signature (args, timeout=...)
+            res = self._run(cmd, timeout=2.0)
+        except Exception:
+            return None
+
+        if res.returncode != 0 or not res.stdout:
+            return None
+        data = res.stdout if isinstance(res.stdout, bytes) else res.stdout.encode("latin1")
+        try:
+            with Image.open(io.BytesIO(data)) as im:
+                return im.convert("RGB")
+        except Exception:
+            return None
+
+    def _capture_x11(self, region: BBoxPx | None) -> Image.Image | None:
+        bbox = (
+            (region.x, region.y, region.x + region.w, region.y + region.h)
+            if region is not None
+            else None
+        )
+        try:
+            return ImageGrab.grab(bbox=bbox).convert("RGB")
+        except Exception:
+            return None
+
+    def _get_cursor_pos(self) -> tuple[int, int] | None:
+        if self.backend == "hyprland":
+            try:
+                res = self._run(["hyprctl", "-j", "cursorpos"], timeout=0.4)
+                if res.returncode == 0 and res.stdout:
+                    raw = res.stdout.decode("utf-8", "replace") if isinstance(res.stdout, bytes) else res.stdout
+                    data = json.loads(raw)
+                    if "x" in data and "y" in data:
+                        return (int(round(float(data["x"]))), int(round(float(data["y"]))))
+            except Exception:
+                pass
+        if self.backend == "x11" and self._which("xdotool"):
+            try:
+                res = self._run(["xdotool", "getmouselocation", "--shell"], timeout=0.4)
+                if res.returncode == 0 and res.stdout:
+                    kv = {}
+                    for line in res.stdout.splitlines():
+                        if "=" in line:
+                            k, v = line.split("=", 1)
+                            kv[k.strip()] = v.strip()
+                    if "X" in kv and "Y" in kv:
+                        return (int(kv["X"]), int(kv["Y"]))
+            except Exception:
+                pass
+        return None
+
+    def _move_cursor(self, x: int, y: int) -> None:
+        if self.backend == "hyprland":
+            self._run(["hyprctl", "dispatch", "movecursor", str(x), str(y)], timeout=0.5)
+        elif self.backend == "x11" and self._which("xdotool"):
+            self._run(["xdotool", "mousemove", str(x), str(y)], timeout=0.5)
+
+    def _click(self, double: bool = False) -> tuple[bool, str]:
+        self._mouse_down = True
+        try:
+            if self.backend in {"hyprland", "wayland"} and self._which("ydotool"):
+                code = "0xC0"
+                args = ["ydotool", "click", code] + ([code] if double else [])
+                res = self._run(args, timeout=0.8)
+                return (res.returncode == 0, "ydotool click")
+            if self.backend == "x11" and self._which("xdotool"):
+                args = ["xdotool", "click"] + (["--repeat", "2"] if double else []) + ["1"]
+                res = self._run(args, timeout=0.8)
+                return (res.returncode == 0, "xdotool click")
+            return (False, f"No click tool available for backend {self.backend}")
+        finally:
+            self._mouse_down = False
+
+    def _scroll(self, dx: int, dy: int) -> tuple[bool, str]:
+        if self.backend in {"hyprland", "wayland"} and self._which("ydotool"):
+            res = self._run(["ydotool", "mousemove", "-w", "--", str(dx), str(dy)], timeout=0.8)
+            return (res.returncode == 0, f"ydotool scroll ({dx}, {dy})")
+        if self.backend == "x11" and self._which("xdotool"):
+            btn = "4" if dy > 0 else "5"
+            res = self._run(["xdotool", "click", "--repeat", str(max(1, abs(dy))), btn], timeout=0.8)
+            return (res.returncode == 0, f"xdotool scroll ({dx}, {dy})")
+        return (False, f"No scroll tool available for backend {self.backend}")
+
+    def _type_text(self, text: str) -> tuple[bool, str]:
+        if self.backend in {"hyprland", "wayland"}:
+            if self._which("wtype"):
+                res = self._run(["wtype", text], timeout=1.5)
+                return (res.returncode == 0, f"wtype ({len(text)} chars)")
+            if self._which("ydotool"):
+                res = self._run(["ydotool", "type", text], timeout=1.5)
+                return (res.returncode == 0, f"ydotool type ({len(text)} chars)")
+        if self.backend == "x11" and self._which("xdotool"):
+            res = self._run(["xdotool", "type", "--clearmodifiers", text], timeout=1.5)
+            return (res.returncode == 0, f"xdotool type ({len(text)} chars)")
+        return (False, f"No typing tool available for backend {self.backend}")
+
+    def _press_keys(self, keys: tuple[str, ...], hold: bool = False) -> tuple[bool, str]:
+        if not keys:
+            return (False, "No keys provided")
+        for k in keys:
+            if hold:
+                self._held_keys.add(k)
+        if self.backend in {"hyprland", "wayland"} and self._which("wtype"):
+            args = ["wtype"]
+            for k in keys[:-1]:
+                args.extend(["-M", k])
+            args.extend(["-k", keys[-1]])
+            for k in reversed(keys[:-1]):
+                args.extend(["-m", k])
+            res = self._run(args, timeout=0.8)
+            return (res.returncode == 0, f"wtype {'+'.join(keys)}")
+        if self.backend == "x11" and self._which("xdotool"):
+            res = self._run(["xdotool", "key", "+".join(keys)], timeout=0.8)
+            return (res.returncode == 0, f"xdotool key {'+'.join(keys)}")
+        return (False, f"No key tool available for backend {self.backend}")
+
+    def _read_atspi_tree(
+        self,
+        active_window: dict[str, Any],
+        exclude_apps: Sequence[str],
+        max_nodes: int,
+    ) -> list[RawAXNode]:  # pragma: no cover - requires live AT-SPI2 session
+        try:
+            desktop = Atspi.get_desktop(0)
+            if desktop is None:
+                return []
+            target_pid = int(active_window.get("pid") or 0)
+            target_app = clean_ui_text(str(active_window.get("app_name") or "")).lower()
+            out: list[RawAXNode] = []
+
+            def walk(acc: Any, depth: int, path: str, app_name: str, win_title: str, pid: int) -> None:
+                if acc is None or len(out) >= max_nodes or depth > 8:
+                    return
+                raw_role = str(acc.get_role_name() or "unknown").lower()
+                role = _ATSPI_ROLE_MAP.get(raw_role, raw_role.replace(" ", "_"))
+                name = clean_ui_text(acc.get_name() or "")
+                state_set = acc.get_state_set()
+                enabled = bool(state_set.contains(Atspi.StateType.ENABLED))
+                focused = bool(state_set.contains(Atspi.StateType.FOCUSED))
+                editable = bool(
+                    state_set.contains(Atspi.StateType.EDITABLE) or raw_role in _ATSPI_EDITABLE_ROLES
+                )
+                val = ""
+                try:
+                    txt_iface = acc.get_text_iface()
+                    if txt_iface is not None:
+                        val = clean_ui_text(txt_iface.get_text(0, min(160, txt_iface.get_character_count())))
+                except Exception:
+                    pass
+                try:
+                    comp = acc.get_component_iface()
+                    if comp is not None:
+                        ext = comp.get_extents(Atspi.CoordType.SCREEN)
+                        if ext.width > 0 and ext.height > 0:
+                            out.append(
+                                RawAXNode(
+                                    window_id=str(active_window.get("window_id") or f"atspi_{pid}"),
+                                    role=role,
+                                    raw_role=raw_role,
+                                    bbox_px=BBoxPx(int(ext.x), int(ext.y), int(ext.width), int(ext.height)),
+                                    label=name,
+                                    value=val,
+                                    path=path,
+                                    editable=editable,
+                                    enabled=enabled,
+                                    focused=focused,
+                                    window_title=win_title,
+                                    app_name=app_name,
+                                    pid=pid,
+                                    native_handle=acc,
+                                )
+                            )
+                except Exception:
+                    pass
+                n_ch = acc.get_child_count()
+                for i in range(n_ch):
+                    if len(out) >= max_nodes:
+                        break
+                    walk(acc.get_child_at_index(i), depth + 1, f"{path}/{role}[{i}]", app_name, win_title, pid)
+
+            for i in range(desktop.get_child_count()):
+                app = desktop.get_child_at_index(i)
+                if app is None:
+                    continue
+                app_name = clean_ui_text(app.get_name() or "")
+                if matches_excluded_app((app_name,), exclude_apps):
+                    continue
+                pid = int(app.get_process_id() or 0)
+                if target_pid and pid != target_pid:
+                    continue
+                if not target_pid and target_app and target_app not in app_name.lower():
+                    continue
+                for j in range(app.get_child_count()):
+                    win = app.get_child_at_index(j)
+                    if win is None:
+                        continue
+                    win_title = clean_ui_text(win.get_name() or "")
+                    walk(win, 0, "root", app_name, win_title, pid)
+            return out
+        except Exception:
+            return []
+
+    def _act_atspi(self, acc: Any, command: Command) -> tuple[bool, str]:  # pragma: no cover
+        try:
+            verb = command.verb
+            if verb == "focus":
+                comp = acc.get_component_iface()
+                if comp is not None and comp.grab_focus():
+                    return (True, "AT-SPI grab_focus")
+                return (False, "AT-SPI Component.grab_focus failed")
+            if verb in {"fill", "type"}:
+                ed = acc.get_editable_text_iface()
+                if ed is None:
+                    return (False, "AT-SPI EditableText unavailable")
+                ok = bool(ed.set_text_contents(command.text or ""))
+                return (ok, "AT-SPI set_text_contents" if ok else "AT-SPI set_text_contents failed")
+            if verb in {"click", "double"}:
+                act = acc.get_action_iface()
+                if act is None or act.get_n_actions() <= 0:
+                    return (False, "AT-SPI Action unavailable")
+                ok = bool(act.do_action(0))
+                return (ok, "AT-SPI do_action(0)" if ok else "AT-SPI do_action failed")
+            return (False, f"Unsupported AT-SPI background verb: {verb!r}")
+        except Exception as exc:
+            return (False, str(exc))

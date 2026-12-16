@@ -1,0 +1,484 @@
+"""SkyGravity CLI (`doctor`, `mcp`, `demo`, `bench`, `run`)."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import dataclasses
+import importlib.util
+import json
+import os
+import shutil
+import statistics
+import sys
+import time
+from typing import Any, Sequence
+
+from skygravity import __version__
+from skygravity.config import default_config_path, load_config
+from skygravity.core.contracts import ActionMode, BBoxPx
+from skygravity.drivers import LinuxOmarchyDriver, MockOSDriver, create_os_driver
+from skygravity.drivers.mock import _MockWidget
+from skygravity.perception.capture import compute_diff_box
+from skygravity.perception.scene_graph import SceneGraph
+from skygravity.providers.gemini_live import GeminiLiveClient, LiveSessionConfig
+from skygravity.runtime.mcp_server import SkyGravityMCPServer
+from skygravity.runtime.orchestrator import SkyGravityOrchestrator
+
+
+def _resolve_platform(platform_arg: str) -> str:
+    p = (platform_arg or "auto").strip().lower()
+    if p != "auto":
+        return p
+    if sys.platform == "darwin":
+        return "macos"
+    if sys.platform == "win32":
+        return "windows"
+    if sys.platform.startswith("linux"):
+        return "linux"
+    return "mock"
+
+
+def _has_module(mod_name: str) -> bool:
+    return importlib.util.find_spec(mod_name) is not None
+
+
+def run_doctor(platform: str = "auto") -> dict[str, Any]:
+    """Collect environment, driver backend, package, and redacted API key diagnostics."""
+    cfg = load_config()
+    selected = _resolve_platform(platform)
+    has_key = bool(cfg.gemini_api_key())
+    checks: list[dict[str, Any]] = []
+
+    py_ok = sys.version_info >= (3, 11)
+    checks.append(
+        {
+            "name": "python",
+            "ok": py_ok,
+            "detail": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+            "fix": "" if py_ok else "Install Python 3.11 or newer.",
+        }
+    )
+
+    pil_ok = _has_module("PIL")
+    checks.append(
+        {
+            "name": "Pillow",
+            "ok": pil_ok,
+            "detail": "installed" if pil_ok else "missing",
+            "fix": "" if pil_ok else "pip install Pillow>=10.0.0",
+        }
+    )
+
+    wsproto_ok = _has_module("wsproto")
+    checks.append(
+        {
+            "name": "wsproto",
+            "ok": wsproto_ok,
+            "detail": "installed" if wsproto_ok else "missing (needed for Gemini Live WSS)",
+            "fix": "" if wsproto_ok else "pip install wsproto>=1.2.0",
+        }
+    )
+
+    checks.append(
+        {
+            "name": "gemini_api_key",
+            "ok": has_key,
+            "detail": "configured (redacted)" if has_key else "not set",
+            "fix": (
+                ""
+                if has_key
+                else "Set GEMINI_API_KEY in environment or ~/.config/skygravity/env (offline mock/demo/MCP local tools still work)."
+            ),
+        }
+    )
+
+    backend_name = selected
+    if selected in {"linux", "omarchy", "hyprland", "wayland", "x11"}:
+        backend_name = LinuxOmarchyDriver.detect_backend(os.environ)
+        has_hyprctl = bool(shutil.which("hyprctl"))
+        has_grim = bool(shutil.which("grim"))
+        has_ydotool = bool(shutil.which("ydotool"))
+        has_wtype = bool(shutil.which("wtype"))
+        has_xdotool = bool(shutil.which("xdotool"))
+        has_atspi = _has_module("gi")
+
+        checks.append(
+            {
+                "name": "linux_backend",
+                "ok": backend_name in {"hyprland", "wayland", "x11"},
+                "detail": f"backend={backend_name}, hyprctl={has_hyprctl}, grim={has_grim}, ydotool={has_ydotool}, wtype={has_wtype}, xdotool={has_xdotool}",
+                "fix": (
+                    ""
+                    if (backend_name == "hyprland" and has_grim and (has_ydotool or has_wtype))
+                    else "On Omarchy/Arch Hyprland: sudo pacman -S grim ydotool wtype python-gobject at-spi2-core && sudo systemctl enable --now ydotool"
+                ),
+            }
+        )
+        checks.append(
+            {
+                "name": "at_spi2",
+                "ok": has_atspi,
+                "detail": "PyGObject (gi) available" if has_atspi else "PyGObject (gi) missing",
+                "fix": "" if has_atspi else "On Arch/Omarchy: sudo pacman -S python-gobject at-spi2-core",
+            }
+        )
+    elif selected in {"macos", "darwin"}:
+        has_quartz = _has_module("Quartz")
+        has_as = _has_module("ApplicationServices")
+        has_osa = bool(shutil.which("osascript"))
+        checks.append(
+            {
+                "name": "macos_backend",
+                "ok": has_osa or (has_quartz and has_as),
+                "detail": f"Quartz={has_quartz}, ApplicationServices={has_as}, osascript={has_osa}",
+                "fix": (
+                    "Grant Accessibility & Screen Recording permissions in System Settings > Privacy & Security."
+                    if (has_quartz and has_as)
+                    else "pip install 'skygravity[macos]' and grant Accessibility & Screen Recording permissions."
+                ),
+            }
+        )
+    elif selected in {"windows", "win32"}:
+        has_ps = bool(shutil.which("powershell") or shutil.which("pwsh"))
+        checks.append(
+            {
+                "name": "windows_backend",
+                "ok": has_ps,
+                "detail": f"powershell={has_ps}",
+                "fix": "" if has_ps else "Ensure PowerShell with UIAutomationClient is available on PATH.",
+            }
+        )
+    elif selected == "mock":
+        checks.append(
+            {
+                "name": "mock_driver",
+                "ok": True,
+                "detail": "MockOSDriver ready (1920x1080 offline simulation)",
+                "fix": "",
+            }
+        )
+
+    return {
+        "ok": all(c["ok"] for c in checks if c["name"] in {"python", "Pillow"}),
+        "version": __version__,
+        "platform": selected,
+        "backend": backend_name,
+        "host_sys_platform": sys.platform,
+        "config_path": str(default_config_path()),
+        "has_gemini_api_key": has_key,
+        "checks": checks,
+    }
+
+
+async def run_demo() -> dict[str, Any]:
+    """Run an offline self-contained E2E demonstration against MockOSDriver."""
+    driver = MockOSDriver()
+    orch = SkyGravityOrchestrator(driver=driver)
+
+    # 1. Initial SceneGraph JSON extraction
+    obs1, delta1 = await orch.observe()
+    initial_ids = {n["label"]: n["id"] for n in obs1.nodes if n.get("label")}
+    title_id = initial_ids["タイトル"]
+    publish_id = initial_ids["公開 (Publish)"]
+
+    # 2. Cursorless Background fill + millisecond 0-token SceneDelta verification
+    cursor_before = driver.cursor_pos
+    fill_outcomes = await orch.execute_lines(
+        [f'fill #{title_id} "SkyGravity Launch Notes"'],
+        scene_revision=obs1.scene_revision,
+        mode=ActionMode.BACKGROUND,
+    )
+    fill_outcome = fill_outcomes[0]
+    cursor_after = driver.cursor_pos
+    diff_after_fill = orch.diff_since(obs1.scene_revision)
+
+    # 3. Toast / banner insertion proving stable #e_... IDs do NOT shift
+    driver._widgets.insert(
+        0,
+        _MockWidget(
+            automation_id="toast_sync",
+            role="static",
+            raw_role="AXStaticText",
+            label="Autosaved 1s ago",
+            bbox_px=BBoxPx(1400, 70, 320, 32),
+        ),
+    )
+    obs3, delta3 = await orch.observe()
+    ids_after_toast = {n["label"]: n["id"] for n in obs3.nodes if n.get("label")}
+    stable_ids_preserved = (
+        ids_after_toast.get("タイトル") == title_id
+        and ids_after_toast.get("公開 (Publish)") == publish_id
+    )
+
+    # 4. Safety Gate catching and blocking unconfirmed "公開 (Publish)" click
+    blocked_outcomes = await orch.execute_lines(
+        [f"click #{publish_id}"],
+        scene_revision=obs3.scene_revision,
+        mode=ActionMode.BACKGROUND,
+    )
+    blocked = blocked_outcomes[0]
+
+    return {
+        "ok": bool(
+            fill_outcome.ok
+            and fill_outcome.tier_used == "tier1_ax_bg"
+            and cursor_before == cursor_after
+            and fill_outcome.verification is not None
+            and fill_outcome.verification.via == "json_delta"
+            and stable_ids_preserved
+            and (not blocked.ok)
+            and blocked.status == "denied"
+            and (not driver.published)
+        ),
+        "steps": {
+            "initial_scene": {
+                "rev": obs1.scene_revision,
+                "transition": delta1.transition,
+                "node_count": len(obs1.nodes),
+                "title_id": title_id,
+                "publish_id": publish_id,
+            },
+            "cursorless_fill": {
+                "ok": fill_outcome.ok,
+                "tier_used": fill_outcome.tier_used,
+                "cursor_unchanged": cursor_before == cursor_after,
+                "verification_via": fill_outcome.verification.via if fill_outcome.verification else None,
+                "verification_status": fill_outcome.verification.status if fill_outcome.verification else None,
+                "delta_transitions": [d["transition"] for d in diff_after_fill["deltas"]],
+            },
+            "toast_stability": {
+                "rev": obs3.scene_revision,
+                "transition": delta3.transition,
+                "stable_ids_preserved": stable_ids_preserved,
+                "title_id_after": ids_after_toast.get("タイトル"),
+                "publish_id_after": ids_after_toast.get("公開 (Publish)"),
+            },
+            "safety_gate_block": {
+                "ok": blocked.ok,
+                "status": blocked.status,
+                "detail": blocked.detail,
+                "published": driver.published,
+            },
+        },
+    }
+
+
+def run_bench(iterations: int = 20) -> dict[str, Any]:
+    """Benchmark capture + dHash + diff_box + SceneGraph.ingest_ax latency."""
+    n = max(1, int(iterations))
+    driver = MockOSDriver()
+    sg = SceneGraph()
+    screen_size = driver.get_screen_size()
+    prev_jpeg: bytes | None = None
+    latencies_ms: list[float] = []
+
+    for idx in range(n):
+        if idx % 2 == 1:
+            driver._widgets[1].value = f"Benchmark note #{idx}"
+        t0 = time.perf_counter()
+        frame = driver.capture_frame()
+        frac, diff_box = compute_diff_box(prev_jpeg, frame.jpeg_bytes)
+        prev_jpeg = frame.jpeg_bytes
+        raw_nodes = driver.read_ax_tree()
+        sg.ingest_ax(
+            raw_nodes,
+            screen_size=screen_size,
+            app_name=driver.app_name,
+            window_title=driver.window_title,
+            canvas_dirty_rect=(diff_box if frac > 0.005 else None),
+        )
+        latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+
+    ordered = sorted(latencies_ms)
+    p50 = statistics.median(ordered)
+    p95_idx = min(len(ordered) - 1, max(0, int(round(0.95 * (len(ordered) - 1)))))
+    p95 = ordered[p95_idx]
+
+    return {
+        "ok": True,
+        "iterations": n,
+        "p50_ms": round(p50, 3),
+        "p95_ms": round(p95, 3),
+        "mean_ms": round(statistics.mean(ordered), 3),
+        "min_ms": round(ordered[0], 3),
+        "max_ms": round(ordered[-1], 3),
+    }
+
+
+def _mcp_config_snippet() -> dict[str, Any]:
+    return {
+        "mcpServers": {
+            "skygravity": {
+                "command": "skygravity",
+                "args": ["mcp"],
+            }
+        }
+    }
+
+
+async def _run_interactive_live(orch: SkyGravityOrchestrator) -> int:
+    api_key = orch.config.gemini_api_key()
+    if not api_key:
+        print(
+            "GEMINI_API_KEY is required for interactive Gemini Live mode (or pass --text for one-shot commands).",
+            file=sys.stderr,
+        )
+        return 1
+
+    live_cfg = LiveSessionConfig(
+        model=orch.config.models.live_model,
+        max_fps=orch.config.max_fps,
+    )
+    client = GeminiLiveClient(
+        cfg=live_cfg,
+        api_key=api_key,
+        base_url=orch.config.gemini_base_url,
+    )
+    orch.live_client = client
+    await client.connect()
+    try:
+        obs, _ = await orch.observe(include_frame=True)
+        await client.send_text_command(
+            "Session started. Observe UI Scene Graph and assist the user.",
+            scene_json=json.dumps({"app": obs.app_name, "window": obs.window_title, "nodes": obs.nodes}, ensure_ascii=False),
+            frame=obs.frame,
+        )
+        async for ev in client.events():
+            await orch.handle_live_event(ev)
+            if ev.kind == "closed":
+                break
+    finally:
+        await client.close()
+    return 0
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="skygravity",
+        description="SkyGravity: real-time voice + UI Scene Graph computer-use runtime",
+    )
+    parser.add_argument("--version", action="version", version=f"skygravity {__version__}")
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+
+    p_doc = sub.add_parser("doctor", help="Inspect OS driver, dependencies, and redacted API key setup")
+    p_doc.add_argument("--json", action="store_true", help="Output JSON diagnostics")
+    p_doc.add_argument(
+        "--platform",
+        default="auto",
+        choices=["auto", "macos", "windows", "linux", "mock"],
+        help="Target OS driver platform",
+    )
+
+    p_mcp = sub.add_parser("mcp", help="Run MCP stdio JSON-RPC server or print config snippet")
+    p_mcp.add_argument("--print-config", action="store_true", help="Print Antigravity mcp_config.json snippet")
+    p_mcp.add_argument(
+        "--platform",
+        default="auto",
+        choices=["auto", "macos", "windows", "linux", "mock"],
+        help="Target OS driver platform",
+    )
+
+    p_demo = sub.add_parser("demo", help="Run offline E2E demonstration on MockOSDriver")
+    p_demo.add_argument("--json", action="store_true", help="Output JSON demo results")
+
+    p_bench = sub.add_parser("bench", help="Benchmark perception capture + dHash + SceneGraph diff latency")
+    p_bench.add_argument("--iterations", type=int, default=20, help="Number of benchmark iterations")
+    p_bench.add_argument("--json", action="store_true", help="Output JSON benchmark summary")
+
+    p_run = sub.add_parser("run", help="Execute SkyGravity command batch or start Gemini Live session")
+    p_run.add_argument("--text", default="", help="One-shot newline-separated SkyGravity command lines")
+    p_run.add_argument(
+        "--mode",
+        default=None,
+        choices=[ActionMode.DRY_RUN, ActionMode.GUIDE, ActionMode.BACKGROUND, ActionMode.DRIVE],
+        help="Execution mode override",
+    )
+    p_run.add_argument(
+        "--platform",
+        default="auto",
+        choices=["auto", "macos", "windows", "linux", "mock"],
+        help="Target OS driver platform",
+    )
+    p_run.add_argument("--json", action="store_true", help="Output JSON outcomes for --text")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    if args.subcommand == "doctor":
+        report = run_doctor(platform=args.platform)
+        if args.json:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            print(f"SkyGravity Doctor v{report['version']} ({report['platform']} / {report['backend']})")
+            for chk in report["checks"]:
+                mark = "OK" if chk["ok"] else "WARN"
+                print(f"  [{mark}] {chk['name']}: {chk['detail']}")
+                if chk["fix"]:
+                    print(f"       fix: {chk['fix']}")
+        return 0
+
+    if args.subcommand == "mcp":
+        if args.print_config:
+            print(json.dumps(_mcp_config_snippet(), ensure_ascii=False, indent=2))
+            return 0
+        cfg = load_config()
+        driver = create_os_driver(args.platform)
+        orch = SkyGravityOrchestrator(config=cfg, driver=driver)
+        server = SkyGravityMCPServer(orch)
+        asyncio.run(server.serve_stdio())
+        return 0
+
+    if args.subcommand == "demo":
+        res = asyncio.run(run_demo())
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(f"SkyGravity Offline Demo: {'PASS' if res['ok'] else 'FAIL'}")
+            for name, step in res["steps"].items():
+                print(f"  - {name}: {json.dumps(step, ensure_ascii=False)}")
+        return 0 if res["ok"] else 1
+
+    if args.subcommand == "bench":
+        res = run_bench(iterations=args.iterations)
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"SkyGravity Bench ({res['iterations']} iters): "
+                f"p50={res['p50_ms']}ms p95={res['p95_ms']}ms mean={res['mean_ms']}ms"
+            )
+        return 0
+
+    if args.subcommand == "run":
+        cfg = load_config()
+        if args.mode:
+            cfg.default_mode = args.mode
+        driver = create_os_driver(args.platform)
+        orch = SkyGravityOrchestrator(config=cfg, driver=driver)
+
+        if args.text:
+            async def _run_batch() -> list[dict[str, Any]]:
+                await orch.observe()
+                outcomes = await orch.execute_lines(args.text, mode=args.mode)
+                return [dataclasses.asdict(o) for o in outcomes]
+
+            out = asyncio.run(_run_batch())
+            all_ok = all(item.get("ok") for item in out)
+            if args.json:
+                print(json.dumps({"ok": all_ok, "outcomes": out}, ensure_ascii=False, indent=2))
+            else:
+                for item in out:
+                    print(f"[{item['status']}] {item['tier_used']} -> {item['detail']}")
+            return 0 if all_ok else 1
+
+        return asyncio.run(_run_interactive_live(orch))
+
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

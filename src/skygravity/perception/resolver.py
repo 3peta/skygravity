@@ -1,0 +1,374 @@
+"""3-tier target resolution and per-PID accessibility query circuit breaker."""
+
+from __future__ import annotations
+
+import difflib
+import hashlib
+import re
+import time
+from dataclasses import dataclass
+from typing import Any
+
+from skygravity.core.contracts import (
+    BBoxPx,
+    DecisionAnswer,
+    DecisionQuestion,
+    Frame,
+    SceneNode,
+    clean_ui_text,
+)
+from skygravity.perception.scene_graph import SceneGraph, classify_node_risk
+
+_ORDINAL_PATTERNS: list[tuple[re.Pattern[str], int]] = [
+    (re.compile(r"(?:\b(?:first|1st)\b|1番目|一番目|最初(?:の)?)", re.IGNORECASE), 0),
+    (re.compile(r"(?:\b(?:second|2nd)\b|2番目|二番目)", re.IGNORECASE), 1),
+    (re.compile(r"(?:\b(?:third|3rd)\b|3番目|三番目)", re.IGNORECASE), 2),
+    (re.compile(r"(?:\b(?:fourth|4th)\b|4番目|四番目)", re.IGNORECASE), 3),
+    (re.compile(r"(?:\b(?:last|final)\b|最後(?:の)?)", re.IGNORECASE), -1),
+]
+
+_ROLE_HINT_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"(?:\b(?:searchbox|search\s+field|search\s+box|search)\b|検索欄|検索ボックス|検索)", re.IGNORECASE), "searchbox"),
+    (re.compile(r"(?:\b(?:textbox|text\s+field|text\s+box|input|field|textarea)\b|入力欄|テキストボックス|テキスト)", re.IGNORECASE), "textbox"),
+    (re.compile(r"(?:\b(?:checkbox|check\s+box)\b|チェックボックス|チェック)", re.IGNORECASE), "checkbox"),
+    (re.compile(r"(?:\b(?:combobox|combo\s+box|dropdown|select)\b|コンボボックス|ドロップダウン)", re.IGNORECASE), "combobox"),
+    (re.compile(r"(?:\b(?:menuitem|menu\s+item)\b|メニュー項目|メニュー)", re.IGNORECASE), "menuitem"),
+    (re.compile(r"(?:\b(?:button|btn)\b|ボタン)", re.IGNORECASE), "button"),
+    (re.compile(r"(?:\b(?:link|hyperlink)\b|リンク)", re.IGNORECASE), "link"),
+    (re.compile(r"(?:\btab\b|タブ)", re.IGNORECASE), "tab"),
+    (re.compile(r"(?:\b(?:heading|header)\b|見出し)", re.IGNORECASE), "heading"),
+]
+
+
+@dataclass(slots=True)
+class _PIDState:
+    last_query_time: float | None = None
+    consecutive_timeouts: int = 0
+    tripped_until: float = 0.0
+    last_elapsed_s: float = 0.0
+
+
+class PIDQueryLimiter:
+    """Rate limiter and consecutive-timeout circuit breaker per OS process ID."""
+
+    def __init__(
+        self,
+        max_hz: float = 4.0,
+        timeout_s: float = 0.15,
+        trip_after_timeouts: int = 3,
+        cooldown_s: float = 10.0,
+    ) -> None:
+        self.max_hz = float(max_hz)
+        self.timeout_s = float(timeout_s)
+        self.trip_after_timeouts = max(1, int(trip_after_timeouts))
+        self.cooldown_s = float(cooldown_s)
+        self._states: dict[int, _PIDState] = {}
+
+    def _state(self, pid: int) -> _PIDState:
+        st = self._states.get(pid)
+        if st is None:
+            st = _PIDState()
+            self._states[pid] = st
+        return st
+
+    def allow_query(self, pid: int, now: float | None = None) -> bool:
+        ts = time.monotonic() if now is None else float(now)
+        st = self._state(pid)
+
+        if st.tripped_until > 0.0:
+            if ts < st.tripped_until:
+                return False
+            # Cooldown expired: allow a half-open probe
+            st.tripped_until = 0.0
+
+        if self.max_hz > 0.0 and st.last_query_time is not None:
+            min_interval = 1.0 / self.max_hz
+            if (ts - st.last_query_time) < (min_interval - 1e-9):
+                return False
+
+        st.last_query_time = ts
+        return True
+
+    def record_success(self, pid: int, elapsed_s: float, now: float | None = None) -> None:
+        ts = time.monotonic() if now is None else float(now)
+        st = self._state(pid)
+        st.last_query_time = ts
+        st.last_elapsed_s = float(elapsed_s)
+        st.consecutive_timeouts = 0
+        st.tripped_until = 0.0
+
+    def record_timeout(self, pid: int, now: float | None = None) -> None:
+        ts = time.monotonic() if now is None else float(now)
+        st = self._state(pid)
+        st.last_query_time = ts
+        st.consecutive_timeouts += 1
+        if st.consecutive_timeouts >= self.trip_after_timeouts:
+            st.tripped_until = ts + self.cooldown_s
+
+
+@dataclass(slots=True)
+class ResolvedTarget:
+    """Resolved target coordinates and metadata from SceneGraph, Decider, or Vision Grounder."""
+
+    node: SceneNode | None
+    x: int
+    y: int
+    label: str
+    via: str
+    latency_ms: float
+
+
+def _parse_query_hints(query: str) -> tuple[str, int | None, str | None]:
+    cleaned = clean_ui_text(query)
+    ordinal: int | None = None
+    role_hint: str | None = None
+
+    working = cleaned
+    for pattern, idx in _ORDINAL_PATTERNS:
+        if pattern.search(working):
+            ordinal = idx
+            working = pattern.sub(" ", working)
+            break
+
+    for pattern, role in _ROLE_HINT_PATTERNS:
+        if pattern.search(working):
+            role_hint = role
+            working = pattern.sub(" ", working)
+            break
+
+    core = " ".join(working.replace("の", " ").split()).strip()
+    return (core.lower(), ordinal, role_hint)
+
+
+def _score_node(
+    node: SceneNode,
+    full_query_lower: str,
+    core_query_lower: str,
+    role_hint: str | None,
+) -> float:
+    label_l = clean_ui_text(node.label).lower()
+    value_l = clean_ui_text(node.value).lower()
+    help_l = clean_ui_text(node.help_text).lower()
+
+    role_matches = role_hint is not None and (
+        node.role == role_hint or (role_hint == "searchbox" and node.role == "textbox")
+    )
+
+    if not core_query_lower:
+        if role_hint is not None:
+            if not role_matches:
+                return 0.0
+            score = 0.85 if node.role == role_hint else 0.72
+            if node.enabled:
+                score += 0.05
+            return score
+        core_query_lower = full_query_lower
+
+    if role_hint is not None and not role_matches and not label_l:
+        return 0.0
+
+    best_text_score = 0.0
+    for candidate_text, weight in ((label_l, 1.0), (help_l, 0.85), (value_l, 0.75)):
+        if not candidate_text:
+            continue
+        if candidate_text == core_query_lower or candidate_text == full_query_lower:
+            s = 1.0
+        elif candidate_text.startswith(core_query_lower) and core_query_lower:
+            s = 0.90
+        elif core_query_lower and core_query_lower in candidate_text:
+            s = 0.82
+        elif len(candidate_text) >= 2 and candidate_text in full_query_lower:
+            s = 0.74
+        else:
+            q_tokens = set(core_query_lower.split())
+            t_tokens = set(candidate_text.split())
+            overlap = len(q_tokens & t_tokens) / max(1, len(q_tokens)) if q_tokens else 0.0
+            seq = difflib.SequenceMatcher(None, core_query_lower, candidate_text).ratio()
+            s = max(overlap * 0.78, seq * 0.72)
+        best_text_score = max(best_text_score, s * weight)
+
+    if role_matches:
+        best_text_score += 0.15 if node.role == role_hint else 0.08
+    elif role_hint is not None and best_text_score > 0.0:
+        best_text_score -= 0.15
+
+    if node.enabled and best_text_score > 0.0:
+        best_text_score += 0.03
+
+    return max(0.0, best_text_score)
+
+
+class TargetResolver:
+    """3-tier target resolver: SceneGraph exact/fuzzy -> Decision API choice -> Vision grounder."""
+
+    def __init__(
+        self,
+        scene_graph: SceneGraph,
+        decider: Any = None,
+        grounder: Any = None,
+    ) -> None:
+        self.scene_graph = scene_graph
+        self.decider = decider
+        self.grounder = grounder
+
+    @staticmethod
+    def _latency_ms(start_perf: float) -> float:
+        return round((time.perf_counter() - start_perf) * 1000.0, 3)
+
+    async def resolve(
+        self,
+        target_id: str | None = None,
+        query: str | None = None,
+        frame: Frame | None = None,
+    ) -> ResolvedTarget | None:
+        t0 = time.perf_counter()
+
+        # Tier 1a: Exact ID lookup
+        if target_id:
+            node = self.scene_graph.get_node(target_id)
+            if node is not None:
+                cx, cy = node.bbox_px.center
+                return ResolvedTarget(
+                    node=node,
+                    x=cx,
+                    y=cy,
+                    label=node.label,
+                    via="scene_id",
+                    latency_ms=self._latency_ms(t0),
+                )
+            if not query:
+                return None
+
+        clean_query = clean_ui_text(query or "")
+        if not clean_query:
+            return None
+
+        # Tier 1b: Local fuzzy + role + ordinal matching
+        core_q, ordinal, role_hint = _parse_query_hints(clean_query)
+        full_q = clean_query.lower()
+
+        scored: list[tuple[float, SceneNode]] = []
+        for node in self.scene_graph.nodes.values():
+            score = _score_node(node, full_q, core_q, role_hint)
+            if score >= 0.55:
+                scored.append((score, node))
+
+        if scored:
+            if ordinal is not None:
+                # For ordinals ("first button", "2nd item"), order matching candidates by reading order (y, x)
+                ordered = sorted(
+                    (node for _, node in scored),
+                    key=lambda n: (n.bbox_px.y, n.bbox_px.x),
+                )
+                picked: SceneNode | None = None
+                if ordinal == -1:
+                    picked = ordered[-1]
+                elif 0 <= ordinal < len(ordered):
+                    picked = ordered[ordinal]
+                if picked is not None:
+                    cx, cy = picked.bbox_px.center
+                    return ResolvedTarget(
+                        node=picked,
+                        x=cx,
+                        y=cy,
+                        label=picked.label,
+                        via="scene_fuzzy",
+                        latency_ms=self._latency_ms(t0),
+                    )
+            else:
+                scored.sort(key=lambda item: item[0], reverse=True)
+                best_score, best_node = scored[0]
+                if best_score >= 0.65:
+                    cx, cy = best_node.bbox_px.center
+                    return ResolvedTarget(
+                        node=best_node,
+                        x=cx,
+                        y=cy,
+                        label=best_node.label,
+                        via="scene_fuzzy",
+                        latency_ms=self._latency_ms(t0),
+                    )
+
+        # Tier 2: Decider choice over numbered visible nodes
+        if self.decider is not None and self.scene_graph.nodes:
+            candidates = list(self.scene_graph.nodes.values())[:40]
+            options = [
+                f"{idx}: [{node.id}] ({node.role}) {node.label or node.value or '<unlabeled>'}"
+                for idx, node in enumerate(candidates, 1)
+            ]
+            question = DecisionQuestion(
+                name="pick",
+                kind="choice",
+                prompt=f"Select the UI element that best matches query {clean_query!r}.",
+                options=options,
+            )
+            raw_answer = await self.decider.decide([question])
+            answer: DecisionAnswer | None = None
+            if isinstance(raw_answer, DecisionAnswer):
+                answer = raw_answer
+            elif isinstance(raw_answer, (list, tuple)) and raw_answer:
+                first = raw_answer[0]
+                if isinstance(first, DecisionAnswer):
+                    answer = first
+
+            if answer is not None and answer.choice:
+                choice_str = str(answer.choice).strip()
+                chosen: SceneNode | None = None
+                for node in candidates:
+                    if f"[{node.id}]" in choice_str or choice_str == node.id:
+                        chosen = node
+                        break
+                if chosen is None:
+                    for opt, node in zip(options, candidates):
+                        if choice_str == opt:
+                            chosen = node
+                            break
+                if chosen is None:
+                    m_num = re.match(r"^\s*(\d+)(?:\s*:.*)?$", choice_str)
+                    if m_num:
+                        idx = int(m_num.group(1)) - 1
+                        if 0 <= idx < len(candidates):
+                            chosen = candidates[idx]
+                if chosen is not None:
+                    cx, cy = chosen.bbox_px.center
+                    return ResolvedTarget(
+                        node=chosen,
+                        x=cx,
+                        y=cy,
+                        label=chosen.label,
+                        via="decider_choice",
+                        latency_ms=self._latency_ms(t0),
+                    )
+
+        # Tier 3: Vision grounder fallback
+        if self.grounder is not None and frame is not None:
+            coords = await self.grounder.locate(clean_query, frame)
+            if coords is not None:
+                px, py = int(coords[0]), int(coords[1])
+                sw, sh = self.scene_graph.screen_size
+                if sw <= 0 or sh <= 0:
+                    sw, sh = max(1, frame.width), max(1, frame.height)
+                vid = "v_" + hashlib.sha1(f"{clean_query}|{px}|{py}".encode("utf-8")).hexdigest()[:8]
+                bbox = BBoxPx(max(0, px - 12), max(0, py - 12), 24, 24)
+                vnode = SceneNode(
+                    id=vid,
+                    role="button",
+                    label=clean_query,
+                    norm_box=bbox.to_norm1000(sw, sh),
+                    bbox_px=bbox,
+                    risk=classify_node_risk(clean_query, "button"),
+                    source="visual",
+                    window_title=self.scene_graph.window_title,
+                    app_name=self.scene_graph.app_name,
+                )
+                self.scene_graph.merge_visual_nodes([vnode])
+                return ResolvedTarget(
+                    node=vnode,
+                    x=px,
+                    y=py,
+                    label=vnode.label,
+                    via="vision_grounder",
+                    latency_ms=self._latency_ms(t0),
+                )
+
+        return None

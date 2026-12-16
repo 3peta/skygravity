@@ -1,0 +1,1070 @@
+"""SkyGravity runtime orchestrator: perception, 5-tier execution ladder, safety gate, and live events."""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import inspect
+import math
+import time
+import uuid
+from collections import deque
+from typing import Any, Awaitable, Callable, Sequence
+
+from skygravity.config import SkyGravityConfig, load_config
+from skygravity.core.commands import CommandParseError, parse_command_batch
+from skygravity.core.contracts import (
+    MUTATING_VERBS,
+    ActionEnvelope,
+    ActionMode,
+    Command,
+    DecisionAnswer,
+    DecisionQuestion,
+    ExecOutcome,
+    Frame,
+    LiveEvent,
+    OSDriver,
+    Observation,
+    RawAXNode,
+    SceneDelta,
+    SceneNode,
+    SessionState,
+    VerifyVerdict,
+)
+from skygravity.drivers import OverlayHUD, create_os_driver
+from skygravity.perception.capture import FrameRingBuffer, crop_frame, hamming_distance
+from skygravity.perception.resolver import PIDQueryLimiter, TargetResolver
+from skygravity.perception.scene_graph import SceneGraph
+from skygravity.providers.decider import GeminiDecisionClient
+from skygravity.providers.gemini_live import GeminiLiveClient
+from skygravity.providers.grounder import GeminiVisionGrounder
+from skygravity.safety.gate import SafetyGate
+from skygravity.safety.utterance_buffer import UtteranceSpeculativeBuffer
+
+
+class SkyGravityOrchestrator:
+    """Coordinates OS perception, 4-layer safety, 5-tier actuation, verification, and Gemini Live."""
+
+    def __init__(
+        self,
+        config: SkyGravityConfig | None = None,
+        driver: OSDriver | None = None,
+        decider: Any = None,
+        grounder: Any = None,
+        live_client: GeminiLiveClient | None = None,
+        overlay: OverlayHUD | None = None,
+        confirm_responder: Callable[[str, str, str], Awaitable[bool]] | None = None,
+    ) -> None:
+        self.config: SkyGravityConfig = config or load_config()
+        self.driver: OSDriver = driver or create_os_driver()
+        api_key = self.config.gemini_api_key() or ""
+
+        if decider is None:
+            self.decider: Any = GeminiDecisionClient(
+                api_key=api_key,
+                model=self.config.models.decider_model or "gemini-decision-2",
+                base_url=self.config.gemini_base_url,
+            )
+        else:
+            self.decider = decider
+
+        if grounder is None:
+            self.grounder: Any = GeminiVisionGrounder(
+                api_key=api_key,
+                model=self.config.models.grounder_model,
+                base_url=self.config.gemini_base_url,
+            )
+        else:
+            self.grounder = grounder
+
+        self.live_client: GeminiLiveClient | None = live_client
+        self.overlay: OverlayHUD = overlay if overlay is not None else OverlayHUD()
+        self.confirm_responder = confirm_responder
+
+        self.state: str = SessionState.IDLE
+        self.mode: str = self.config.default_mode
+        self.scene_graph: SceneGraph = SceneGraph()
+        self.ring: FrameRingBuffer = FrameRingBuffer(capacity=16)
+        self.pid_limiter: PIDQueryLimiter = PIDQueryLimiter(
+            max_hz=0.0 if getattr(self.driver, "platform_name", "") == "mock" else 4.0
+        )
+        self.resolver: TargetResolver = TargetResolver(
+            self.scene_graph,
+            decider=self.decider,
+            grounder=self.grounder,
+        )
+        self.safety_gate: SafetyGate = SafetyGate(
+            confirm_threshold=self.config.confirm_threshold,
+            require_confirmations=self.config.require_confirmations,
+        )
+        self.utterance_buffer: UtteranceSpeculativeBuffer = UtteranceSpeculativeBuffer(
+            clause_pause_s=self.config.clause_pause_s,
+        )
+        self.delta_history: deque[SceneDelta] = deque(maxlen=64)
+        self.last_canvas_crop: Frame | None = None
+
+        self._last_raw_nodes: list[RawAXNode] = []
+        self._rev_node_snapshots: dict[int, dict[str, tuple[str, str, tuple[int, int]]]] = {}
+        self._rev_order: deque[int] = deque(maxlen=64)
+        self._pending_tool_tasks: dict[str, asyncio.Task[Any]] = {}
+
+        self.metrics: dict[str, Any] = {
+            "observe_count": 0,
+            "observe_latencies_ms": [],
+            "act_count": 0,
+            "act_success_count": 0,
+            "act_denied_count": 0,
+            "act_stale_count": 0,
+            "act_error_count": 0,
+            "local_verify_count": 0,
+            "decider_verify_count": 0,
+            "grounder_fallback_count": 0,
+            "action_latencies_ms": [],
+            "tier_counts": {},
+            "interrupts_triggered": 0,
+            "last_error": "",
+        }
+
+    # --- Interrupts & session lifecycle ---
+
+    def check_interrupts(self) -> str | None:
+        """Poll hardware kill-switch (double-Esc) and physical human takeover."""
+        if self.driver.poll_kill_switch():
+            self.metrics["interrupts_triggered"] += 1
+            self.emergency_stop("double_esc")
+            return "terminated"
+        if self.mode == ActionMode.DRIVE and self.driver.poll_physical_takeover():
+            self.metrics["interrupts_triggered"] += 1
+            self.pause("physical_takeover")
+            return "paused"
+        return None
+
+    def emergency_stop(self, reason: str = "user_stop") -> dict[str, Any]:
+        """Immediately halt automation, clear deferred queue, release held inputs, and clear overlay."""
+        self.state = SessionState.TERMINATED
+        self.utterance_buffer.reset()
+        self.driver.release_all_inputs()
+        self.overlay.pending_confirmation = None
+        self.overlay.clear()
+        for task in list(self._pending_tool_tasks.values()):
+            if not task.done():
+                task.cancel()
+        self._pending_tool_tasks.clear()
+        return {
+            "ok": True,
+            "state": self.state,
+            "mode": self.mode,
+            "reason": reason,
+            "scene_revision": self.scene_graph.rev,
+        }
+
+    def pause(self, reason: str = "user_pause") -> dict[str, Any]:
+        """Pause active execution and release all held synthetic inputs."""
+        self.state = SessionState.PAUSED
+        self.driver.release_all_inputs()
+        return {
+            "ok": True,
+            "state": self.state,
+            "mode": self.mode,
+            "reason": reason,
+            "scene_revision": self.scene_graph.rev,
+        }
+
+    def resume(self) -> dict[str, Any]:
+        """Reset session state from PAUSED or TERMINATED back to IDLE."""
+        if self.state in {SessionState.PAUSED, SessionState.TERMINATED}:
+            self.state = SessionState.IDLE
+        return {
+            "ok": True,
+            "state": self.state,
+            "mode": self.mode,
+            "scene_revision": self.scene_graph.rev,
+        }
+
+    def status_summary(self) -> dict[str, Any]:
+        """Return non-secret runtime status, scene metadata, and latency telemetry."""
+        return {
+            "ok": True,
+            "state": self.state,
+            "mode": self.mode,
+            "platform": getattr(self.driver, "platform_name", "unknown"),
+            "scene_revision": self.scene_graph.rev,
+            "app": self.scene_graph.app_name,
+            "window": self.scene_graph.window_title,
+            "focused_id": self.scene_graph.focused_id,
+            "node_count": len(self.scene_graph.nodes),
+            "metrics": dict(self.metrics),
+            "config": self.config.to_public_dict(),
+        }
+
+    # --- Perception & diffs ---
+
+    def _record_rev_snapshot(self, rev: int) -> None:
+        if rev <= 0:
+            return
+        if rev not in self._rev_node_snapshots:
+            if len(self._rev_order) >= (self._rev_order.maxlen or 64):
+                evicted = self._rev_order.popleft()
+                self._rev_node_snapshots.pop(evicted, None)
+            self._rev_order.append(rev)
+        self._rev_node_snapshots[rev] = {
+            nid: (node.role, node.label, node.bbox_px.center)
+            for nid, node in self.scene_graph.nodes.items()
+        }
+
+    def _is_pid_tripped(self, pid: int, now: float) -> bool:
+        st = self.pid_limiter._states.get(pid)
+        return st is not None and st.tripped_until > now
+
+    async def observe(
+        self,
+        include_frame: bool = False,
+        *,
+        force_ax: bool = False,
+    ) -> tuple[Observation, SceneDelta]:
+        """Capture frame + AX tree (respecting PIDQueryLimiter) and ingest SceneDelta."""
+        t0 = time.perf_counter()
+
+        raw_frame = self.driver.capture_frame(exclude_apps=self.config.exclude_apps)
+        frame, changed_frac, diff_box = self.ring.push(raw_frame)
+
+        active_win = self.driver.get_active_window() or {}
+        screen_size = self.driver.get_screen_size()
+        pid = int(active_win.get("pid", 0) or 0)
+        now_mono = time.monotonic()
+
+        should_query_ax = False
+        if pid == 0 or self.scene_graph.rev == 0:
+            should_query_ax = True
+            self.pid_limiter.allow_query(pid, now=now_mono)
+        elif force_ax:
+            should_query_ax = not self._is_pid_tripped(pid, now_mono)
+        else:
+            should_query_ax = self.pid_limiter.allow_query(pid, now=now_mono)
+
+        if should_query_ax:
+            t_ax0 = time.perf_counter()
+            raw_nodes = self.driver.read_ax_tree(exclude_apps=self.config.exclude_apps)
+            elapsed_ax = time.perf_counter() - t_ax0
+            if pid != 0:
+                if elapsed_ax > self.pid_limiter.timeout_s:
+                    self.pid_limiter.record_timeout(pid)
+                else:
+                    self.pid_limiter.record_success(pid, elapsed_ax)
+            self._last_raw_nodes = list(raw_nodes)
+        else:
+            raw_nodes = self._last_raw_nodes
+
+        canvas_rect = diff_box if (changed_frac > 0.005 and diff_box is not None) else None
+        delta = self.scene_graph.ingest_ax(
+            raw_nodes,
+            screen_size=screen_size,
+            app_name=str(active_win.get("app_name", "") or ""),
+            window_title=str(active_win.get("window_title", "") or ""),
+            now=now_mono,
+            scroll_debounce_s=self.config.scroll_debounce_s,
+            canvas_dirty_rect=canvas_rect,
+        )
+
+        if not delta.is_empty():
+            self.delta_history.append(delta)
+            self._record_rev_snapshot(self.scene_graph.rev)
+        elif self.scene_graph.rev > 0 and self.scene_graph.rev not in self._rev_node_snapshots:
+            self._record_rev_snapshot(self.scene_graph.rev)
+
+        if delta.transition == "canvas_updated" and delta.canvas_dirty_rect is not None:
+            self.last_canvas_crop = crop_frame(frame, delta.canvas_dirty_rect)
+        elif delta.transition in {"app_switched", "modal_opened", "modal_closed", "elements_mutated"}:
+            self.last_canvas_crop = None
+
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        self.metrics["observe_count"] += 1
+        self.metrics["observe_latencies_ms"].append(elapsed_ms)
+        if len(self.metrics["observe_latencies_ms"]) > 128:
+            del self.metrics["observe_latencies_ms"][:-128]
+
+        obs = self.scene_graph.snapshot(
+            frame=frame if include_frame else None,
+            dhash=frame.dhash,
+        )
+        return (obs, delta)
+
+    def diff_since(self, since_rev: int = 0) -> dict[str, Any]:
+        """Aggregate/replay recent SceneDeltas after `since_rev`."""
+        rev_floor = int(since_rev)
+        deltas = [d for d in self.delta_history if d.rev > rev_floor]
+        return {
+            "since_rev": rev_floor,
+            "current_rev": self.scene_graph.rev,
+            "count": len(deltas),
+            "deltas": [d.to_wire_dict() for d in deltas],
+            "app": self.scene_graph.app_name,
+            "window": self.scene_graph.window_title,
+            "focused": self.scene_graph.focused_id,
+        }
+
+    # --- Stale-scene check & confirmation helpers ---
+
+    def _check_stale_scene(self, envelope: ActionEnvelope) -> str | None:
+        if envelope.scene_revision <= 0 or envelope.scene_revision == self.scene_graph.rev:
+            return None
+
+        cmd = envelope.command
+        if cmd.target_id:
+            nid = cmd.target_id[1:] if cmd.target_id.startswith("#") else cmd.target_id
+            cur = self.scene_graph.get_node(nid)
+            if cur is None:
+                return f"stale_scene: target {cmd.target_id} no longer exists at rev {self.scene_graph.rev}"
+            prev_snap = self._rev_node_snapshots.get(envelope.scene_revision, {}).get(nid)
+            if prev_snap is None:
+                return (
+                    f"stale_scene: revision {envelope.scene_revision} mismatch "
+                    f"(current={self.scene_graph.rev}) and no baseline for {cmd.target_id}"
+                )
+            prev_role, prev_label, prev_center = prev_snap
+            if cur.role != prev_role or cur.label != prev_label:
+                return (
+                    f"stale_scene: target {cmd.target_id} identity changed "
+                    f"({prev_role}/{prev_label!r} -> {cur.role}/{cur.label!r})"
+                )
+            cx, cy = cur.bbox_px.center
+            dist = math.hypot(cx - prev_center[0], cy - prev_center[1])
+            if dist > 16.0:
+                return (
+                    f"stale_scene: target {cmd.target_id} moved {dist:.1f}px (>16px) "
+                    f"between rev {envelope.scene_revision} and {self.scene_graph.rev}"
+                )
+            return None
+
+        if envelope.expected_dhash is not None:
+            newest = self.ring.newest()
+            newest_dhash = newest.dhash if newest is not None else 0
+            dist = hamming_distance(envelope.expected_dhash, newest_dhash)
+            if dist <= 10:
+                return None
+            return f"stale_scene: frame dhash distance {dist} > 10"
+
+        return (
+            f"stale_scene: envelope scene_revision={envelope.scene_revision} "
+            f"!= current rev={self.scene_graph.rev}"
+        )
+
+    def _make_confirm_callable(
+        self,
+        command_id: str,
+        summary: str,
+        reason: str,
+    ) -> Callable[[], Awaitable[bool]]:
+        responder = self.confirm_responder
+        assert responder is not None
+        try:
+            sig = inspect.signature(responder)
+            param_count = len(sig.parameters)
+        except (TypeError, ValueError):
+            param_count = 3
+
+        async def _call() -> bool:
+            if param_count == 0:
+                res = responder()  # type: ignore[call-arg]
+            else:
+                res = responder(command_id, summary, reason)
+            if inspect.isawaitable(res):
+                return bool(await res)
+            return bool(res)
+
+        return _call
+
+    # --- Execution & closed-loop verification ---
+
+    async def check_questions(self, questions: Sequence[str]) -> list[DecisionAnswer]:
+        """Batch arbitrary boolean/verification questions into a single gemini-decision-2 call."""
+        qs = [
+            DecisionQuestion(
+                name=f"q_{idx}",
+                kind="yes_no",
+                prompt=str(q),
+            )
+            for idx, q in enumerate(questions)
+            if str(q).strip()
+        ]
+        if not qs:
+            return []
+        newest = self.ring.newest()
+        frames = [newest] if newest is not None else ()
+        context_text = (
+            f"App={self.scene_graph.app_name!r}, Window={self.scene_graph.window_title!r}, "
+            f"Rev={self.scene_graph.rev}, Focused={self.scene_graph.focused_id!r}, "
+            f"Nodes={[n.to_wire_dict() for n in list(self.scene_graph.nodes.values())[:40]]}"
+        )
+        if self.decider is None:
+            return []
+        res = self.decider.decide(qs, frames=frames, context_text=context_text)
+        if inspect.isawaitable(res):
+            res = await res
+        return list(res) if isinstance(res, Sequence) else [res]
+
+    async def _verify_with_decider(
+        self,
+        cmd: Command,
+        expected_effect: str,
+        obs: Observation,
+    ) -> VerifyVerdict:
+        q = DecisionQuestion(
+            name="verify_effect",
+            kind="yes_no",
+            prompt=(
+                f"Did the UI satisfy expected effect {expected_effect!r} after command "
+                f"{(cmd.raw or cmd.verb)!r}? App={obs.app_name!r}, Window={obs.window_title!r}, "
+                f"Focused={obs.focused_id!r}, Rev={obs.scene_revision}."
+            ),
+        )
+        newest = self.ring.newest()
+        frames = [newest] if newest is not None else ()
+        res = self.decider.decide([q], frames=frames)
+        if inspect.isawaitable(res):
+            res = await res
+        ans: DecisionAnswer | None = None
+        if isinstance(res, DecisionAnswer):
+            ans = res
+        elif isinstance(res, Sequence) and res:
+            ans = res[0]
+        if ans is None:
+            return VerifyVerdict(
+                status="uncertain",
+                reason="Decider returned empty verification answer",
+                confidence=0.0,
+                via="decision_api",
+            )
+        confirmed = ans.choice.strip().lower() == "yes" or ans.probability >= 0.5
+        return VerifyVerdict(
+            status="confirmed" if confirmed else "contradicted",
+            reason=ans.reason or f"decider:{ans.choice or ans.probability:.2f}",
+            confidence=ans.probability if confirmed else (1.0 - ans.probability),
+            via="decision_api",
+        )
+
+    def _record_outcome_metrics(self, outcome: ExecOutcome, started_perf: float) -> ExecOutcome:
+        elapsed_ms = round((time.perf_counter() - started_perf) * 1000.0, 3)
+        self.metrics["act_count"] += 1
+        self.metrics["action_latencies_ms"].append(elapsed_ms)
+        if len(self.metrics["action_latencies_ms"]) > 128:
+            del self.metrics["action_latencies_ms"][:-128]
+        if outcome.tier_used:
+            tc = self.metrics["tier_counts"]
+            tc[outcome.tier_used] = tc.get(outcome.tier_used, 0) + 1
+        if outcome.ok:
+            self.metrics["act_success_count"] += 1
+        elif outcome.status == "denied":
+            self.metrics["act_denied_count"] += 1
+        elif outcome.status == "stale_scene":
+            self.metrics["act_stale_count"] += 1
+        else:
+            self.metrics["act_error_count"] += 1
+            if outcome.detail:
+                self.metrics["last_error"] = outcome.detail
+        return outcome
+
+    async def execute_envelope(
+        self,
+        envelope: ActionEnvelope,
+        *,
+        from_mcp: bool = False,
+    ) -> ExecOutcome:
+        """Execute a single ActionEnvelope through stale-lock, resolver, safety gate, 5-tier ladder, and verification."""
+        t0 = time.perf_counter()
+
+        interrupt = self.check_interrupts()
+        if interrupt is not None or self.state in {SessionState.PAUSED, SessionState.TERMINATED}:
+            return self._record_outcome_metrics(
+                ExecOutcome(
+                    ok=False,
+                    command_id=envelope.command_id,
+                    status="paused",
+                    detail=f"Execution blocked: session state is {self.state}",
+                    new_scene_revision=self.scene_graph.rev,
+                ),
+                t0,
+            )
+
+        stale_err = self._check_stale_scene(envelope)
+        if stale_err is not None:
+            return self._record_outcome_metrics(
+                ExecOutcome(
+                    ok=False,
+                    command_id=envelope.command_id,
+                    status="stale_scene",
+                    detail=stale_err,
+                    new_scene_revision=self.scene_graph.rev,
+                ),
+                t0,
+            )
+
+        cmd = dataclasses.replace(envelope.command, meta=dict(envelope.command.meta))
+        target_node: SceneNode | None = None
+        if cmd.target_id or cmd.target_query:
+            res_frame = self.last_canvas_crop or self.ring.newest()
+            resolved = await self.resolver.resolve(
+                target_id=cmd.target_id,
+                query=cmd.target_query,
+                frame=res_frame,
+            )
+            if resolved is None:
+                return self._record_outcome_metrics(
+                    ExecOutcome(
+                        ok=False,
+                        command_id=envelope.command_id,
+                        status="error",
+                        detail=f"Target not found: {cmd.target_id or cmd.target_query}",
+                        new_scene_revision=self.scene_graph.rev,
+                    ),
+                    t0,
+                )
+            target_node = resolved.node
+            cmd.x = resolved.x
+            cmd.y = resolved.y
+            if target_node is not None:
+                cmd.meta["bbox_px"] = target_node.bbox_px
+            if resolved.via == "vision_grounder":
+                self.metrics["grounder_fallback_count"] += 1
+
+        focused_node = (
+            self.scene_graph.get_node(self.scene_graph.focused_id)
+            if self.scene_graph.focused_id
+            else None
+        )
+
+        verdict = await self.safety_gate.evaluate(
+            cmd,
+            target_node=target_node,
+            focused_node=focused_node,
+            decider=self.decider,
+            frame=self.ring.newest(),
+            platform=getattr(self.driver, "platform_name", "unknown"),
+        )
+
+        if verdict.decision == "deny":
+            return self._record_outcome_metrics(
+                ExecOutcome(
+                    ok=False,
+                    command_id=envelope.command_id,
+                    status="denied",
+                    detail=verdict.reason,
+                    new_scene_revision=self.scene_graph.rev,
+                ),
+                t0,
+            )
+
+        if verdict.decision == "confirm":
+            if envelope.mode == ActionMode.DRY_RUN:
+                return self._record_outcome_metrics(
+                    ExecOutcome(
+                        ok=True,
+                        command_id=envelope.command_id,
+                        status="dry_run",
+                        detail=f"would_confirm: {verdict.reason}",
+                        tier_used="dry_run",
+                        new_scene_revision=self.scene_graph.rev,
+                    ),
+                    t0,
+                )
+
+            # Security invariant: MCP arguments can never provide a responder or auto-approve;
+            # only a local human responder bound at host startup may respond.
+            _ = from_mcp
+            responder_fn = (
+                self._make_confirm_callable(
+                    envelope.command_id,
+                    cmd.raw or cmd.verb,
+                    verdict.reason,
+                )
+                if self.confirm_responder is not None
+                else None
+            )
+
+            prev_state = self.state
+            self.state = SessionState.REVIEWING
+            try:
+                confirmed = await self.overlay.request_confirmation(
+                    envelope.command_id,
+                    cmd.raw or cmd.verb,
+                    verdict.reason,
+                    responder=responder_fn,
+                )
+            finally:
+                if self.state == SessionState.REVIEWING:
+                    self.state = prev_state
+
+            if self.state in {SessionState.PAUSED, SessionState.TERMINATED}:
+                return self._record_outcome_metrics(
+                    ExecOutcome(
+                        ok=False,
+                        command_id=envelope.command_id,
+                        status="paused",
+                        detail=f"Interrupted during confirmation ({self.state})",
+                        new_scene_revision=self.scene_graph.rev,
+                    ),
+                    t0,
+                )
+
+            if not confirmed:
+                return self._record_outcome_metrics(
+                    ExecOutcome(
+                        ok=False,
+                        command_id=envelope.command_id,
+                        status="denied",
+                        detail=f"confirmation_denied: {verdict.reason}",
+                        new_scene_revision=self.scene_graph.rev,
+                    ),
+                    t0,
+                )
+
+        # Tier: Overlay / Guide
+        if cmd.is_draw_only():
+            self.overlay.apply_draw_command(
+                cmd,
+                target_box=(target_node.bbox_px if target_node is not None else None),
+            )
+            return self._record_outcome_metrics(
+                ExecOutcome(
+                    ok=True,
+                    command_id=envelope.command_id,
+                    status="ok",
+                    detail=f"overlay:{cmd.verb}",
+                    tier_used="overlay",
+                    new_scene_revision=self.scene_graph.rev,
+                ),
+                t0,
+            )
+
+        if envelope.mode == ActionMode.GUIDE:
+            guide_box = target_node.bbox_px if target_node is not None else None
+            guide_verb = "box" if guide_box is not None else "circle"
+            guide_cmd = Command(
+                verb=guide_verb,
+                x=cmd.x or 0,
+                y=cmd.y or 0,
+                text=cmd.raw or cmd.verb,
+                ttl_ms=cmd.ttl_ms,
+                raw=cmd.raw,
+            )
+            self.overlay.apply_draw_command(guide_cmd, target_box=guide_box)
+            return self._record_outcome_metrics(
+                ExecOutcome(
+                    ok=True,
+                    command_id=envelope.command_id,
+                    status="ok",
+                    detail=f"guided:{cmd.raw or cmd.verb}",
+                    tier_used="overlay",
+                    new_scene_revision=self.scene_graph.rev,
+                ),
+                t0,
+            )
+
+        if envelope.mode == ActionMode.DRY_RUN:
+            return self._record_outcome_metrics(
+                ExecOutcome(
+                    ok=True,
+                    command_id=envelope.command_id,
+                    status="dry_run",
+                    detail=f"dry_run:{cmd.raw or cmd.verb}",
+                    tier_used="dry_run",
+                    new_scene_revision=self.scene_graph.rev,
+                ),
+                t0,
+            )
+
+        if cmd.verb == "say":
+            return self._record_outcome_metrics(
+                ExecOutcome(
+                    ok=True,
+                    command_id=envelope.command_id,
+                    status="ok",
+                    detail=cmd.text or "",
+                    tier_used="overlay",
+                    new_scene_revision=self.scene_graph.rev,
+                ),
+                t0,
+            )
+
+        if cmd.verb == "wait":
+            await asyncio.sleep(max(0, cmd.ttl_ms) / 1000.0)
+            if self.check_interrupts() is not None or self.state in {SessionState.PAUSED, SessionState.TERMINATED}:
+                return self._record_outcome_metrics(
+                    ExecOutcome(
+                        ok=False,
+                        command_id=envelope.command_id,
+                        status="paused",
+                        detail=f"Interrupted during wait ({self.state})",
+                        tier_used="tier2_reflex",
+                        new_scene_revision=self.scene_graph.rev,
+                    ),
+                    t0,
+                )
+            return self._record_outcome_metrics(
+                ExecOutcome(
+                    ok=True,
+                    command_id=envelope.command_id,
+                    status="ok",
+                    detail=f"waited {cmd.ttl_ms}ms",
+                    tier_used="tier2_reflex",
+                    new_scene_revision=self.scene_graph.rev,
+                ),
+                t0,
+            )
+
+        if cmd.verb == "cli_bypass":
+            return self._record_outcome_metrics(
+                ExecOutcome(
+                    ok=True,
+                    command_id=envelope.command_id,
+                    status="ok",
+                    detail=cmd.text or "cli_bypass",
+                    tier_used="tier0_bypass",
+                    new_scene_revision=self.scene_graph.rev,
+                ),
+                t0,
+            )
+
+        # Mutating / UI execution ladder with up to 2 verification attempts
+        max_attempts = 2 if cmd.verb in MUTATING_VERBS else 1
+        last_msg = ""
+        last_tier = ""
+        last_verify: VerifyVerdict | None = None
+
+        prev_state = self.state
+        self.state = SessionState.ACTING
+        try:
+            for attempt in range(max_attempts):
+                if self.check_interrupts() is not None or self.state in {SessionState.PAUSED, SessionState.TERMINATED}:
+                    return self._record_outcome_metrics(
+                        ExecOutcome(
+                            ok=False,
+                            command_id=envelope.command_id,
+                            status="paused",
+                            detail=f"Interrupted during execution ({self.state})",
+                            new_scene_revision=self.scene_graph.rev,
+                        ),
+                        t0,
+                    )
+
+                prev_nodes = dict(self.scene_graph.nodes)
+                prev_focused = self.scene_graph.focused_id
+
+                bg_node = target_node if target_node is not None else focused_node
+                use_background = (
+                    envelope.mode == ActionMode.BACKGROUND
+                    and bg_node is not None
+                    and bg_node.source == "ax"
+                    and cmd.verb != "open_app"
+                )
+                use_drive = (
+                    envelope.mode == ActionMode.DRIVE
+                    or (
+                        target_node is not None
+                        and target_node.source == "visual"
+                        and self.mode == ActionMode.DRIVE
+                    )
+                    or (envelope.mode == ActionMode.BACKGROUND and cmd.verb == "open_app")
+                )
+
+                if use_background:
+                    assert bg_node is not None
+                    ok, msg = self.driver.act_background(bg_node, cmd)
+                    tier_used = "tier1_ax_bg"
+                elif use_drive:
+                    ok, msg = self.driver.act_drive(cmd)
+                    tier_used = "tier3_drive"
+                else:
+                    return self._record_outcome_metrics(
+                        ExecOutcome(
+                            ok=False,
+                            command_id=envelope.command_id,
+                            status="error",
+                            detail=(
+                                "Target cannot be executed in background mode without an AX node "
+                                "(switch to drive mode for visual-only canvas targets)"
+                            ),
+                            new_scene_revision=self.scene_graph.rev,
+                        ),
+                        t0,
+                    )
+
+                last_msg = msg
+                last_tier = tier_used
+                if not ok:
+                    return self._record_outcome_metrics(
+                        ExecOutcome(
+                            ok=False,
+                            command_id=envelope.command_id,
+                            status="error",
+                            detail=msg,
+                            tier_used=tier_used,
+                            new_scene_revision=self.scene_graph.rev,
+                        ),
+                        t0,
+                    )
+
+                post_obs, _ = await self.observe(include_frame=False, force_ax=True)
+                verify = self.scene_graph.verify_effect_locally(prev_nodes, prev_focused, cmd)
+                if verify is not None:
+                    self.metrics["local_verify_count"] += 1
+                elif envelope.expected_effect and self.decider is not None:
+                    self.metrics["decider_verify_count"] += 1
+                    verify = await self._verify_with_decider(cmd, envelope.expected_effect, post_obs)
+
+                last_verify = verify
+                if verify is None or verify.status != "contradicted":
+                    break
+        finally:
+            if self.state == SessionState.ACTING:
+                self.state = prev_state
+
+        return self._record_outcome_metrics(
+            ExecOutcome(
+                ok=True,
+                command_id=envelope.command_id,
+                status="ok",
+                detail=last_msg,
+                tier_used=last_tier,
+                new_scene_revision=self.scene_graph.rev,
+                verification=last_verify,
+            ),
+            t0,
+        )
+
+    async def execute_lines(
+        self,
+        lines: Sequence[str] | str,
+        *,
+        scene_revision: int | None = None,
+        mode: str | None = None,
+        from_mcp: bool = False,
+        expected_effect: str = "",
+    ) -> list[ExecOutcome]:
+        """Parse command lines via `parse_command_batch` and execute sequentially until failure."""
+        try:
+            commands = parse_command_batch(lines)
+        except CommandParseError as exc:
+            return [
+                ExecOutcome(
+                    ok=False,
+                    command_id=f"cmd_{uuid.uuid4().hex[:8]}",
+                    status="error",
+                    detail=f"Command parse error: {exc}",
+                    new_scene_revision=self.scene_graph.rev,
+                )
+            ]
+
+        eff_mode = mode if (mode and mode in ActionMode.ALL) else self.mode
+        running_rev = self.scene_graph.rev if scene_revision is None else int(scene_revision)
+        outcomes: list[ExecOutcome] = []
+
+        for cmd in commands:
+            env = ActionEnvelope(
+                command_id=f"cmd_{uuid.uuid4().hex[:8]}",
+                scene_revision=running_rev,
+                command=cmd,
+                mode=eff_mode,
+                expected_effect=expected_effect,
+            )
+            outcome = await self.execute_envelope(env, from_mcp=from_mcp)
+            outcomes.append(outcome)
+            if not outcome.ok:
+                break
+            if outcome.new_scene_revision is not None:
+                running_rev = outcome.new_scene_revision
+
+        return outcomes
+
+    # --- Gemini Live event integration ---
+
+    async def _send_live_tool_response(
+        self,
+        call_id: str,
+        name: str,
+        result: dict[str, Any],
+        *,
+        silent: bool = False,
+    ) -> None:
+        if call_id and self.live_client is not None and self.live_client.connected:
+            await self.live_client.send_tool_response(
+                call_id=call_id,
+                name=name,
+                result=result,
+                silent=silent,
+            )
+
+    async def handle_live_event(self, ev: LiveEvent) -> list[ExecOutcome]:
+        """Handle a single Gemini Live event with UtteranceSpeculativeBuffer integration."""
+        kind = ev.kind
+
+        if kind == "activity":
+            self.utterance_buffer.on_vad_activity(ev.active)
+            if not ev.active:
+                ready = self.utterance_buffer.flush_ready()
+                if ready:
+                    return await self._run_buffered_commands(ready)
+            return []
+
+        if kind == "transcript_in":
+            keep_going = self.utterance_buffer.on_transcript(ev.text, ev.final)
+            if not keep_going:
+                self.overlay.clear()
+                return []
+            if ev.final:
+                ready = self.utterance_buffer.flush_ready()
+                if ready:
+                    return await self._run_buffered_commands(ready)
+            return []
+
+        if kind == "interrupted":
+            self.utterance_buffer.reset()
+            self.driver.release_all_inputs()
+            return []
+
+        if kind == "turn_complete":
+            if not self.utterance_buffer.deferred_queue:
+                self.utterance_buffer.reset()
+            return []
+
+        if kind == "go_away":
+            if self.live_client is not None:
+                await self.live_client.rotate_session()
+            return []
+
+        if kind == "tool_cancel":
+            self.utterance_buffer.deferred_queue.clear()
+            if ev.call_id and ev.call_id in self._pending_tool_tasks:
+                t = self._pending_tool_tasks.pop(ev.call_id)
+                if not t.done():
+                    t.cancel()
+            return []
+
+        if kind == "tool_call":
+            name = ev.name
+            args = ev.args or {}
+            call_id = ev.call_id
+
+            if name == "act":
+                raw_lines = args.get("lines") or []
+                if isinstance(raw_lines, str):
+                    raw_lines = raw_lines.splitlines()
+                try:
+                    cmds = parse_command_batch(raw_lines)
+                except CommandParseError as exc:
+                    err = ExecOutcome(
+                        ok=False,
+                        command_id=call_id or f"live_{uuid.uuid4().hex[:8]}",
+                        status="error",
+                        detail=f"Command parse error: {exc}",
+                        new_scene_revision=self.scene_graph.rev,
+                    )
+                    await self._send_live_tool_response(
+                        call_id,
+                        name,
+                        {"ok": False, "error": err.detail},
+                    )
+                    return [err]
+
+                immediate, deferred = self.utterance_buffer.partition_commands(cmds)
+                outcomes = await self._run_buffered_commands(immediate)
+                await self._send_live_tool_response(
+                    call_id,
+                    name,
+                    {
+                        "ok": all(o.ok for o in outcomes),
+                        "executed": [dataclasses.asdict(o) for o in outcomes],
+                        "deferred_count": len(deferred),
+                        "aborted": self.utterance_buffer.aborted,
+                    },
+                    silent=bool(deferred and not outcomes),
+                )
+                return outcomes
+
+            if name == "draw":
+                raw_lines = args.get("lines") or []
+                outcomes = await self.execute_lines(raw_lines, mode=ActionMode.GUIDE)
+                await self._send_live_tool_response(
+                    call_id,
+                    name,
+                    {"ok": all(o.ok for o in outcomes), "count": len(outcomes)},
+                    silent=True,
+                )
+                return outcomes
+
+            if name == "find":
+                query = str(args.get("query", "") or "")
+                resolved = await self.resolver.resolve(
+                    query=query,
+                    frame=self.last_canvas_crop or self.ring.newest(),
+                )
+                await self._send_live_tool_response(
+                    call_id,
+                    name,
+                    {
+                        "found": resolved is not None,
+                        "x": resolved.x if resolved else None,
+                        "y": resolved.y if resolved else None,
+                        "node_id": resolved.node.id if (resolved and resolved.node) else None,
+                        "via": resolved.via if resolved else None,
+                    },
+                )
+                return []
+
+            if name == "check":
+                q = str(args.get("question", "") or "")
+                answers = await self.check_questions([q] if q else [])
+                ans = answers[0] if answers else None
+                await self._send_live_tool_response(
+                    call_id,
+                    name,
+                    {
+                        "choice": ans.choice if ans else "",
+                        "probability": ans.probability if ans else 0.0,
+                        "reason": ans.reason if ans else "",
+                    },
+                )
+                return []
+
+            if name == "say":
+                txt = str(args.get("text", "") or "")
+                outcome = ExecOutcome(
+                    ok=True,
+                    command_id=call_id or f"say_{uuid.uuid4().hex[:8]}",
+                    status="ok",
+                    detail=txt,
+                    tier_used="overlay",
+                    new_scene_revision=self.scene_graph.rev,
+                )
+                await self._send_live_tool_response(call_id, name, {"ok": True}, silent=True)
+                return [outcome]
+
+            if name == "delegate":
+                task_desc = str(args.get("task", "") or "")
+                outcome = ExecOutcome(
+                    ok=True,
+                    command_id=call_id or f"del_{uuid.uuid4().hex[:8]}",
+                    status="ok",
+                    detail=f"delegated:{task_desc}",
+                    tier_used="tier0_bypass",
+                    new_scene_revision=self.scene_graph.rev,
+                )
+                await self._send_live_tool_response(call_id, name, {"accepted": True})
+                return [outcome]
+
+        return []
+
+    async def _run_buffered_commands(self, cmds: Sequence[Command]) -> list[ExecOutcome]:
+        outcomes: list[ExecOutcome] = []
+        for cmd in cmds:
+            env = ActionEnvelope(
+                command_id=f"live_{uuid.uuid4().hex[:8]}",
+                scene_revision=self.scene_graph.rev,
+                command=cmd,
+                mode=self.mode,
+            )
+            outcome = await self.execute_envelope(env)
+            outcomes.append(outcome)
+            if not outcome.ok:
+                break
+        return outcomes

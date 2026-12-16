@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "skygravity": {
+      "command": "skygravity",
+      "args": ["mcp"]
+    }
+  }
+}
