@@ -4,14 +4,88 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import io
 import json
+import os
 import sys
+import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
+
+from PIL import Image
 
 from skygravity import __version__
 from skygravity.core.contracts import ActionMode, BBoxPx
 from skygravity.runtime.orchestrator import SkyGravityOrchestrator
+
+_ALLOWED_CAPTURE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png"})
+_SENSITIVE_PATH_SEGMENTS = frozenset(
+    {
+        "..",
+        ".ssh",
+        ".gnupg",
+        ".aws",
+        ".kube",
+        ".git",
+        ".config",
+        ".agents",
+        ".bashrc",
+        ".zshrc",
+        ".profile",
+        ".bash_profile",
+    }
+)
+
+
+def validate_save_image_path(raw_path: str, env: Mapping[str, str] | None = None) -> Path:
+    """Validate and confine `save_image_path` to safe capture directories and image extensions."""
+    cleaned = str(raw_path or "").strip()
+    if not cleaned or "\x00" in cleaned:
+        raise ValueError("save_image_path must be a non-empty valid path")
+
+    raw_parts = Path(cleaned).parts
+    if any(part in _SENSITIVE_PATH_SEGMENTS for part in raw_parts):
+        raise ValueError(f"save_image_path contains forbidden path segment: {cleaned!r}")
+
+    out_path = Path(cleaned).expanduser()
+    if any(part in _SENSITIVE_PATH_SEGMENTS for part in out_path.parts):
+        raise ValueError(f"save_image_path contains forbidden path segment: {cleaned!r}")
+
+    if out_path.suffix.lower() not in _ALLOWED_CAPTURE_EXTENSIONS:
+        raise ValueError("save_image_path must use .jpg, .jpeg, or .png extension")
+
+    if out_path.is_symlink():
+        raise ValueError("save_image_path must not be a symlink")
+    if out_path.exists() and out_path.is_dir():
+        raise ValueError("save_image_path must not be a directory")
+
+    resolved_parent = out_path.parent.resolve()
+    if any(part in _SENSITIVE_PATH_SEGMENTS for part in (*resolved_parent.parts, out_path.name)):
+        raise ValueError(f"save_image_path resolves to a forbidden path segment: {resolved_parent}")
+
+    safe_roots: list[Path] = [
+        Path(tempfile.gettempdir()).resolve(),
+        (Path.home() / ".cache" / "skygravity").resolve(),
+        (Path.home() / ".skygravity").resolve(),
+    ]
+    tmp_root = Path("/tmp")
+    if tmp_root.exists():
+        safe_roots.append(tmp_root.resolve())
+
+    environ = os.environ if env is None else env
+    custom_dir = str(environ.get("SKYGRAVITY_CAPTURE_DIR") or "").strip()
+    if custom_dir:
+        safe_roots.append(Path(custom_dir).expanduser().resolve())
+
+    cwd_resolved = Path.cwd().resolve()
+    home_resolved = Path.home().resolve()
+    if cwd_resolved != home_resolved:
+        safe_roots.append(cwd_resolved)
+
+    if not any(resolved_parent == root or resolved_parent.is_relative_to(root) for root in safe_roots):
+        raise ValueError(f"save_image_path parent {resolved_parent} is outside allowed capture directories")
+
+    return out_path
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 
@@ -207,7 +281,16 @@ class SkyGravityMCPServer:
             include_image = bool(args.get("include_image", False))
             inline_image_b64 = bool(args.get("inline_image_b64", False))
             node_id_arg = str(args["node_id"]).strip() if args.get("node_id") else None
-            save_path_arg = str(args["save_image_path"]).strip() if args.get("save_image_path") else None
+            raw_save_arg = args.get("save_image_path")
+            validated_save_path: Path | None = None
+            if raw_save_arg is not None:
+                try:
+                    validated_save_path = validate_save_image_path(str(raw_save_arg))
+                except ValueError as exc:
+                    return self._tool_result(
+                        {"ok": False, "status": "denied", "error": str(exc)},
+                        is_error=True,
+                    )
             parsed_region: BBoxPx | None = None
             raw_region = args.get("region")
             if isinstance(raw_region, (list, tuple)) and len(raw_region) == 4:
@@ -218,7 +301,7 @@ class SkyGravityMCPServer:
                 except (TypeError, ValueError):
                     parsed_region = None
 
-            need_frame = include_image or inline_image_b64 or bool(save_path_arg)
+            need_frame = include_image or inline_image_b64 or (validated_save_path is not None)
             obs, delta = await self.orchestrator.observe(
                 include_frame=need_frame,
                 region=parsed_region,
@@ -246,11 +329,16 @@ class SkyGravityMCPServer:
                 if obs.frame.crop_box is not None:
                     cb = obs.frame.crop_box
                     img_meta["crop_box"] = [cb.x, cb.y, cb.w, cb.h]
-                if save_path_arg:
-                    out_path = Path(save_path_arg).expanduser()
-                    out_path.parent.mkdir(parents=True, exist_ok=True)
-                    out_path.write_bytes(obs.frame.jpeg_bytes)
-                    img_meta["saved_path"] = str(out_path)
+                if validated_save_path is not None:
+                    validated_save_path.parent.mkdir(parents=True, exist_ok=True)
+                    if validated_save_path.suffix.lower() == ".png":
+                        with Image.open(io.BytesIO(obs.frame.jpeg_bytes)) as im:
+                            png_buf = io.BytesIO()
+                            im.save(png_buf, format="PNG")
+                            validated_save_path.write_bytes(png_buf.getvalue())
+                    else:
+                        validated_save_path.write_bytes(obs.frame.jpeg_bytes)
+                    img_meta["saved_path"] = str(validated_save_path)
                 b64_img: str | None = None
                 if inline_image_b64:
                     b64_img = obs.frame.b64()

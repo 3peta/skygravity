@@ -8,7 +8,9 @@ import json
 import os
 import secrets
 import socket
+import ssl
 import struct
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -101,6 +103,7 @@ _DOM_EXTRACT_JS = r"""
   ].join(',');
 
   const seen = new Set();
+  const usedRefs = new Set();
   const els = document.querySelectorAll(selector);
   const nodes = [];
   const active = document.activeElement;
@@ -147,10 +150,12 @@ _DOM_EXTRACT_JS = r"""
     if (!label && !val && !editable && rawRole !== 'canvas') continue;
 
     let ref = el.getAttribute('data-sky-ref');
-    if (!ref) {
-      ref = 'sky_' + nodes.length + '_' + tag;
+    if (!ref || usedRefs.has(ref)) {
+      window.__skyRefSeq = (window.__skyRefSeq || 0) + 1;
+      ref = 'sky_' + window.__skyRefSeq + '_' + tag;
       try { el.setAttribute('data-sky-ref', ref); } catch (_) {}
     }
+    usedRefs.add(ref);
 
     const dialogEl = el.closest('[role="dialog"], dialog');
     const dialogCtx = dialogEl ? (dialogEl.getAttribute('aria-label') || 'dialog').slice(0, 80) : '';
@@ -219,135 +224,218 @@ def _default_http_get_json(url: str, timeout: float = 0.25) -> Any:
         return json.loads(resp.read().decode("utf-8", errors="replace"))
 
 
+class _CDPWebSocketConnection:
+    """Thread-safe synchronous RFC 6455 loopback WebSocket client for CDP Runtime.evaluate."""
+
+    def __init__(self, ws_url: str, timeout: float = 1.0) -> None:
+        parsed = urllib.parse.urlparse(ws_url)
+        if parsed.scheme not in {"ws", "wss"}:
+            raise ValueError(f"Unsupported CDP WebSocket scheme: {parsed.scheme!r}")
+        host = parsed.hostname or "127.0.0.1"
+        if host.lower() not in _LOOPBACK_HOSTS:
+            raise ValueError(f"Refusing non-loopback CDP WebSocket host: {host!r}")
+        self.ws_url = ws_url
+        self._host = host
+        self._port = parsed.port or (443 if parsed.scheme == "wss" else 80)
+        self._use_tls = parsed.scheme == "wss"
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        self._path = path
+        self._timeout = max(0.1, float(timeout))
+        self._lock = threading.Lock()
+        self._sock: socket.socket | None = None
+        self._rx = bytearray()
+        self._req_id = 0
+
+    def __del__(self) -> None:
+        sock = getattr(self, "_sock", None)
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+            self._sock = None
+
+    def _close_locked(self) -> None:
+        sock = self._sock
+        self._sock = None
+        self._rx.clear()
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_locked()
+
+    def _connect_locked(self, timeout: float) -> None:
+        self._close_locked()
+        ws_key = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
+        expected_accept = base64.b64encode(
+            hashlib.sha1((ws_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
+        ).decode("ascii")
+
+        raw_sock = socket.create_connection((self._host, self._port), timeout=timeout)
+        sock: socket.socket = raw_sock
+        try:
+            if self._use_tls:
+                ctx = ssl.create_default_context()
+                sock = ctx.wrap_socket(raw_sock, server_hostname=self._host)
+            sock.settimeout(timeout)
+            host_header = f"[{self._host}]:{self._port}" if ":" in self._host else f"{self._host}:{self._port}"
+            handshake = (
+                f"GET {self._path} HTTP/1.1\r\n"
+                f"Host: {host_header}\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {ws_key}\r\n"
+                "Sec-WebSocket-Version: 13\r\n\r\n"
+            )
+            sock.sendall(handshake.encode("ascii"))
+
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    raise ConnectionError("CDP WebSocket closed during handshake")
+                buf += chunk
+            header_bytes, leftover = buf.split(b"\r\n\r\n", 1)
+            header_text = header_bytes.decode("latin1")
+            if "101" not in header_text.splitlines()[0] or expected_accept not in header_text:
+                raise ConnectionError("CDP WebSocket handshake rejected")
+            self._sock = sock
+            self._rx = bytearray(leftover)
+        except Exception:
+            try:
+                sock.close()
+            except Exception:
+                pass
+            if sock is not raw_sock:
+                try:
+                    raw_sock.close()
+                except Exception:
+                    pass
+            raise
+
+    def _send_frame_locked(self, opcode: int, payload: bytes) -> None:
+        if self._sock is None:
+            raise ConnectionError("CDP WebSocket is not connected")
+        mask = secrets.token_bytes(4)
+        n = len(payload)
+        header = bytearray([0x80 | (opcode & 0x0F)])
+        if n < 126:
+            header.append(0x80 | n)
+        elif n < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", n))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", n))
+        header.extend(mask)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        self._sock.sendall(bytes(header) + masked)
+
+    def _send_text_locked(self, text: str) -> None:
+        self._send_frame_locked(0x1, text.encode("utf-8"))
+
+    def _send_pong_locked(self, data: bytes) -> None:
+        self._send_frame_locked(0xA, data)
+
+    def _recv_exact_locked(self, count: int) -> bytes:
+        if self._sock is None:
+            raise ConnectionError("CDP WebSocket is not connected")
+        while len(self._rx) < count:
+            chunk = self._sock.recv(max(4096, count - len(self._rx)))
+            if not chunk:
+                raise ConnectionError("CDP WebSocket closed prematurely")
+            self._rx.extend(chunk)
+        out = bytes(self._rx[:count])
+        del self._rx[:count]
+        return out
+
+    def _recv_message_locked(self) -> str:
+        chunks: list[bytes] = []
+        while True:
+            b0, b1 = self._recv_exact_locked(2)
+            fin = bool(b0 & 0x80)
+            opcode = b0 & 0x0F
+            masked = bool(b1 & 0x80)
+            length = b1 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", self._recv_exact_locked(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._recv_exact_locked(8))[0]
+            mask_key = self._recv_exact_locked(4) if masked else b""
+            data = self._recv_exact_locked(length) if length else b""
+            if masked:
+                data = bytes(b ^ mask_key[i % 4] for i, b in enumerate(data))
+            if opcode == 0x8:  # close
+                raise ConnectionError("CDP WebSocket closed by remote")
+            if opcode == 0x9:  # ping -> pong
+                self._send_pong_locked(data)
+                continue
+            if opcode == 0xA:  # pong
+                continue
+            if opcode in (0x1, 0x0):
+                chunks.append(data)
+                if fin:
+                    return b"".join(chunks).decode("utf-8", errors="replace")
+
+    def evaluate(self, expression: str, timeout: float | None = None) -> Any:
+        t = max(0.1, float(self._timeout if timeout is None else timeout))
+        with self._lock:
+            try:
+                if self._sock is None:
+                    self._connect_locked(t)
+                else:
+                    self._sock.settimeout(t)
+
+                self._req_id += 1
+                req_id = self._req_id
+                self._send_text_locked(
+                    json.dumps(
+                        {
+                            "id": req_id,
+                            "method": "Runtime.evaluate",
+                            "params": {
+                                "expression": expression,
+                                "returnByValue": True,
+                                "awaitPromise": False,
+                            },
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+
+                deadline = time.monotonic() + t
+                while time.monotonic() < deadline:
+                    raw_msg = self._recv_message_locked()
+                    parsed_msg = json.loads(raw_msg)
+                    if parsed_msg.get("id") != req_id:
+                        continue
+                    if "error" in parsed_msg:
+                        raise RuntimeError(str(parsed_msg["error"]))
+                    result_obj = parsed_msg.get("result") or {}
+                    if "exceptionDetails" in result_obj:
+                        raise RuntimeError(str(result_obj["exceptionDetails"]))
+                    inner = result_obj.get("result") or {}
+                    return inner.get("value")
+                raise TimeoutError("Timed out waiting for CDP Runtime.evaluate response")
+            except (ConnectionError, OSError, TimeoutError):
+                self._close_locked()
+                raise
+
+
 def _sync_cdp_ws_eval(ws_url: str, expression: str, timeout: float = 1.0) -> Any:
     """Minimal synchronous RFC 6455 loopback WebSocket client for one CDP Runtime.evaluate call."""
-    parsed = urllib.parse.urlparse(ws_url)
-    host = parsed.hostname or "127.0.0.1"
-    if host.lower() not in _LOOPBACK_HOSTS:
-        raise ValueError(f"Refusing non-loopback CDP WebSocket host: {host!r}")
-    port = parsed.port or (443 if parsed.scheme == "wss" else 80)
-    path = parsed.path or "/"
-    if parsed.query:
-        path = f"{path}?{parsed.query}"
-
-    ws_key = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
-    expected_accept = base64.b64encode(
-        hashlib.sha1((ws_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
-    ).decode("ascii")
-
-    sock = socket.create_connection((host, port), timeout=max(0.1, float(timeout)))
+    conn = _CDPWebSocketConnection(ws_url, timeout=timeout)
     try:
-        sock.settimeout(max(0.1, float(timeout)))
-        handshake = (
-            f"GET {path} HTTP/1.1\r\n"
-            f"Host: {host}:{port}\r\n"
-            "Upgrade: websocket\r\n"
-            "Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {ws_key}\r\n"
-            "Sec-WebSocket-Version: 13\r\n\r\n"
-        )
-        sock.sendall(handshake.encode("ascii"))
-
-        buf = b""
-        while b"\r\n\r\n" not in buf:
-            chunk = sock.recv(4096)
-            if not chunk:
-                raise ConnectionError("CDP WebSocket closed during handshake")
-            buf += chunk
-        header_bytes, leftover = buf.split(b"\r\n\r\n", 1)
-        header_text = header_bytes.decode("latin1")
-        if "101" not in header_text.splitlines()[0] or expected_accept not in header_text:
-            raise ConnectionError("CDP WebSocket handshake rejected")
-
-        def send_text(text: str) -> None:
-            payload = text.encode("utf-8")
-            mask = secrets.token_bytes(4)
-            n = len(payload)
-            header = bytearray([0x81])
-            if n < 126:
-                header.append(0x80 | n)
-            elif n < 65536:
-                header.append(0x80 | 126)
-                header.extend(struct.pack("!H", n))
-            else:
-                header.append(0x80 | 127)
-                header.extend(struct.pack("!Q", n))
-            header.extend(mask)
-            masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
-            sock.sendall(bytes(header) + masked)
-
-        rx = bytearray(leftover)
-
-        def recv_exact(count: int) -> bytes:
-            while len(rx) < count:
-                chunk = sock.recv(max(4096, count - len(rx)))
-                if not chunk:
-                    raise ConnectionError("CDP WebSocket closed prematurely")
-                rx.extend(chunk)
-            out = bytes(rx[:count])
-            del rx[:count]
-            return out
-
-        def recv_message() -> str:
-            chunks: list[bytes] = []
-            while True:
-                b0, b1 = recv_exact(2)
-                fin = bool(b0 & 0x80)
-                opcode = b0 & 0x0F
-                masked = bool(b1 & 0x80)
-                length = b1 & 0x7F
-                if length == 126:
-                    length = struct.unpack("!H", recv_exact(2))[0]
-                elif length == 127:
-                    length = struct.unpack("!Q", recv_exact(8))[0]
-                mask_key = recv_exact(4) if masked else b""
-                data = recv_exact(length) if length else b""
-                if masked:
-                    data = bytes(b ^ mask_key[i % 4] for i, b in enumerate(data))
-                if opcode == 0x8:  # close
-                    raise ConnectionError("CDP WebSocket closed by remote")
-                if opcode == 0x9:  # ping -> pong
-                    continue
-                if opcode in (0x1, 0x0):
-                    chunks.append(data)
-                    if fin:
-                        return b"".join(chunks).decode("utf-8", errors="replace")
-
-        req_id = 1
-        send_text(
-            json.dumps(
-                {
-                    "id": req_id,
-                    "method": "Runtime.evaluate",
-                    "params": {
-                        "expression": expression,
-                        "returnByValue": True,
-                        "awaitPromise": False,
-                    },
-                },
-                ensure_ascii=False,
-            )
-        )
-
-        deadline = time.monotonic() + max(0.1, float(timeout))
-        while time.monotonic() < deadline:
-            raw_msg = recv_message()
-            parsed_msg = json.loads(raw_msg)
-            if parsed_msg.get("id") != req_id:
-                continue
-            if "error" in parsed_msg:
-                raise RuntimeError(str(parsed_msg["error"]))
-            result_obj = parsed_msg.get("result") or {}
-            if "exceptionDetails" in result_obj:
-                raise RuntimeError(str(result_obj["exceptionDetails"]))
-            inner = result_obj.get("result") or {}
-            return inner.get("value")
-        raise TimeoutError("Timed out waiting for CDP Runtime.evaluate response")
+        return conn.evaluate(expression, timeout=timeout)
     finally:
-        try:
-            sock.close()
-        except Exception:
-            pass
+        conn.close()
 
 
 class CDPBrowserBridge:
@@ -360,6 +448,7 @@ class CDPBrowserBridge:
         env: Mapping[str, str] | None = None,
         timeout_s: float = 0.35,
         backoff_s: float = 3.0,
+        target_cache_ttl_s: float = 1.0,
         http_get_json: Callable[[str, float], Any] | None = None,
         ws_eval: Callable[[str, str, float], Any] | None = None,
     ) -> None:
@@ -372,15 +461,55 @@ class CDPBrowserBridge:
             self.endpoint_url = cleaned.rstrip("/")
         self.timeout_s = max(0.05, float(timeout_s))
         self.backoff_s = max(0.0, float(backoff_s))
+        self.target_cache_ttl_s = max(0.0, float(target_cache_ttl_s))
         self._http_get_json = http_get_json or _default_http_get_json
+        self._custom_ws_eval = ws_eval is not None
         self._ws_eval = ws_eval or _sync_cdp_ws_eval
+        self._ws_lock = threading.Lock()
+        self._ws_conn: _CDPWebSocketConnection | None = None
+        self._ws_conn_url: str = ""
         self._unavailable_until: float = 0.0
+        self._cached_pages: list[dict[str, Any]] = []
+        self._cached_detail: str = ""
+        self._cached_at: float | None = None
         self.last_ws_url: str = ""
         self.last_error: str = ""
 
     @property
     def enabled(self) -> bool:
         return bool(self.endpoint_url) and _is_loopback_url(self.endpoint_url)
+
+    def close(self) -> None:
+        """Close any open persistent loopback CDP WebSocket connection."""
+        with self._ws_lock:
+            if self._ws_conn is not None:
+                try:
+                    self._ws_conn.close()
+                finally:
+                    self._ws_conn = None
+                    self._ws_conn_url = ""
+
+    def _eval_js(self, ws_url: str, expression: str, timeout: float) -> Any:
+        if self._custom_ws_eval or self._ws_eval is not _sync_cdp_ws_eval:
+            return self._ws_eval(ws_url, expression, timeout)
+        with self._ws_lock:
+            for attempt in range(2):
+                if self._ws_conn is None or self._ws_conn_url != ws_url:
+                    if self._ws_conn is not None:
+                        self._ws_conn.close()
+                    self._ws_conn = _CDPWebSocketConnection(ws_url, timeout=timeout)
+                    self._ws_conn_url = ws_url
+                conn = self._ws_conn
+                try:
+                    return conn.evaluate(expression, timeout=timeout)
+                except (ConnectionError, OSError, TimeoutError):
+                    conn.close()
+                    if self._ws_conn is conn:
+                        self._ws_conn = None
+                        self._ws_conn_url = ""
+                    if attempt == 1:
+                        raise
+        raise ConnectionError("CDP WebSocket evaluation failed")
 
     def probe(self, *, force: bool = False) -> tuple[bool, str, list[dict[str, Any]]]:
         """Check whether a local CDP endpoint is reachable and return available page targets."""
@@ -389,11 +518,20 @@ class CDPBrowserBridge:
         now = time.monotonic()
         if not force and now < self._unavailable_until:
             return (False, self.last_error or "CDP endpoint in backoff", [])
+        if (
+            not force
+            and self._cached_at is not None
+            and self.target_cache_ttl_s > 0.0
+            and (now - self._cached_at) < self.target_cache_ttl_s
+        ):
+            return (True, self._cached_detail, [dict(p) for p in self._cached_pages])
         try:
             targets = self._http_get_json(f"{self.endpoint_url}/json/list", self.timeout_s)
             if not isinstance(targets, list):
                 self.last_error = "CDP /json/list returned non-list payload"
                 self._unavailable_until = now + self.backoff_s
+                self._cached_at = None
+                self._cached_pages = []
                 return (False, self.last_error, [])
             pages = [
                 t
@@ -404,10 +542,16 @@ class CDPBrowserBridge:
             ]
             self.last_error = ""
             self._unavailable_until = 0.0
-            return (True, f"CDP reachable at {self.endpoint_url} ({len(pages)} page targets)", pages)
+            detail = f"CDP reachable at {self.endpoint_url} ({len(pages)} page targets)"
+            self._cached_pages = [dict(p) for p in pages]
+            self._cached_detail = detail
+            self._cached_at = now
+            return (True, detail, pages)
         except Exception as exc:
             self.last_error = f"{type(exc).__name__}: {exc}"
             self._unavailable_until = now + self.backoff_s
+            self._cached_at = None
+            self._cached_pages = []
             return (False, f"CDP unreachable at {self.endpoint_url} ({self.last_error})", [])
 
     @staticmethod
@@ -459,7 +603,7 @@ class CDPBrowserBridge:
 
         expr = _DOM_EXTRACT_JS.replace("__MAX_NODES__", str(max(1, int(max_nodes))))
         try:
-            data = self._ws_eval(ws_url, expr, max(0.8, self.timeout_s * 3.0))
+            data = self._eval_js(ws_url, expr, max(0.8, self.timeout_s * 3.0))
         except Exception as exc:
             self.last_error = f"{type(exc).__name__}: {exc}"
             return []
@@ -543,7 +687,7 @@ class CDPBrowserBridge:
             dy_px = -int(command.dy) * 120
             expr = f"(() => {{ window.scrollBy({{left: {dx_px}, top: {dy_px}, behavior: 'instant'}}); return {{ok: true, detail: 'cdp_scroll'}}; }})()"
             try:
-                res = self._ws_eval(handle.ws_url, expr, max(0.8, self.timeout_s * 3.0))
+                res = self._eval_js(handle.ws_url, expr, max(0.8, self.timeout_s * 3.0))
                 if isinstance(res, dict) and res.get("ok"):
                     return (True, f"cdp scroll ({dx_px}, {dy_px})")
                 return (False, f"cdp scroll failed: {res}")
@@ -557,13 +701,15 @@ class CDPBrowserBridge:
         aid_js = json.dumps(handle.automation_id)
         verb_js = json.dumps(verb)
         text_js = json.dumps(command.text or "")
+        css_esc_js = r"""const cssEsc = (s) => (typeof CSS !== 'undefined' && CSS.escape) ? CSS.escape(s) : String(s).replace(/([!"#$%&'()*+,./:;<=>?@[\\\]^`{|}~])/g, '\\$1');"""
 
         expr = f"""
 (() => {{
   const ref = {ref_js};
   const aid = {aid_js};
-  let el = ref ? document.querySelector('[data-sky-ref="' + ref.replace(/"/g, '\\\\"') + '"]') : null;
-  if (!el && aid) el = document.getElementById(aid) || document.querySelector('[data-testid="' + aid.replace(/"/g, '\\\\"') + '"]');
+  {css_esc_js}
+  let el = ref ? document.querySelector('[data-sky-ref="' + cssEsc(ref) + '"]') : null;
+  if (!el && aid) el = document.getElementById(aid) || document.querySelector('[data-testid="' + cssEsc(aid) + '"]');
   if (!el) return {{ok: false, detail: 'cdp_element_not_found'}};
   const verb = {verb_js};
   if (verb === 'focus') {{
@@ -597,7 +743,7 @@ class CDPBrowserBridge:
 }})()
 """
         try:
-            res = self._ws_eval(handle.ws_url, expr, max(0.8, self.timeout_s * 3.0))
+            res = self._eval_js(handle.ws_url, expr, max(0.8, self.timeout_s * 3.0))
             if isinstance(res, dict):
                 return (bool(res.get("ok")), str(res.get("detail") or ""))
             return (False, f"cdp returned unexpected payload: {res!r}")

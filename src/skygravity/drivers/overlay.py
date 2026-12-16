@@ -225,6 +225,124 @@ class Gtk4LayerShellOverlayBackend:  # pragma: no cover - requires live Wayland 
             pass
 
 
+_APPKIT_OVERLAY_VIEW_CLASS: Any = None
+_APPKIT_OVERLAY_VIEW_KEY: tuple[int, int] | None = None
+
+
+def _appkit_color(AppKit: Any, r: float, g: float, b: float, a: float) -> Any:
+    ns_color = AppKit.NSColor
+    fn = getattr(ns_color, "colorWithCalibratedRed_green_blue_alpha_", None)
+    if fn is not None:
+        return fn(r, g, b, a)
+    return ns_color.colorWithRed_green_blue_alpha_(r, g, b, a)
+
+
+def _appkit_text_attrs(AppKit: Any, color: Any, size: float = 14.0) -> dict[Any, Any]:
+    fg_key = getattr(AppKit, "NSForegroundColorAttributeName", "NSColor")
+    attrs: dict[Any, Any] = {fg_key: color}
+    ns_font = getattr(AppKit, "NSFont", None)
+    if ns_font is not None and hasattr(ns_font, "boldSystemFontOfSize_"):
+        font_key = getattr(AppKit, "NSFontAttributeName", "NSFont")
+        attrs[font_key] = ns_font.boldSystemFontOfSize_(size)
+    return attrs
+
+
+def _get_appkit_overlay_view_class(AppKit: Any) -> Any:
+    """Return a cached NSView subclass so PyObjC never registers duplicate ObjC class names."""
+    global _APPKIT_OVERLAY_VIEW_CLASS, _APPKIT_OVERLAY_VIEW_KEY
+    key = (id(AppKit), id(AppKit.NSView))
+    if _APPKIT_OVERLAY_VIEW_CLASS is not None and _APPKIT_OVERLAY_VIEW_KEY == key:
+        return _APPKIT_OVERLAY_VIEW_CLASS
+
+    class SkyGravityOverlayNSView(AppKit.NSView):  # type: ignore[misc]
+        def isFlipped(self) -> bool:
+            return True
+
+        def drawRect_(self, dirty_rect: Any) -> None:
+            AppKit.NSColor.clearColor().set()
+            AppKit.NSRectFill(dirty_rect)
+
+            for ann in getattr(self, "_sky_annotations", ()) or ():
+                if ann.kind == "circle":
+                    r = max(4, ann.radius)
+                    path = AppKit.NSBezierPath.bezierPathWithOvalInRect_(
+                        ((ann.x - r, ann.y - r), (r * 2, r * 2))
+                    )
+                    path.setLineWidth_(3.0)
+                    _appkit_color(AppKit, 0.22, 0.74, 0.97, 0.95).setStroke()
+                    path.stroke()
+                elif ann.kind == "box":
+                    path = AppKit.NSBezierPath.bezierPathWithRect_(
+                        ((ann.x, ann.y), (max(1, ann.w), max(1, ann.h)))
+                    )
+                    _appkit_color(AppKit, 0.22, 0.74, 0.97, 0.14).setFill()
+                    path.fill()
+                    path.setLineWidth_(3.0)
+                    _appkit_color(AppKit, 0.22, 0.74, 0.97, 0.95).setStroke()
+                    path.stroke()
+                elif ann.kind == "arrow":
+                    sx, sy = ann.x - 42, ann.y - 42
+                    path = AppKit.NSBezierPath.bezierPath()
+                    path.setLineWidth_(3.5)
+                    path.moveToPoint_((sx, sy))
+                    path.lineToPoint_((ann.x, ann.y))
+                    _appkit_color(AppKit, 0.98, 0.45, 0.09, 0.95).setStroke()
+                    path.stroke()
+                    tip = AppKit.NSBezierPath.bezierPathWithOvalInRect_(
+                        ((ann.x - 5, ann.y - 5), (10, 10))
+                    )
+                    _appkit_color(AppKit, 0.98, 0.45, 0.09, 0.95).setFill()
+                    tip.fill()
+                elif ann.kind == "step":
+                    r = max(14, ann.radius)
+                    path = AppKit.NSBezierPath.bezierPathWithOvalInRect_(
+                        ((ann.x - r, ann.y - r), (r * 2, r * 2))
+                    )
+                    _appkit_color(AppKit, 0.01, 0.52, 0.78, 0.92).setFill()
+                    path.fill()
+                    path.setLineWidth_(2.0)
+                    _appkit_color(AppKit, 0.97, 0.98, 0.99, 0.95).setStroke()
+                    path.stroke()
+                    step_attrs = _appkit_text_attrs(
+                        AppKit, _appkit_color(AppKit, 0.97, 0.98, 0.99, 0.98), 14.0
+                    )
+                    AppKit.NSString.stringWithString_(str(ann.step_num)).drawAtPoint_withAttributes_(
+                        (ann.x - 5, ann.y - 8), step_attrs
+                    )
+
+                if ann.text and ann.kind in {"label", "step", "circle", "box", "arrow"}:
+                    tx = ann.x + (ann.radius + 8 if ann.kind in {"step", "circle"} else 0)
+                    ty = ann.y - 9 if ann.kind in {"step", "circle"} else ann.y
+                    ns_txt = AppKit.NSString.stringWithString_(ann.text)
+                    txt_attrs = _appkit_text_attrs(
+                        AppKit, _appkit_color(AppKit, 0.97, 0.98, 0.99, 0.98), 14.0
+                    )
+                    tw = max(24.0, len(ann.text) * 8.5)
+                    th = 18.0
+                    if hasattr(ns_txt, "sizeWithAttributes_"):
+                        try:
+                            sz = ns_txt.sizeWithAttributes_(txt_attrs)
+                            if hasattr(sz, "width") and hasattr(sz, "height"):
+                                tw = float(sz.width)
+                                th = float(sz.height)
+                        except Exception:
+                            pass
+                    pill_rect = ((tx - 6, ty - 3), (tw + 12, th + 6))
+                    if hasattr(AppKit.NSBezierPath, "bezierPathWithRoundedRect_xRadius_yRadius_"):
+                        pill = AppKit.NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
+                            pill_rect, 4.0, 4.0
+                        )
+                    else:
+                        pill = AppKit.NSBezierPath.bezierPathWithRect_(pill_rect)
+                    _appkit_color(AppKit, 0.06, 0.09, 0.16, 0.86).setFill()
+                    pill.fill()
+                    ns_txt.drawAtPoint_withAttributes_((tx, ty), txt_attrs)
+
+    _APPKIT_OVERLAY_VIEW_CLASS = SkyGravityOverlayNSView
+    _APPKIT_OVERLAY_VIEW_KEY = key
+    return _APPKIT_OVERLAY_VIEW_CLASS
+
+
 class AppKitOverlayBackend:  # pragma: no cover - requires macOS AppKit
     """macOS native click-through transparent floating NSPanel HUD."""
 
@@ -256,25 +374,63 @@ class AppKitOverlayBackend:  # pragma: no cover - requires macOS AppKit
             getattr(AppKit, "NSWindowCollectionBehaviorFullScreenAuxiliary", 1 << 8)
         )
         panel.setCollectionBehavior_(behavior)
+
+        view_cls = _get_appkit_overlay_view_class(AppKit)
+        view = view_cls.alloc().initWithFrame_(frame)
+        view._sky_annotations = []
+        panel.setContentView_(view)
+
         self._panel = panel
+        self._view = view
         self._annotations: list[OverlayAnnotation] = []
 
     def render(self, annotations: Sequence[OverlayAnnotation]) -> None:
         self._annotations = list(annotations)
+        view = getattr(self, "_view", None) or self._panel.contentView()
+        if view is not None:
+            view._sky_annotations = list(self._annotations)
         if self._annotations:
             self._panel.orderFrontRegardless()
-            view = self._panel.contentView()
             if view is not None:
                 view.setNeedsDisplay_(True)
         else:
+            if view is not None:
+                view.setNeedsDisplay_(True)
             self._panel.orderOut_(None)
 
     def close(self) -> None:
         self._annotations.clear()
+        view = getattr(self, "_view", None)
+        if view is not None:
+            view._sky_annotations = []
         try:
             self._panel.close()
         except Exception:
             pass
+
+
+class _Win32RECT(ctypes.Structure):
+    _fields_ = [
+        ("left", ctypes.c_long),
+        ("top", ctypes.c_long),
+        ("right", ctypes.c_long),
+        ("bottom", ctypes.c_long),
+    ]
+
+
+class _Win32POINT(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+class _Win32MSG(ctypes.Structure):
+    _fields_ = [
+        ("hwnd", ctypes.c_void_p),
+        ("message", ctypes.c_uint),
+        ("wParam", ctypes.c_size_t),
+        ("lParam", ctypes.c_ssize_t),
+        ("time", ctypes.c_uint32),
+        ("pt", _Win32POINT),
+    ]
 
 
 class Win32OverlayBackend:  # pragma: no cover - requires Windows Win32
@@ -294,6 +450,8 @@ class Win32OverlayBackend:  # pragma: no cover - requires Windows Win32
         self._annotations: list[OverlayAnnotation] = []
         w = int(self._user32.GetSystemMetrics(0)) or 1920
         h = int(self._user32.GetSystemMetrics(1)) or 1080
+        self._width = w
+        self._height = h
         hwnd = int(
             self._user32.CreateWindowExW(
                 self.ex_style,
@@ -316,39 +474,85 @@ class Win32OverlayBackend:  # pragma: no cover - requires Windows Win32
         self._user32.SetLayeredWindowAttributes(hwnd, 0x000000, 0, LWA_COLORKEY)
         self._hwnd = hwnd
 
+    def _pump_win32_messages(self) -> None:
+        if not self._hwnd:
+            return
+        msg = _Win32MSG()
+        pm_remove = 0x0001
+        for _ in range(32):
+            if not self._user32.PeekMessageW(ctypes.byref(msg), self._hwnd, 0, 0, pm_remove):
+                break
+            self._user32.TranslateMessage(ctypes.byref(msg))
+            self._user32.DispatchMessageW(ctypes.byref(msg))
+
     def render(self, annotations: Sequence[OverlayAnnotation]) -> None:
         self._annotations = list(annotations)
         if not self._hwnd:
             return
         if not self._annotations:
             self._user32.ShowWindow(self._hwnd, SW_HIDE)
+            self._pump_win32_messages()
             return
         self._user32.ShowWindow(self._hwnd, SW_SHOWNOACTIVATE)
         hdc = self._user32.GetDC(self._hwnd)
         if not hdc:
+            self._pump_win32_messages()
             return
         try:
+            clear_rect = _Win32RECT(0, 0, self._width, self._height)
+            black_brush = self._gdi32.GetStockObject(4)  # BLACK_BRUSH
+            self._user32.FillRect(hdc, ctypes.byref(clear_rect), black_brush)
+
             pen = self._gdi32.CreatePen(0, 3, 0x00F8BD38)  # BGR for #38bdf8
+            arrow_pen = self._gdi32.CreatePen(0, 3, 0x001673F9)  # BGR for #f97316
             old_pen = self._gdi32.SelectObject(hdc, pen)
             null_brush = self._gdi32.GetStockObject(5)  # HOLLOW_BRUSH
             old_brush = self._gdi32.SelectObject(hdc, null_brush)
+
             for ann in self._annotations:
-                if ann.kind in {"circle", "step"}:
+                if ann.kind == "circle":
                     r = max(6, ann.radius)
                     self._gdi32.Ellipse(hdc, ann.x - r, ann.y - r, ann.x + r, ann.y + r)
                 elif ann.kind == "box":
                     self._gdi32.Rectangle(hdc, ann.x, ann.y, ann.x + max(1, ann.w), ann.y + max(1, ann.h))
+                elif ann.kind == "arrow":
+                    sx, sy = ann.x - 42, ann.y - 42
+                    self._gdi32.SelectObject(hdc, arrow_pen)
+                    self._gdi32.MoveToEx(hdc, sx, sy, None)
+                    self._gdi32.LineTo(hdc, ann.x, ann.y)
+                    self._gdi32.Ellipse(hdc, ann.x - 4, ann.y - 4, ann.x + 4, ann.y + 4)
+                    self._gdi32.SelectObject(hdc, pen)
+                elif ann.kind == "step":
+                    r = max(6, ann.radius)
+                    self._gdi32.Ellipse(hdc, ann.x - r, ann.y - r, ann.x + r, ann.y + r)
+                    step_txt = str(ann.step_num)
+                    self._gdi32.SetBkMode(hdc, 2)
+                    self._gdi32.SetBkColor(hdc, 0x0029170F)
+                    self._gdi32.SetTextColor(hdc, 0x00FCF8F8)
+                    self._gdi32.TextOutW(hdc, ann.x - 4, ann.y - 7, step_txt, len(step_txt))
+
+                if ann.text and ann.kind in {"label", "step", "circle", "box", "arrow"}:
+                    tx = ann.x + (max(6, ann.radius) + 8 if ann.kind in {"step", "circle"} else 0)
+                    ty = ann.y - 8 if ann.kind in {"step", "circle"} else ann.y
+                    self._gdi32.SetBkMode(hdc, 2)
+                    self._gdi32.SetBkColor(hdc, 0x0029170F)
+                    self._gdi32.SetTextColor(hdc, 0x00FCF8F8)
+                    self._gdi32.TextOutW(hdc, tx, ty, ann.text, len(ann.text))
+
             self._gdi32.SelectObject(hdc, old_pen)
             self._gdi32.SelectObject(hdc, old_brush)
             self._gdi32.DeleteObject(pen)
+            self._gdi32.DeleteObject(arrow_pen)
         finally:
             self._user32.ReleaseDC(self._hwnd, hdc)
+            self._pump_win32_messages()
 
     def close(self) -> None:
         self._annotations.clear()
         if self._hwnd:
             try:
                 self._user32.DestroyWindow(self._hwnd)
+                self._pump_win32_messages()
             except Exception:
                 pass
             self._hwnd = 0
