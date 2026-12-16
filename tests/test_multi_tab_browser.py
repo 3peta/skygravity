@@ -786,6 +786,116 @@ class RealHeadlessChromeMultiTabE2ETests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(len(dialogs), 2, f"Expected recorded alert+confirm dialogs, got {dialogs}")
         self.assertEqual([d["type"] for d in dialogs[:2]], ["alert", "confirm"])
 
+    async def test_live_vm_mcp_stdin_eof_and_sigterm_terminate_managed_chromium(self) -> None:
+        chrome_bin = find_chromium_executable()
+        if not chrome_bin:
+            self.skipTest("No Chromium/Google Chrome executable available in environment")
+
+        import os
+        import signal
+        import subprocess
+        import sys
+        import time
+
+        src_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src"))
+        env = {**os.environ, "PYTHONPATH": src_dir}
+
+        def _list_sky_chrome_procs() -> list[str]:
+            if sys.platform == "win32":
+                return []
+            out = subprocess.check_output(["ps", "-eo", "pid,ppid,pgid,args"], text=True)
+            return [
+                ln.strip()
+                for ln in out.splitlines()
+                if "skygravity_chrome_" in ln and "python" not in ln.lower()
+            ]
+
+        def _run_mcp_case(cmd: list[str], shutdown_mode: str) -> None:
+            before = set(_list_sky_chrome_procs())
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                text=True,
+            )
+            assert proc.stdin is not None and proc.stdout is not None
+            try:
+                for req in (
+                    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "sky_tabs",
+                            "arguments": {"action": "open", "url": "about:blank", "wait_until": "none"},
+                        },
+                    },
+                ):
+                    proc.stdin.write(json.dumps(req) + "\n")
+                    proc.stdin.flush()
+                    resp_line = proc.stdout.readline()
+                    self.assertTrue(resp_line.strip(), f"Empty response for {req['method']}")
+                    parsed = json.loads(resp_line)
+                    self.assertIn("result", parsed, parsed)
+
+                if shutdown_mode == "eof":
+                    proc.stdin.close()
+                elif shutdown_mode == "sigterm" and sys.platform != "win32":
+                    proc.send_signal(signal.SIGTERM)
+                else:
+                    proc.stdin.close()
+
+                proc.wait(timeout=10.0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=3.0)
+                if proc.stdin is not None and not proc.stdin.closed:
+                    proc.stdin.close()
+                if proc.stderr is not None:
+                    proc.stderr.close()
+                if proc.stdout is not None:
+                    proc.stdout.close()
+
+            deadline = time.monotonic() + 2.0
+            leaked: list[str] = []
+            while time.monotonic() < deadline:
+                leaked = [ln for ln in _list_sky_chrome_procs() if ln not in before]
+                if not leaked:
+                    break
+                time.sleep(0.1)
+            self.assertEqual(leaked, [], f"Orphan Chromium processes leaked after {shutdown_mode}: {leaked}")
+
+        # Case 1: CLI `skygravity mcp --platform browser` closed via stdin EOF
+        await asyncio.to_thread(
+            _run_mcp_case,
+            [sys.executable, "-m", "skygravity.cli", "mcp", "--platform", "browser"],
+            "eof",
+        )
+
+        # Case 2: Direct `SkyGravityMCPServer(orch).serve_stdio()` closed via stdin EOF (without CLI finally)
+        direct_code = (
+            "import asyncio; "
+            "from skygravity.config import SkyGravityConfig; "
+            "from skygravity.drivers import create_os_driver; "
+            "from skygravity.runtime.orchestrator import SkyGravityOrchestrator; "
+            "from skygravity.runtime.mcp_server import SkyGravityMCPServer; "
+            "orch = SkyGravityOrchestrator(config=SkyGravityConfig(), driver=create_os_driver('browser')); "
+            "asyncio.run(SkyGravityMCPServer(orch).serve_stdio())"
+        )
+        await asyncio.to_thread(_run_mcp_case, [sys.executable, "-c", direct_code], "eof")
+
+        # Case 3: CLI `skygravity mcp --platform browser` terminated via SIGTERM (POSIX)
+        if sys.platform != "win32":
+            await asyncio.to_thread(
+                _run_mcp_case,
+                [sys.executable, "-m", "skygravity.cli", "mcp", "--platform", "browser"],
+                "sigterm",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

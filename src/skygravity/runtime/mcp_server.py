@@ -8,6 +8,7 @@ import dataclasses
 import io
 import json
 import os
+import signal
 import sys
 import tempfile
 from pathlib import Path
@@ -1278,10 +1279,37 @@ class SkyGravityMCPServer:
     async def _dispatch_and_reply(self, msg: dict[str, Any], writer: Any) -> None:
         resp = await self._dispatch_message(msg)
         if resp is not None:
-            await self._send_json(writer, resp)
+            try:
+                await self._send_json(writer, resp)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return
 
-    async def serve_streams(self, reader: Any, writer: Any) -> None:
+    def _close_orchestrator_sync(self) -> None:
+        close_orch = getattr(self.orchestrator, "close", None)
+        if callable(close_orch):
+            try:
+                close_orch()
+                return
+            except Exception:
+                pass
+        driver = getattr(self.orchestrator, "driver", None)
+        close_drv = getattr(driver, "close", None)
+        if callable(close_drv):
+            try:
+                close_drv()
+            except Exception:
+                pass
+
+    async def serve_streams(
+        self,
+        reader: Any,
+        writer: Any,
+        *,
+        close_on_exit: bool = False,
+        shutdown_drain_s: float = 10.0,
+    ) -> None:
         """Serve line-delimited JSON-RPC 2.0 MCP requests over async `reader`/`writer` streams."""
+        cancelled = False
         try:
             while True:
                 raw_line = await reader.readline()
@@ -1297,89 +1325,165 @@ class SkyGravityMCPServer:
                 try:
                     msg = json.loads(line)
                 except json.JSONDecodeError as exc:
-                    await self._send_json(
-                        writer,
-                        {
-                            "jsonrpc": "2.0",
-                            "id": None,
-                            "error": {"code": -32700, "message": f"Parse error: {exc}"},
-                        },
-                    )
+                    try:
+                        await self._send_json(
+                            writer,
+                            {
+                                "jsonrpc": "2.0",
+                                "id": None,
+                                "error": {"code": -32700, "message": f"Parse error: {exc}"},
+                            },
+                        )
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        break
                     continue
 
                 if not isinstance(msg, dict):
-                    await self._send_json(
-                        writer,
-                        {
-                            "jsonrpc": "2.0",
-                            "id": None,
-                            "error": {"code": -32600, "message": "Invalid Request"},
-                        },
-                    )
+                    try:
+                        await self._send_json(
+                            writer,
+                            {
+                                "jsonrpc": "2.0",
+                                "id": None,
+                                "error": {"code": -32600, "message": "Invalid Request"},
+                            },
+                        )
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        break
                     continue
 
                 if self._is_priority_stop(msg):
-                    await self._handle_priority_stop(msg, writer)
+                    try:
+                        await self._handle_priority_stop(msg, writer)
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        break
                     continue
 
                 task = asyncio.create_task(self._dispatch_and_reply(msg, writer))
                 self._active_tasks.add(task)
                 task.add_done_callback(self._active_tasks.discard)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
         finally:
-            if self._active_tasks:
-                await asyncio.gather(*list(self._active_tasks), return_exceptions=True)
+            pending = list(self._active_tasks)
+            if pending:
+                if cancelled:
+                    for t in pending:
+                        if not t.done():
+                            t.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
+                else:
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.gather(*pending, return_exceptions=True),
+                            timeout=max(0.5, float(shutdown_drain_s)),
+                        )
+                    except asyncio.TimeoutError:
+                        for t in pending:
+                            if not t.done():
+                                t.cancel()
+                        await asyncio.gather(*pending, return_exceptions=True)
             close_fn = getattr(writer, "close", None)
             if callable(close_fn):
-                close_fn()
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+            if close_on_exit:
+                try:
+                    await asyncio.to_thread(self._close_orchestrator_sync)
+                except BaseException:
+                    self._close_orchestrator_sync()
 
-    async def serve_stdio(self) -> None:
-        """Serve MCP over process stdin/stdout."""
-        if sys.platform == "win32":
-            # Windows ProactorEventLoop cannot register synchronous stdin/stdout
-            # pipes with IOCP (raises OSError [WinError 6]); use thread-backed
-            # readline + flushed binary stdout instead.
-            class _ThreadStdinReader:
-                def __init__(self, stream: Any) -> None:
-                    self._stream = stream
-
-                async def readline(self) -> bytes:
-                    return await asyncio.to_thread(self._stream.readline)
-
-            class _SyncStdoutWriter:
-                def __init__(self, stream: Any) -> None:
-                    self._stream = stream
-
-                def write(self, data: bytes) -> None:
-                    self._stream.write(data)
-
-                async def drain(self) -> None:
-                    await asyncio.to_thread(self._stream.flush)
-
-                def close(self) -> None:
-                    try:
-                        self._stream.flush()
-                    except Exception:
-                        pass
-
-            reader: Any = _ThreadStdinReader(sys.stdin.buffer)
-            writer: Any = _SyncStdoutWriter(sys.stdout.buffer)
-            try:
-                await self.serve_streams(reader, writer)
-            finally:
-                writer.close()
-            return
-
+    async def serve_stdio(self, *, close_on_exit: bool = True) -> None:
+        """Serve MCP over process stdin/stdout, cleaning up managed browser processes on EOF or signals."""
         loop = asyncio.get_running_loop()
-        reader = asyncio.StreamReader()
-        protocol = asyncio.StreamReaderProtocol(reader)
-        await loop.connect_read_pipe(lambda: protocol, sys.stdin.buffer)
+        installed_signals: list[int] = []
+        serve_task: asyncio.Task[None] | None = None
 
-        write_transport, write_protocol = await loop.connect_write_pipe(
-            asyncio.streams.FlowControlMixin,
-            sys.stdout.buffer,
-        )
-        writer = asyncio.StreamWriter(write_transport, write_protocol, reader, loop)
+        def _on_term_signal() -> None:
+            if serve_task is not None and not serve_task.done():
+                serve_task.cancel()
+
+        if sys.platform != "win32":
+            for sig_name in ("SIGTERM", "SIGINT", "SIGHUP"):
+                sig_val = getattr(signal, sig_name, None)
+                if sig_val is None:
+                    continue
+                try:
+                    loop.add_signal_handler(sig_val, _on_term_signal)
+                    installed_signals.append(sig_val)
+                except (NotImplementedError, RuntimeError, ValueError):
+                    pass
+
         try:
-            await self.serve_streams(reader, writer)
+            if sys.platform == "win32":
+                # Windows ProactorEventLoop cannot register synchronous stdin/stdout
+                # pipes with IOCP (raises OSError [WinError 6]); use thread-backed
+                # readline + flushed binary stdout instead.
+                class _ThreadStdinReader:
+                    def __init__(self, stream: Any) -> None:
+                        self._stream = stream
+
+                    async def readline(self) -> bytes:
+                        return await asyncio.to_thread(self._stream.readline)
+
+                class _SyncStdoutWriter:
+                    def __init__(self, stream: Any) -> None:
+                        self._stream = stream
+
+                    def write(self, data: bytes) -> None:
+                        self._stream.write(data)
+
+                    async def drain(self) -> None:
+                        await asyncio.to_thread(self._stream.flush)
+
+                    def close(self) -> None:
+                        try:
+                            self._stream.flush()
+                        except Exception:
+                            pass
+
+                reader: Any = _ThreadStdinReader(sys.stdin.buffer)
+                writer: Any = _SyncStdoutWriter(sys.stdout.buffer)
+                serve_task = asyncio.create_task(
+                    self.serve_streams(reader, writer, close_on_exit=close_on_exit)
+                )
+                try:
+                    await serve_task
+                except asyncio.CancelledError:
+                    pass
+                finally:
+                    writer.close()
+                return
+
+            reader = asyncio.StreamReader()
+            protocol = asyncio.StreamReaderProtocol(reader)
+            await loop.connect_read_pipe(lambda: protocol, sys.stdin.buffer)
+
+            write_transport, write_protocol = await loop.connect_write_pipe(
+                asyncio.streams.FlowControlMixin,
+                sys.stdout.buffer,
+            )
+            writer = asyncio.StreamWriter(write_transport, write_protocol, reader, loop)
+            serve_task = asyncio.create_task(
+                self.serve_streams(reader, writer, close_on_exit=close_on_exit)
+            )
+            try:
+                await serve_task
+            except asyncio.CancelledError:
+                pass
+            finally:
+                try:
+                    writer.close()
+                except Exception:
+                    pass
         finally:
-            writer.close()
+            for sig_val in installed_signals:
+                try:
+                    loop.remove_signal_handler(sig_val)
+                except Exception:
+                    pass
+            if close_on_exit:
+                self._close_orchestrator_sync()

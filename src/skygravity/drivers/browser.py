@@ -5,6 +5,7 @@ from __future__ import annotations
 import atexit
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -142,6 +143,7 @@ class CDPBrowserDriver:
         self._proc: subprocess.Popen[bytes] | None = None
         self._temp_profile_dir: tempfile.TemporaryDirectory[str] | None = None
         self._owns_browser = False
+        self._closing = False
         self._frame_seq = 0
         self._kill_latched = False
 
@@ -254,17 +256,37 @@ class CDPBrowserDriver:
                 profile_dir = self._temp_profile_dir.name
 
             cmd = self.build_launch_args(exe, port, profile_dir)
+            stderr_log_path = os.path.join(profile_dir, "skygravity_chrome_stderr.log")
+            stderr_file: Any = None
             try:
-                self._proc = subprocess.Popen(
-                    cmd,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.PIPE,
-                    env=self._env,
-                    start_new_session=(sys.platform != "win32"),
-                )
+                if self._closing:
+                    self._cleanup_temp_profile()
+                    return (False, "Chromium launch aborted: driver is closing")
+                stderr_file = open(stderr_log_path, "wb")
+                popen_kwargs: dict[str, Any] = {
+                    "stdin": subprocess.DEVNULL,
+                    "stdout": subprocess.DEVNULL,
+                    "stderr": stderr_file,
+                    "env": self._env,
+                    "start_new_session": (sys.platform != "win32"),
+                }
+                if sys.platform == "win32":
+                    popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                self._proc = subprocess.Popen(cmd, **popen_kwargs)
             except Exception as exc:
+                if stderr_file is not None:
+                    try:
+                        stderr_file.close()
+                    except Exception:
+                        pass
                 self._cleanup_temp_profile()
                 return (False, f"Failed to launch Chromium ({exe}): {exc}")
+            finally:
+                if stderr_file is not None:
+                    try:
+                        stderr_file.close()
+                    except Exception:
+                        pass
 
             self._owns_browser = True
             self._cdp.close()
@@ -283,15 +305,19 @@ class CDPBrowserDriver:
             deadline = time.monotonic() + self.startup_timeout_s
             last_detail = "Timed out waiting for Chromium CDP endpoint"
             while time.monotonic() < deadline:
-                if self._proc.poll() is not None:
-                    stderr_snippet = ""
-                    if self._proc.stderr is not None:
-                        try:
-                            stderr_snippet = self._proc.stderr.read().decode("utf-8", errors="replace").strip()[:400]
-                        except Exception:
-                            stderr_snippet = ""
+                if self._closing:
                     self.close()
-                    return (False, f"Chromium exited early (code={self._proc.returncode if self._proc else '?'}): {stderr_snippet}")
+                    return (False, "Chromium launch aborted: driver closed")
+                if self._proc.poll() is not None:
+                    rc = self._proc.returncode
+                    stderr_snippet = ""
+                    try:
+                        with open(stderr_log_path, "rb") as sf:
+                            stderr_snippet = sf.read(4096).decode("utf-8", errors="replace").strip()[:400]
+                    except Exception:
+                        stderr_snippet = ""
+                    self.close()
+                    return (False, f"Chromium exited early (code={rc}): {stderr_snippet}")
                 ok, detail, pages = self._cdp.probe(force=True)
                 if ok and pages:
                     tabs = self._cdp.list_tabs(force=False)
@@ -305,6 +331,8 @@ class CDPBrowserDriver:
             return (False, last_detail)
 
     def ensure_started(self) -> bool:
+        if self._closing:
+            return False
         if self._cdp.enabled:
             ok, _, _ = self._cdp.probe(force=False)
             if ok:
@@ -320,8 +348,75 @@ class CDPBrowserDriver:
                 pass
             self._temp_profile_dir = None
 
+    @staticmethod
+    def _terminate_process_tree(proc: subprocess.Popen[bytes]) -> None:
+        """Terminate managed Chromium and all child processes (zygotes, renderers, crashpad)."""
+        pid = int(proc.pid)
+        if sys.platform != "win32":
+            # start_new_session=True places Chromium in its own process group (pgid == pid).
+            if proc.poll() is None:
+                try:
+                    os.killpg(pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                except Exception:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    pass
+                except Exception:
+                    pass
+            # Always sweep any remaining child processes in the process group with SIGKILL.
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except Exception:
+                if proc.poll() is None:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    pass
+            return
+
+        # Windows: terminate parent, then fall back to taskkill /F /T to reap child processes.
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(pid)],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=3.0,
+                        check=False,
+                    )
+                except Exception:
+                    pass
+                if proc.poll() is None:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
     def close(self) -> None:
-        """Close pooled WebSockets and terminate the managed Chromium process if owned."""
+        """Close pooled WebSockets and terminate the managed Chromium process group if owned."""
+        self._closing = True
         with self._lock:
             self._cdp.close()
             proc = self._proc
@@ -329,18 +424,7 @@ class CDPBrowserDriver:
             owns = self._owns_browser
             self._owns_browser = False
             if owns and proc is not None:
-                if proc.poll() is None:
-                    try:
-                        proc.terminate()
-                        proc.wait(timeout=3.0)
-                    except subprocess.TimeoutExpired:
-                        try:
-                            proc.kill()
-                            proc.wait(timeout=2.0)
-                        except Exception:
-                            pass
-                    except Exception:
-                        pass
+                self._terminate_process_tree(proc)
                 if proc.stderr is not None:
                     try:
                         proc.stderr.close()

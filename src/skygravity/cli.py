@@ -764,11 +764,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         orch = SkyGravityOrchestrator(config=cfg, driver=driver)
         server = SkyGravityMCPServer(orch)
         try:
-            asyncio.run(server.serve_stdio())
+            asyncio.run(server.serve_stdio(close_on_exit=True))
+        except (KeyboardInterrupt, SystemExit):
+            pass
         finally:
-            close_fn = getattr(driver, "close", None)
-            if callable(close_fn):
-                close_fn()
+            orch.close()
         return 0
 
     if args.subcommand == "demo":

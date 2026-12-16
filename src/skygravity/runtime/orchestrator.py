@@ -244,6 +244,28 @@ class SkyGravityOrchestrator:
             "scene_revision": self.scene_graph.rev,
         }
 
+    def close(self) -> None:
+        """Close the underlying OS/browser driver and overlay HUD, releasing any managed Chromium process."""
+        for task in list(self._pending_tool_tasks.values()):
+            if not task.done():
+                task.cancel()
+        self._pending_tool_tasks.clear()
+        with self._lease_lock:
+            self._tab_leases.clear()
+        for target in (self.driver, self.overlay):
+            close_fn = getattr(target, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
+    def __enter__(self) -> SkyGravityOrchestrator:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
     def provider_diagnostics(self) -> dict[str, Any]:
         """Return latest non-secret diagnostics for decider, grounder, and OS UIA driver."""
         diag: dict[str, Any] = {
