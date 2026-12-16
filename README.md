@@ -64,6 +64,8 @@ MCP（Model Context Protocol）サーバー設定を出力するには：
 skygravity mcp --print-config
 ```
 
+MCP ツールには従来の `sky_observe` / `sky_diff` / `sky_act`（背景 CDP タブ指定用の `tab_id` 引数対応）に加え、複数タブの背景ライフサイクル管理および `asyncio` 並列実行を行う **`sky_tabs`**（`list` / `open` / `close` / `batch_parallel`）が含まれます。各タブは独立した `TabSession`（専用 `SceneGraph`・`TargetResolver`・`SafetyGate`・パータブ WebSocket プール）で実行され、OS フォーカスを奪いません。
+
 ---
 
 ## 💻 CLI コマンドリファレンス

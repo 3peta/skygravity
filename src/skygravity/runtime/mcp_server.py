@@ -136,6 +136,10 @@ MCP_TOOLS: tuple[dict[str, Any], ...] = (
                     "minimum": 1,
                     "description": "Optional positive cap on returned nodes (prioritizing focused and interactive nodes).",
                 },
+                "tab_id": {
+                    "type": "string",
+                    "description": "Optional CDP browser tab ID to observe in the background without stealing OS focus.",
+                },
             },
         },
     },
@@ -149,7 +153,11 @@ MCP_TOOLS: tuple[dict[str, Any], ...] = (
                     "type": "integer",
                     "description": "Return deltas strictly newer than this revision.",
                     "default": 0,
-                }
+                },
+                "tab_id": {
+                    "type": "string",
+                    "description": "Optional CDP browser tab ID to inspect per-tab SceneDeltas.",
+                },
             },
         },
     },
@@ -180,6 +188,10 @@ MCP_TOOLS: tuple[dict[str, Any], ...] = (
                 "expected_window": {
                     "type": "string",
                     "description": "Optional expected foreground window title substring; aborts with focus_mismatch if focus moved elsewhere.",
+                },
+                "tab_id": {
+                    "type": "string",
+                    "description": "Optional CDP browser tab ID to execute actions cursorlessly in the background.",
                 },
             },
             "required": ["lines"],
@@ -229,6 +241,50 @@ MCP_TOOLS: tuple[dict[str, Any], ...] = (
         "inputSchema": {
             "type": "object",
             "properties": {},
+        },
+    },
+    {
+        "name": "sky_tabs",
+        "description": "List, open, close, or run concurrent parallel workflows across background CDP browser tabs.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "open", "close", "batch_parallel"],
+                    "description": "Tab lifecycle or parallel batch operation.",
+                },
+                "url": {
+                    "type": "string",
+                    "description": "Target HTTP(S) URL or 'about:blank' for action='open'.",
+                },
+                "tab_id": {
+                    "type": "string",
+                    "description": "Target CDP tab ID for action='close'.",
+                },
+                "background": {
+                    "type": "boolean",
+                    "description": "Open tab in background without stealing active focus (default true).",
+                    "default": True,
+                },
+                "tasks": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "tab_id": {"type": "string"},
+                            "url": {"type": "string"},
+                            "lines": {"type": "array", "items": {"type": "string"}},
+                            "scene_revision": {"type": "integer"},
+                            "observe_after": {"type": "boolean"},
+                            "close_when_done": {"type": "boolean"},
+                            "interactive_only": {"type": "boolean"},
+                        },
+                    },
+                    "description": "Per-tab workflow specs executed concurrently via asyncio.gather for action='batch_parallel'.",
+                },
+            },
+            "required": ["action"],
         },
     },
 )
@@ -337,11 +393,26 @@ class SkyGravityMCPServer:
                 except (TypeError, ValueError):
                     max_nodes_cap = None
 
-            obs, delta = await self.orchestrator.observe(
-                include_frame=need_frame,
-                region=parsed_region,
-                node_id=node_id_arg,
-            )
+            tab_id_arg = str(args["tab_id"]).strip() if args.get("tab_id") else None
+            try:
+                if tab_id_arg:
+                    obs, delta = await self.orchestrator.observe_tab(
+                        tab_id_arg,
+                        include_frame=need_frame,
+                        region=parsed_region,
+                        node_id=node_id_arg,
+                    )
+                else:
+                    obs, delta = await self.orchestrator.observe(
+                        include_frame=need_frame,
+                        region=parsed_region,
+                        node_id=node_id_arg,
+                    )
+            except (KeyError, ValueError, RuntimeError) as exc:
+                return self._tool_result(
+                    {"ok": False, "status": "error", "error": str(exc)},
+                    is_error=True,
+                )
 
             interactive_roles = frozenset(
                 {
@@ -406,6 +477,8 @@ class SkyGravityMCPServer:
                 "returned_node_count": len(filtered_nodes),
                 "delta": delta.to_wire_dict(),
             }
+            if tab_id_arg:
+                payload["tab_id"] = tab_id_arg
             if obs.page_key:
                 payload["page_key"] = obs.page_key
             sanitized_url = sanitize_page_url(obs.page_url)
@@ -450,11 +523,27 @@ class SkyGravityMCPServer:
 
         if name == "sky_diff":
             since_rev = int(args.get("since_rev", 0) or 0)
-            payload = self.orchestrator.diff_since(since_rev)
+            tab_id_arg = str(args["tab_id"]).strip() if args.get("tab_id") else None
+            try:
+                if tab_id_arg:
+                    payload = self.orchestrator.diff_tab_since(tab_id_arg, since_rev)
+                else:
+                    payload = self.orchestrator.diff_since(since_rev)
+            except (KeyError, ValueError, RuntimeError) as exc:
+                return self._tool_result(
+                    {"ok": False, "status": "error", "error": str(exc)},
+                    is_error=True,
+                )
             payload["ok"] = True
             return self._tool_result(payload)
 
         if name == "sky_act":
+            tab_id_arg = str(args["tab_id"]).strip() if args.get("tab_id") else None
+            cur_rev = (
+                self.orchestrator.get_tab_session(tab_id_arg).scene_graph.rev
+                if tab_id_arg
+                else self.orchestrator.scene_graph.rev
+            )
             # Security invariant: MCP callers can NEVER auto-confirm gated actions.
             if args.get("auto_confirm"):
                 return self._tool_result(
@@ -462,7 +551,7 @@ class SkyGravityMCPServer:
                         "ok": False,
                         "status": "denied",
                         "error": "auto_confirm is forbidden for MCP callers",
-                        "scene_revision": self.orchestrator.scene_graph.rev,
+                        "scene_revision": cur_rev,
                     },
                     is_error=True,
                 )
@@ -484,8 +573,15 @@ class SkyGravityMCPServer:
             expected_app = str(args.get("expected_app") or "").strip()
             expected_window = str(args.get("expected_window") or "").strip()
 
-            act_task = asyncio.create_task(
-                self.orchestrator.execute_lines(
+            if tab_id_arg:
+                act_coro = self.orchestrator.execute_tab_lines(
+                    tab_id_arg,
+                    lines,
+                    scene_revision=parsed_rev,
+                    from_mcp=True,
+                )
+            else:
+                act_coro = self.orchestrator.execute_lines(
                     lines,
                     scene_revision=parsed_rev,
                     mode=mode_arg,
@@ -493,33 +589,137 @@ class SkyGravityMCPServer:
                     expected_app=expected_app,
                     expected_window=expected_window,
                 )
-            )
+
+            act_task = asyncio.create_task(act_coro)
             self._cancellable_action_tasks.add(act_task)
             try:
                 outcomes = await act_task
             except asyncio.CancelledError:
+                after_rev = (
+                    self.orchestrator.get_tab_session(tab_id_arg).scene_graph.rev
+                    if tab_id_arg
+                    else self.orchestrator.scene_graph.rev
+                )
                 return self._tool_result(
                     {
                         "ok": False,
                         "status": "paused",
                         "detail": "Preempted by sky_stop",
-                        "scene_revision": self.orchestrator.scene_graph.rev,
+                        "scene_revision": after_rev,
                         "outcomes": [],
                     },
+                    is_error=True,
+                )
+            except (KeyError, ValueError, RuntimeError) as exc:
+                return self._tool_result(
+                    {"ok": False, "status": "error", "error": str(exc)},
                     is_error=True,
                 )
             finally:
                 self._cancellable_action_tasks.discard(act_task)
 
-            all_ok = all(o.ok for o in outcomes)
-            return self._tool_result(
-                {
-                    "ok": all_ok,
-                    "scene_revision": self.orchestrator.scene_graph.rev,
-                    "outcomes": [dataclasses.asdict(o) for o in outcomes],
-                },
-                is_error=not all_ok,
+            after_rev = (
+                self.orchestrator.get_tab_session(tab_id_arg).scene_graph.rev
+                if tab_id_arg
+                else self.orchestrator.scene_graph.rev
             )
+            all_ok = all(o.ok for o in outcomes)
+            act_payload: dict[str, Any] = {
+                "ok": all_ok,
+                "scene_revision": after_rev,
+                "outcomes": [dataclasses.asdict(o) for o in outcomes],
+            }
+            if tab_id_arg:
+                act_payload["tab_id"] = tab_id_arg
+            return self._tool_result(act_payload, is_error=not all_ok)
+
+        if name == "sky_tabs":
+            # Security invariant: MCP callers can NEVER auto-confirm gated actions.
+            raw_tasks_check = args.get("tasks")
+            has_task_auto_confirm = isinstance(raw_tasks_check, list) and any(
+                isinstance(t, Mapping) and t.get("auto_confirm") for t in raw_tasks_check
+            )
+            if args.get("auto_confirm") or has_task_auto_confirm:
+                return self._tool_result(
+                    {
+                        "ok": False,
+                        "status": "denied",
+                        "error": "auto_confirm is forbidden for MCP callers",
+                    },
+                    is_error=True,
+                )
+
+            action = str(args.get("action") or "").strip().lower()
+            try:
+                if action == "list":
+                    tabs = await self.orchestrator.list_tabs(force=True)
+                    return self._tool_result(
+                        {"ok": True, "action": "list", "tabs": tabs, "count": len(tabs)}
+                    )
+                if action == "open":
+                    url = str(args.get("url") or "about:blank").strip() or "about:blank"
+                    background = bool(args.get("background", True))
+                    tab = await self.orchestrator.open_tab(url, background=background)
+                    return self._tool_result({"ok": True, "action": "open", "tab": tab})
+                if action == "close":
+                    tid = str(args.get("tab_id") or "").strip()
+                    if not tid:
+                        return self._tool_result(
+                            {"ok": False, "action": "close", "status": "error", "error": "`tab_id` is required"},
+                            is_error=True,
+                        )
+                    closed = await self.orchestrator.close_tab(tid)
+                    return self._tool_result(
+                        {"ok": closed, "action": "close", "tab_id": tid},
+                        is_error=not closed,
+                    )
+                if action == "batch_parallel":
+                    raw_tasks = args.get("tasks")
+                    if not isinstance(raw_tasks, list):
+                        return self._tool_result(
+                            {
+                                "ok": False,
+                                "action": "batch_parallel",
+                                "status": "error",
+                                "error": "`tasks` must be a list of task objects",
+                            },
+                            is_error=True,
+                        )
+                    batch_task = asyncio.create_task(
+                        self.orchestrator.run_parallel_tabs(raw_tasks, from_mcp=True)
+                    )
+                    self._cancellable_action_tasks.add(batch_task)
+                    try:
+                        res = await batch_task
+                    except asyncio.CancelledError:
+                        return self._tool_result(
+                            {
+                                "ok": False,
+                                "action": "batch_parallel",
+                                "status": "paused",
+                                "detail": "Preempted by sky_stop",
+                                "results": [],
+                            },
+                            is_error=True,
+                        )
+                    finally:
+                        self._cancellable_action_tasks.discard(batch_task)
+                    res["action"] = "batch_parallel"
+                    return self._tool_result(res, is_error=not bool(res.get("ok")))
+                return self._tool_result(
+                    {"ok": False, "status": "error", "error": f"Unknown sky_tabs action: {action!r}"},
+                    is_error=True,
+                )
+            except ValueError as exc:
+                return self._tool_result(
+                    {"ok": False, "action": action, "status": "denied", "error": str(exc)},
+                    is_error=True,
+                )
+            except (KeyError, RuntimeError) as exc:
+                return self._tool_result(
+                    {"ok": False, "action": action, "status": "error", "error": str(exc)},
+                    is_error=True,
+                )
 
         if name == "sky_guide":
             raw_lines = args.get("lines")

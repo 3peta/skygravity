@@ -9,7 +9,7 @@ import math
 import time
 import uuid
 from collections import deque
-from typing import Any, Awaitable, Callable, Sequence
+from typing import Any, Awaitable, Callable, Mapping, Sequence
 
 from skygravity.config import SkyGravityConfig, load_config
 from skygravity.core.commands import CommandParseError, parse_command_batch
@@ -33,14 +33,58 @@ from skygravity.core.contracts import (
     VerifyVerdict,
     clean_ui_text,
 )
-from skygravity.drivers import OverlayHUD, create_os_driver
+from skygravity.drivers import CDPBrowserBridge, CDPNodeHandle, OverlayHUD, create_os_driver
 from skygravity.perception.capture import FrameRingBuffer, crop_frame, hamming_distance
-from skygravity.perception.page_profiles import PageProfileStore, normalize_page_key
+from skygravity.perception.page_profiles import PageProfileStore, normalize_page_key, sanitize_page_url
 from skygravity.perception.resolver import PIDQueryLimiter, TargetResolver
 from skygravity.perception.scene_graph import SceneGraph
 from skygravity.providers.factory import create_decider, create_grounder, create_planner
 from skygravity.safety.gate import SafetyGate
 from skygravity.safety.utterance_buffer import UtteranceSpeculativeBuffer
+
+_TAB_INTERACTIVE_ROLES = frozenset(
+    {
+        "button",
+        "link",
+        "textbox",
+        "searchbox",
+        "checkbox",
+        "combobox",
+        "menuitem",
+        "tab",
+        "radio",
+        "slider",
+    }
+)
+
+
+@dataclasses.dataclass(slots=True)
+class TabSession:
+    """Isolated per-tab SceneGraph, TargetResolver, delta history, and async lock for concurrent CDP tabs."""
+
+    tab_id: str
+    scene_graph: SceneGraph
+    resolver: TargetResolver
+    delta_history: deque[SceneDelta] = dataclasses.field(default_factory=lambda: deque(maxlen=32))
+    rev_node_snapshots: dict[int, dict[str, tuple[str, str, tuple[int, int]]]] = dataclasses.field(
+        default_factory=dict
+    )
+    rev_order: deque[int] = dataclasses.field(default_factory=lambda: deque(maxlen=32))
+    lock: asyncio.Lock = dataclasses.field(default_factory=asyncio.Lock)
+    last_frame: Frame | None = None
+
+    def record_rev_snapshot(self, rev: int) -> None:
+        if rev <= 0:
+            return
+        if rev not in self.rev_node_snapshots:
+            if len(self.rev_order) >= (self.rev_order.maxlen or 32):
+                evicted = self.rev_order.popleft()
+                self.rev_node_snapshots.pop(evicted, None)
+            self.rev_order.append(rev)
+        self.rev_node_snapshots[rev] = {
+            nid: (node.role, node.label, node.bbox_px.center)
+            for nid, node in self.scene_graph.nodes.items()
+        }
 
 
 class SkyGravityOrchestrator:
@@ -127,6 +171,7 @@ class SkyGravityOrchestrator:
         self._rev_node_snapshots: dict[int, dict[str, tuple[str, str, tuple[int, int]]]] = {}
         self._rev_order: deque[int] = deque(maxlen=64)
         self._pending_tool_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._tab_sessions: dict[str, TabSession] = {}
 
         self.metrics: dict[str, Any] = {
             "observe_count": 0,
@@ -429,21 +474,27 @@ class SkyGravityOrchestrator:
 
     # --- Stale-scene check & confirmation helpers ---
 
-    def _check_stale_scene(self, envelope: ActionEnvelope) -> str | None:
-        if envelope.scene_revision <= 0 or envelope.scene_revision == self.scene_graph.rev:
+    @staticmethod
+    def _check_stale_scene_state(
+        scene_graph: SceneGraph,
+        rev_node_snapshots: Mapping[int, Mapping[str, tuple[str, str, tuple[int, int]]]],
+        envelope: ActionEnvelope,
+        newest_frame: Frame | None = None,
+    ) -> str | None:
+        if envelope.scene_revision <= 0 or envelope.scene_revision == scene_graph.rev:
             return None
 
         cmd = envelope.command
         if cmd.target_id:
             nid = cmd.target_id[1:] if cmd.target_id.startswith("#") else cmd.target_id
-            cur = self.scene_graph.get_node(nid)
+            cur = scene_graph.get_node(nid)
             if cur is None:
-                return f"stale_scene: target {cmd.target_id} no longer exists at rev {self.scene_graph.rev}"
-            prev_snap = self._rev_node_snapshots.get(envelope.scene_revision, {}).get(nid)
+                return f"stale_scene: target {cmd.target_id} no longer exists at rev {scene_graph.rev}"
+            prev_snap = rev_node_snapshots.get(envelope.scene_revision, {}).get(nid)
             if prev_snap is None:
                 return (
                     f"stale_scene: revision {envelope.scene_revision} mismatch "
-                    f"(current={self.scene_graph.rev}) and no baseline for {cmd.target_id}"
+                    f"(current={scene_graph.rev}) and no baseline for {cmd.target_id}"
                 )
             prev_role, prev_label, prev_center = prev_snap
             if cur.role != prev_role or cur.label != prev_label:
@@ -456,13 +507,12 @@ class SkyGravityOrchestrator:
             if dist > 16.0:
                 return (
                     f"stale_scene: target {cmd.target_id} moved {dist:.1f}px (>16px) "
-                    f"between rev {envelope.scene_revision} and {self.scene_graph.rev}"
+                    f"between rev {envelope.scene_revision} and {scene_graph.rev}"
                 )
             return None
 
         if envelope.expected_dhash is not None:
-            newest = self.ring.newest()
-            newest_dhash = newest.dhash if newest is not None else 0
+            newest_dhash = newest_frame.dhash if newest_frame is not None else 0
             dist = hamming_distance(envelope.expected_dhash, newest_dhash)
             if dist <= 10:
                 return None
@@ -470,7 +520,15 @@ class SkyGravityOrchestrator:
 
         return (
             f"stale_scene: envelope scene_revision={envelope.scene_revision} "
-            f"!= current rev={self.scene_graph.rev}"
+            f"!= current rev={scene_graph.rev}"
+        )
+
+    def _check_stale_scene(self, envelope: ActionEnvelope) -> str | None:
+        return self._check_stale_scene_state(
+            self.scene_graph,
+            self._rev_node_snapshots,
+            envelope,
+            newest_frame=self.ring.newest(),
         )
 
     def _make_confirm_callable(
@@ -1523,3 +1581,740 @@ class SkyGravityOrchestrator:
             if not outcome.ok:
                 break
         return outcomes
+
+    # --- Multi-Tab Concurrent Background CDP Operations ---
+
+    def _require_cdp(self) -> CDPBrowserBridge:
+        cdp = getattr(self.driver, "_cdp", None)
+        if cdp is None or not getattr(cdp, "enabled", False):
+            raise RuntimeError("CDPBrowserBridge is not enabled on current driver")
+        return cdp
+
+    def get_tab_session(self, tab_id: str) -> TabSession:
+        tid = str(tab_id or "").strip()
+        if not tid:
+            raise ValueError("tab_id must be non-empty")
+        session = self._tab_sessions.get(tid)
+        if session is None:
+            sg = SceneGraph()
+            session = TabSession(
+                tab_id=tid,
+                scene_graph=sg,
+                resolver=TargetResolver(
+                    sg,
+                    decider=self.decider,
+                    grounder=self.grounder,
+                    page_profiles=self.page_profiles,
+                ),
+            )
+            self._tab_sessions[tid] = session
+        return session
+
+    async def list_tabs(self, *, force: bool = True) -> list[dict[str, Any]]:
+        """List available CDP tabs without touching foreground OS state."""
+        cdp = self._require_cdp()
+        raw_tabs = await asyncio.to_thread(cdp.list_tabs, force=force)
+        return [
+            {
+                "tab_id": str(t.get("tab_id") or ""),
+                "title": str(t.get("title") or ""),
+                "url": str(t.get("url") or ""),
+            }
+            for t in raw_tabs
+        ]
+
+    async def open_tab(self, url: str = "about:blank", *, background: bool = True) -> dict[str, Any]:
+        """Validate URL via SafetyGate, open a CDP tab (default background), and create its TabSession."""
+        cdp = self._require_cdp()
+        raw_url = str(url or "about:blank").strip() or "about:blank"
+        if raw_url != "about:blank":
+            verdict = await self.safety_gate.evaluate(
+                Command(verb="navigate", text=raw_url, raw=f'navigate "{raw_url}"'),
+                decider=self.decider,
+                platform="chromium",
+            )
+            if verdict.decision == "deny":
+                raise ValueError(f"SafetyGate denied tab URL {raw_url!r}: {verdict.reason}")
+
+        tab = await asyncio.to_thread(cdp.open_tab, raw_url, background=background)
+        self.get_tab_session(tab["tab_id"])
+        return {
+            "tab_id": str(tab.get("tab_id") or ""),
+            "title": str(tab.get("title") or ""),
+            "url": str(tab.get("url") or ""),
+        }
+
+    async def close_tab(self, tab_id: str) -> bool:
+        """Close a CDP tab and remove its isolated TabSession."""
+        cdp = self._require_cdp()
+        tid = str(tab_id or "").strip()
+        closed = await asyncio.to_thread(cdp.close_tab, tid)
+        self._tab_sessions.pop(tid, None)
+        return bool(closed)
+
+    async def _observe_tab_locked(
+        self,
+        cdp: CDPBrowserBridge,
+        session: TabSession,
+        *,
+        include_frame: bool = False,
+        region: BBoxPx | None = None,
+        node_id: str | None = None,
+    ) -> tuple[Observation, SceneDelta]:
+        t0 = time.perf_counter()
+
+        eff_root = ""
+        eff_excludes: tuple[str, ...] = ()
+        if self.page_profiles.enabled:
+            pre_url = session.scene_graph.page_url
+            if not pre_url:
+                target_info = await asyncio.to_thread(cdp.resolve_tab, session.tab_id)
+                if target_info is not None:
+                    pre_url = str(target_info.get("url") or "")
+            pre_key = normalize_page_key(
+                pre_url,
+                session.scene_graph.app_name or "chromium",
+                session.scene_graph.window_title,
+            )
+            pre_prof = self.page_profiles.get(pre_key) if pre_key else None
+            if pre_prof is not None:
+                eff_root = pre_prof.cdp_root_selector
+                eff_excludes = tuple(pre_prof.exclude_selectors)
+
+        tab_meta, raw_nodes = await asyncio.to_thread(
+            cdp.read_dom_nodes_for_tab,
+            session.tab_id,
+            root_selector=eff_root,
+            exclude_selectors=eff_excludes,
+        )
+
+        vp = tab_meta.get("viewport")
+        if isinstance(vp, (tuple, list)) and len(vp) == 2:
+            screen_size = (max(1, int(vp[0])), max(1, int(vp[1])))
+        else:
+            screen_size = (1280, 720)
+
+        frame: Frame | None = None
+        if include_frame:
+            frame = await asyncio.to_thread(cdp.capture_tab_frame, session.tab_id)
+            if frame is not None:
+                session.last_frame = frame
+
+        now_mono = time.monotonic()
+        delta = session.scene_graph.ingest_ax(
+            raw_nodes,
+            screen_size=screen_size,
+            app_name="chromium",
+            window_title=str(tab_meta.get("title") or ""),
+            now=now_mono,
+            scroll_debounce_s=self.config.scroll_debounce_s,
+            dhash=frame.dhash if frame is not None else 0,
+        )
+        if not session.scene_graph.page_url and tab_meta.get("url"):
+            session.scene_graph.page_url = str(tab_meta["url"])
+
+        page_key = normalize_page_key(
+            session.scene_graph.page_url,
+            session.scene_graph.app_name,
+            session.scene_graph.window_title,
+        )
+        if page_key:
+            self.page_profiles.record_observe(
+                page_key,
+                uia_truncated=False,
+                canvas_only=False,
+            )
+
+        if not delta.is_empty():
+            session.delta_history.append(delta)
+            session.record_rev_snapshot(session.scene_graph.rev)
+        elif session.scene_graph.rev > 0 and session.scene_graph.rev not in session.rev_node_snapshots:
+            session.record_rev_snapshot(session.scene_graph.rev)
+
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        self.metrics["observe_count"] += 1
+        self.metrics["observe_latencies_ms"].append(elapsed_ms)
+        if len(self.metrics["observe_latencies_ms"]) > 128:
+            del self.metrics["observe_latencies_ms"][:-128]
+
+        out_frame: Frame | None = None
+        if include_frame and frame is not None:
+            crop_target = region
+            if crop_target is None and node_id:
+                nid = str(node_id).strip()
+                if nid.startswith("#"):
+                    nid = nid[1:]
+                target_node = session.scene_graph.get_node(nid)
+                if target_node is not None:
+                    crop_target = target_node.bbox_px
+            if crop_target is not None:
+                scale_x = frame.width / float(max(1, screen_size[0]))
+                scale_y = frame.height / float(max(1, screen_size[1]))
+                if abs(scale_x - 1.0) > 0.02 or abs(scale_y - 1.0) > 0.02:
+                    scaled_box = BBoxPx(
+                        int(round(crop_target.x * scale_x)),
+                        int(round(crop_target.y * scale_y)),
+                        max(1, int(round(crop_target.w * scale_x))),
+                        max(1, int(round(crop_target.h * scale_y))),
+                    )
+                else:
+                    scaled_box = crop_target
+                out_frame = crop_frame(frame, scaled_box, pad=0)
+            else:
+                out_frame = frame
+
+        obs = session.scene_graph.snapshot(
+            frame=out_frame,
+            dhash=frame.dhash if frame is not None else 0,
+        )
+        obs.page_key = page_key
+        obs.page_url = session.scene_graph.page_url
+        return (obs, delta)
+
+    async def observe_tab(
+        self,
+        tab_id: str,
+        *,
+        include_frame: bool = False,
+        region: BBoxPx | None = None,
+        node_id: str | None = None,
+    ) -> tuple[Observation, SceneDelta]:
+        """Observe a background CDP tab into its isolated TabSession without touching foreground OS state."""
+        cdp = self._require_cdp()
+        session = self.get_tab_session(tab_id)
+        async with session.lock:
+            return await self._observe_tab_locked(
+                cdp,
+                session,
+                include_frame=include_frame,
+                region=region,
+                node_id=node_id,
+            )
+
+    def diff_tab_since(self, tab_id: str, since_rev: int = 0) -> dict[str, Any]:
+        """Return recent SceneDeltas recorded for a specific CDP tab after `since_rev`."""
+        session = self.get_tab_session(tab_id)
+        rev_floor = int(since_rev)
+        deltas = [d for d in session.delta_history if d.rev > rev_floor]
+        return {
+            "tab_id": session.tab_id,
+            "since_rev": rev_floor,
+            "current_rev": session.scene_graph.rev,
+            "count": len(deltas),
+            "deltas": [d.to_wire_dict() for d in deltas],
+            "app": session.scene_graph.app_name,
+            "window": session.scene_graph.window_title,
+            "focused": session.scene_graph.focused_id,
+        }
+
+    def _check_tab_emergency_stop(self) -> bool:
+        if self.driver.poll_kill_switch():
+            self.metrics["interrupts_triggered"] += 1
+            self.emergency_stop("double_esc")
+            return True
+        return self.state in {SessionState.PAUSED, SessionState.TERMINATED}
+
+    async def execute_tab_lines(
+        self,
+        tab_id: str,
+        lines: Sequence[str] | str,
+        *,
+        scene_revision: int | None = None,
+        from_mcp: bool = False,
+    ) -> list[ExecOutcome]:
+        """Execute DSL commands cursorlessly on a specific CDP tab with full SafetyGate & local verification."""
+        cdp = self._require_cdp()
+        session = self.get_tab_session(tab_id)
+        try:
+            commands = parse_command_batch(lines)
+        except CommandParseError as exc:
+            return [
+                ExecOutcome(
+                    ok=False,
+                    command_id=f"cmd_{uuid.uuid4().hex[:8]}",
+                    status="error",
+                    detail=f"Command parse error: {exc}",
+                    new_scene_revision=session.scene_graph.rev,
+                )
+            ]
+
+        outcomes: list[ExecOutcome] = []
+        async with session.lock:
+            if (
+                scene_revision is None
+                and session.scene_graph.rev == 0
+                and any(c.target_id or c.target_query for c in commands)
+            ):
+                await self._observe_tab_locked(cdp, session, include_frame=False)
+
+            running_rev = session.scene_graph.rev if scene_revision is None else int(scene_revision)
+            for raw_cmd in commands:
+                cmd_t0 = time.perf_counter()
+                cmd_id = f"cmd_{uuid.uuid4().hex[:8]}"
+
+                if self._check_tab_emergency_stop():
+                    outcomes.append(
+                        self._record_outcome_metrics(
+                            ExecOutcome(
+                                ok=False,
+                                command_id=cmd_id,
+                                status="paused",
+                                detail=f"Execution blocked: session state is {self.state}",
+                                new_scene_revision=session.scene_graph.rev,
+                            ),
+                            cmd_t0,
+                        )
+                    )
+                    break
+
+                env = ActionEnvelope(
+                    command_id=cmd_id,
+                    scene_revision=running_rev,
+                    command=raw_cmd,
+                    mode=ActionMode.BACKGROUND,
+                )
+                stale_err = self._check_stale_scene_state(
+                    session.scene_graph,
+                    session.rev_node_snapshots,
+                    env,
+                    newest_frame=session.last_frame,
+                )
+                if stale_err is not None:
+                    outcomes.append(
+                        self._record_outcome_metrics(
+                            ExecOutcome(
+                                ok=False,
+                                command_id=cmd_id,
+                                status="stale_scene",
+                                detail=stale_err,
+                                new_scene_revision=session.scene_graph.rev,
+                            ),
+                            cmd_t0,
+                        )
+                    )
+                    break
+
+                cmd = dataclasses.replace(raw_cmd, meta=dict(raw_cmd.meta))
+                target_node: SceneNode | None = None
+                if cmd.target_id or cmd.target_query:
+                    resolved = await session.resolver.resolve(
+                        target_id=cmd.target_id,
+                        query=cmd.target_query,
+                        frame=session.last_frame,
+                    )
+                    if resolved is None:
+                        outcomes.append(
+                            self._record_outcome_metrics(
+                                ExecOutcome(
+                                    ok=False,
+                                    command_id=cmd_id,
+                                    status="error",
+                                    detail=f"Target not found: {cmd.target_id or cmd.target_query}",
+                                    new_scene_revision=session.scene_graph.rev,
+                                ),
+                                cmd_t0,
+                            )
+                        )
+                        break
+                    target_node = resolved.node
+                    cmd.x = resolved.x
+                    cmd.y = resolved.y
+                    if target_node is not None:
+                        cmd.meta["bbox_px"] = target_node.bbox_px
+                        cmd.meta["window_id"] = target_node.window_id
+                        cmd.meta["app_name"] = target_node.app_name
+                        cmd.meta["window_title"] = target_node.window_title
+                        cmd.meta["pid"] = target_node.pid
+                        cmd.meta["role"] = target_node.role
+                        cmd.meta["raw_role"] = target_node.raw_role
+                    if resolved.via == "vision_grounder":
+                        self.metrics["grounder_fallback_count"] += 1
+                    elif resolved.via == "page_profile_cache":
+                        self.metrics["page_cache_hits"] += 1
+
+                page_key = normalize_page_key(
+                    session.scene_graph.page_url,
+                    session.scene_graph.app_name,
+                    session.scene_graph.window_title,
+                )
+                page_profile = self.page_profiles.get(page_key) if page_key else None
+                if (
+                    page_profile is not None
+                    and target_node is not None
+                    and page_profile.confirm_labels
+                    and target_node.risk != "deny"
+                ):
+                    target_lbl_l = clean_ui_text(target_node.label).lower()
+                    if target_lbl_l and any(
+                        (cl := clean_ui_text(lbl).lower()) and (cl == target_lbl_l or cl in target_lbl_l)
+                        for lbl in page_profile.confirm_labels
+                    ):
+                        target_node = dataclasses.replace(target_node, risk="confirm")
+
+                focused_node = (
+                    session.scene_graph.get_node(session.scene_graph.focused_id)
+                    if session.scene_graph.focused_id
+                    else None
+                )
+
+                verdict = await self.safety_gate.evaluate(
+                    cmd,
+                    target_node=target_node,
+                    focused_node=focused_node,
+                    decider=self.decider,
+                    frame=session.last_frame,
+                    platform="chromium",
+                )
+
+                if verdict.decision == "deny":
+                    outcomes.append(
+                        self._record_outcome_metrics(
+                            ExecOutcome(
+                                ok=False,
+                                command_id=cmd_id,
+                                status="denied",
+                                detail=verdict.reason,
+                                new_scene_revision=session.scene_graph.rev,
+                            ),
+                            cmd_t0,
+                        )
+                    )
+                    break
+
+                if verdict.decision == "confirm":
+                    _ = from_mcp
+                    responder_fn = (
+                        self._make_confirm_callable(
+                            cmd_id,
+                            cmd.raw or cmd.verb,
+                            verdict.reason,
+                        )
+                        if self.confirm_responder is not None
+                        else None
+                    )
+                    confirmed = await self.overlay.request_confirmation(
+                        cmd_id,
+                        cmd.raw or cmd.verb,
+                        verdict.reason,
+                        responder=responder_fn,
+                    )
+                    if self._check_tab_emergency_stop():
+                        outcomes.append(
+                            self._record_outcome_metrics(
+                                ExecOutcome(
+                                    ok=False,
+                                    command_id=cmd_id,
+                                    status="paused",
+                                    detail=f"Interrupted during confirmation ({self.state})",
+                                    new_scene_revision=session.scene_graph.rev,
+                                ),
+                                cmd_t0,
+                            )
+                        )
+                        break
+                    if not confirmed:
+                        outcomes.append(
+                            self._record_outcome_metrics(
+                                ExecOutcome(
+                                    ok=False,
+                                    command_id=cmd_id,
+                                    status="denied",
+                                    detail=f"confirmation_denied: {verdict.reason}",
+                                    new_scene_revision=session.scene_graph.rev,
+                                ),
+                                cmd_t0,
+                            )
+                        )
+                        break
+
+                if cmd.verb == "say":
+                    outcomes.append(
+                        self._record_outcome_metrics(
+                            ExecOutcome(
+                                ok=True,
+                                command_id=cmd_id,
+                                status="ok",
+                                detail=cmd.text or "",
+                                tier_used="overlay",
+                                new_scene_revision=session.scene_graph.rev,
+                            ),
+                            cmd_t0,
+                        )
+                    )
+                    continue
+
+                if cmd.verb == "wait":
+                    await asyncio.sleep(max(0, cmd.ttl_ms) / 1000.0)
+                    if self._check_tab_emergency_stop():
+                        outcomes.append(
+                            self._record_outcome_metrics(
+                                ExecOutcome(
+                                    ok=False,
+                                    command_id=cmd_id,
+                                    status="paused",
+                                    detail=f"Interrupted during wait ({self.state})",
+                                    tier_used="tier0_5_cdp",
+                                    new_scene_revision=session.scene_graph.rev,
+                                ),
+                                cmd_t0,
+                            )
+                        )
+                        break
+                    outcomes.append(
+                        self._record_outcome_metrics(
+                            ExecOutcome(
+                                ok=True,
+                                command_id=cmd_id,
+                                status="ok",
+                                detail=f"waited {cmd.ttl_ms}ms",
+                                tier_used="tier0_5_cdp",
+                                new_scene_revision=session.scene_graph.rev,
+                            ),
+                            cmd_t0,
+                        )
+                    )
+                    continue
+
+                prev_nodes = dict(session.scene_graph.nodes)
+                prev_focused = session.scene_graph.focused_id
+                tier_used = "tier0_5_cdp"
+                ok = False
+                msg = ""
+
+                if cmd.verb == "navigate":
+                    ok, msg = await asyncio.to_thread(cdp.navigate_tab, session.tab_id, cmd.text or "")
+                elif cmd.verb in {"click", "double", "focus", "fill", "type", "scroll"}:
+                    act_target = target_node if target_node is not None else focused_node
+                    if act_target is None and cmd.verb == "scroll":
+                        target_info = await asyncio.to_thread(cdp.resolve_tab, session.tab_id)
+                        ws_url = str((target_info or {}).get("webSocketDebuggerUrl") or "")
+                        if ws_url:
+                            act_target = SceneNode(
+                                id="tab_scroll",
+                                role="static",
+                                label="",
+                                norm_box=(0, 0, 1000, 1000),
+                                bbox_px=BBoxPx(0, 0, 1280, 720),
+                                native_handle=CDPNodeHandle(ws_url=ws_url, ref=""),
+                            )
+                    if act_target is None:
+                        outcomes.append(
+                            self._record_outcome_metrics(
+                                ExecOutcome(
+                                    ok=False,
+                                    command_id=cmd_id,
+                                    status="error",
+                                    detail=f"Target node required for CDP tab verb {cmd.verb!r}",
+                                    tier_used=tier_used,
+                                    new_scene_revision=session.scene_graph.rev,
+                                ),
+                                cmd_t0,
+                            )
+                        )
+                        break
+                    ok, msg = await asyncio.to_thread(cdp.act_node, act_target, cmd)
+                else:
+                    outcomes.append(
+                        self._record_outcome_metrics(
+                            ExecOutcome(
+                                ok=False,
+                                command_id=cmd_id,
+                                status="error",
+                                detail=f"Unsupported background tab verb: {cmd.verb!r}",
+                                tier_used=tier_used,
+                                new_scene_revision=session.scene_graph.rev,
+                            ),
+                            cmd_t0,
+                        )
+                    )
+                    break
+
+                if page_key:
+                    self.page_profiles.record_act_outcome(
+                        page_key,
+                        tier_used=tier_used,
+                        ok=ok,
+                        detail=msg,
+                    )
+                if not ok:
+                    outcomes.append(
+                        self._record_outcome_metrics(
+                            ExecOutcome(
+                                ok=False,
+                                command_id=cmd_id,
+                                status="error",
+                                detail=msg,
+                                tier_used=tier_used,
+                                new_scene_revision=session.scene_graph.rev,
+                            ),
+                            cmd_t0,
+                        )
+                    )
+                    break
+
+                verify: VerifyVerdict | None = None
+                if cmd.verb in (MUTATING_VERBS | {"focus"}):
+                    await self._observe_tab_locked(cdp, session, include_frame=False)
+                    verify = session.scene_graph.verify_effect_locally(prev_nodes, prev_focused, cmd)
+                    if verify is not None:
+                        self.metrics["local_verify_count"] += 1
+
+                running_rev = session.scene_graph.rev
+                outcomes.append(
+                    self._record_outcome_metrics(
+                        ExecOutcome(
+                            ok=True,
+                            command_id=cmd_id,
+                            status="ok",
+                            detail=msg,
+                            tier_used=tier_used,
+                            new_scene_revision=session.scene_graph.rev,
+                            verification=verify,
+                        ),
+                        cmd_t0,
+                    )
+                )
+
+        return outcomes
+
+    async def run_parallel_tabs(
+        self,
+        tasks: Sequence[Mapping[str, Any]],
+        *,
+        from_mcp: bool = False,
+    ) -> dict[str, Any]:
+        """Execute multiple per-tab workflows concurrently via asyncio.gather with timing metrics."""
+
+        async def _run_one(idx: int, spec: Mapping[str, Any]) -> dict[str, Any]:
+            t_tab0 = time.perf_counter()
+            tab_id = str(spec.get("tab_id") or "").strip()
+            url = str(spec.get("url") or "").strip()
+            raw_lines = spec.get("lines")
+            observe_after = bool(spec.get("observe_after", True))
+            close_when_done = bool(spec.get("close_when_done", False))
+            interactive_only = bool(spec.get("interactive_only", True))
+            raw_rev = spec.get("scene_revision")
+            parsed_rev = int(raw_rev) if raw_rev is not None else None
+
+            if raw_lines is None:
+                lines: list[str] | str = []
+            elif isinstance(raw_lines, str):
+                lines = raw_lines
+            elif isinstance(raw_lines, Sequence):
+                lines = [str(x) for x in raw_lines]
+            else:
+                lines = [str(raw_lines)]
+
+            opened_url = ""
+            try:
+                if not tab_id:
+                    if not url:
+                        return {
+                            "index": idx,
+                            "tab_id": "",
+                            "ok": False,
+                            "status": "error",
+                            "detail": "Task spec must provide either 'tab_id' or 'url'",
+                            "outcomes": [],
+                            "duration_ms": round((time.perf_counter() - t_tab0) * 1000.0, 3),
+                        }
+                    tab_info = await self.open_tab(url, background=True)
+                    tab_id = tab_info["tab_id"]
+                    opened_url = tab_info.get("url") or sanitize_page_url(url)
+
+                outcomes: list[ExecOutcome] = []
+                if lines:
+                    outcomes = await self.execute_tab_lines(
+                        tab_id,
+                        lines,
+                        scene_revision=parsed_rev,
+                        from_mcp=from_mcp,
+                    )
+
+                all_ok = all(o.ok for o in outcomes)
+                session = self.get_tab_session(tab_id)
+                obs_payload: dict[str, Any] | None = None
+                if observe_after and all_ok:
+                    if not outcomes or session.scene_graph.rev == 0:
+                        obs, _ = await self.observe_tab(tab_id, include_frame=False)
+                    else:
+                        obs = session.scene_graph.snapshot()
+                        obs.page_key = normalize_page_key(
+                            session.scene_graph.page_url,
+                            session.scene_graph.app_name,
+                            session.scene_graph.window_title,
+                        )
+                    nodes = list(obs.nodes)
+                    if interactive_only:
+                        nodes = [
+                            n
+                            for n in nodes
+                            if n.get("editable") is True
+                            or n.get("focused") is True
+                            or n.get("role") in _TAB_INTERACTIVE_ROLES
+                        ]
+                    obs_payload = {
+                        "scene_revision": obs.scene_revision,
+                        "window": obs.window_title,
+                        "page_key": obs.page_key,
+                        "page_url": sanitize_page_url(obs.page_url) or opened_url,
+                        "total_node_count": len(obs.nodes),
+                        "returned_node_count": len(nodes),
+                        "nodes": nodes,
+                    }
+
+                result: dict[str, Any] = {
+                    "index": idx,
+                    "tab_id": tab_id,
+                    "ok": all_ok,
+                    "status": "ok" if all_ok else (outcomes[-1].status if outcomes else "error"),
+                    "detail": (outcomes[-1].detail if outcomes else ""),
+                    "scene_revision": session.scene_graph.rev,
+                    "outcomes": [dataclasses.asdict(o) for o in outcomes],
+                    "duration_ms": round((time.perf_counter() - t_tab0) * 1000.0, 3),
+                }
+                if obs_payload is not None:
+                    result["observation"] = obs_payload
+                return result
+            except ValueError as exc:
+                return {
+                    "index": idx,
+                    "tab_id": tab_id,
+                    "ok": False,
+                    "status": "denied",
+                    "detail": str(exc),
+                    "outcomes": [],
+                    "duration_ms": round((time.perf_counter() - t_tab0) * 1000.0, 3),
+                }
+            except Exception as exc:
+                return {
+                    "index": idx,
+                    "tab_id": tab_id,
+                    "ok": False,
+                    "status": "error",
+                    "detail": f"{type(exc).__name__}: {exc}",
+                    "outcomes": [],
+                    "duration_ms": round((time.perf_counter() - t_tab0) * 1000.0, 3),
+                }
+            finally:
+                if close_when_done and tab_id:
+                    try:
+                        await self.close_tab(tab_id)
+                    except Exception:
+                        pass
+
+        t_wall0 = time.perf_counter()
+        results = list(await asyncio.gather(*(_run_one(idx, spec) for idx, spec in enumerate(tasks))))
+        wall_ms = round((time.perf_counter() - t_wall0) * 1000.0, 3)
+        sum_tab_ms = round(sum(float(r.get("duration_ms", 0.0)) for r in results), 3)
+        speedup = round(sum_tab_ms / max(0.1, wall_ms), 2) if results else 0.0
+        return {
+            "ok": all(bool(r.get("ok")) for r in results),
+            "task_count": len(results),
+            "succeeded_count": sum(1 for r in results if r.get("ok")),
+            "failed_count": sum(1 for r in results if not r.get("ok")),
+            "wall_ms": wall_ms,
+            "sum_tab_ms": sum_tab_ms,
+            "concurrency_speedup_x": speedup,
+            "results": results,
+        }
