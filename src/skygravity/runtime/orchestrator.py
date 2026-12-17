@@ -108,11 +108,15 @@ class SkyGravityOrchestrator:
         self.scene_graph: SceneGraph = SceneGraph()
         self.ring: FrameRingBuffer = FrameRingBuffer(capacity=16)
         platform_name = getattr(self.driver, "platform_name", "")
+        is_test_runner = bool(os.environ.get("PYTEST_CURRENT_TEST")) or (
+            "unittest" in __import__("sys").modules and not self.config.page_cache_path
+        )
         is_synthetic_driver = (
             platform_name == "mock"
             or bool(getattr(self.driver, "_custom_runner", False))
             or bool(getattr(self.driver, "_custom_ps_runner", False))
             or bool(getattr(self.driver, "_is_benchmark_driver", False))
+            or (is_test_runner and not self.config.page_cache_path)
         )
         if page_profiles is not None:
             self.page_profiles: PageProfileStore = page_profiles

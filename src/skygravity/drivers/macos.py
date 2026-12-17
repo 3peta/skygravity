@@ -294,6 +294,7 @@ class MacOSDriver:
         cdp_bridge: CDPBrowserBridge | None = None,
     ) -> None:
         self._run = subprocess_runner or _default_subprocess_runner
+        self._custom_runner = subprocess_runner is not None
         self._jxa_timeout_s = max(0.1, float(jxa_timeout_s))
         self._capture_provider = capture_provider
         self._cg = _load_coregraphics()
@@ -492,8 +493,8 @@ class MacOSDriver:
                 if cdp_nodes:
                     return cdp_nodes
 
-        # Prefer PyObjC AXUIElement when available on macOS
-        if ApplicationServices is not None and AppKit is not None:
+        # Prefer PyObjC AXUIElement when available on macOS (skipped when custom subprocess_runner is injected)
+        if not self._custom_runner and ApplicationServices is not None and AppKit is not None:
             nodes = self._read_ax_tree_pyobjc(exclude_apps=exclude_apps, max_nodes=max_nodes)
             if nodes:
                 return nodes
@@ -526,7 +527,7 @@ class MacOSDriver:
 
         if self._capture_provider is not None:
             img = self._capture_provider(region, exclude_apps)
-        elif Quartz is not None:
+        elif not self._custom_runner and Quartz is not None:
             img = self._capture_via_quartz(region=region, exclude_apps=exclude_apps)
 
         if img is None:
@@ -932,7 +933,7 @@ class MacOSDriver:
             return []
 
     def _get_excluded_window_rects(self, exclude_apps: Sequence[str]) -> list[BBoxPx]:
-        if not exclude_apps or Quartz is None:
+        if not exclude_apps or self._custom_runner or Quartz is None:
             return []
         rects: list[BBoxPx] = []
         try:
@@ -980,7 +981,16 @@ class MacOSDriver:
             bpr = Quartz.CGImageGetBytesPerRow(cg_img)
             provider = Quartz.CGImageGetDataProvider(cg_img)
             data = Quartz.CGDataProviderCopyData(provider)
-            return Image.frombuffer("RGBA", (w, h), bytes(data), "raw", "BGRA", bpr, 1).convert("RGB")
+            img = Image.frombuffer("RGBA", (w, h), bytes(data), "raw", "BGRA", bpr, 1).convert("RGB")
+            if region is not None:
+                target_w, target_h = max(1, int(region.w)), max(1, int(region.h))
+            else:
+                sw, sh = self.get_screen_size()
+                target_w, target_h = max(1, int(sw)), max(1, int(sh))
+            # Retina/HiDPI displays return 2x physical pixels; normalize to logical point coordinates.
+            if img.width != target_w or img.height != target_h:
+                img = img.resize((target_w, target_h), Image.Resampling.LANCZOS)
+            return img
         except Exception:
             return None
 

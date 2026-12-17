@@ -317,6 +317,111 @@ class MacOSDriverRegressionTests(unittest.TestCase):
             self.assertGreater(g, 180)
             self.assertLess(r, 60)
 
+    def test_macos_custom_runner_isolates_from_pyobjc_and_quartz_retina_2x_resizes(self) -> None:
+        import json
+
+        # 1. When subprocess_runner is injected, read_ax_tree and capture_frame MUST use it instead of live PyObjC/Quartz
+        jxa_payload = json.dumps(
+            {
+                "app": "MockApp",
+                "window": "MockWin",
+                "pid": 123,
+                "elements": [
+                    {"role": "AXButton", "name": "Mock OK", "position": [10, 10], "size": [80, 28], "enabled": True},
+                ],
+            }
+        )
+
+        def fake_runner(args: list[str], timeout: float = 2.0) -> subprocess.CompletedProcess[str]:
+            if args and args[0] == "screencapture":
+                out_path = Path(args[-1])
+                img = Image.new("RGB", (320, 240), (10, 20, 30))
+                buf = io.BytesIO()
+                img.save(buf, format="JPEG")
+                out_path.write_bytes(buf.getvalue())
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+            return subprocess.CompletedProcess(args, 0, stdout=jxa_payload, stderr="")
+
+        pyobjc_called = False
+
+        class _ExplodingQuartz:
+            kCGWindowListOptionOnScreenOnly = 1
+            kCGNullWindowID = 0
+            kCGWindowImageDefault = 0
+
+            @staticmethod
+            def CGRectMake(x: int, y: int, w: int, h: int) -> tuple[int, int, int, int]:
+                return (x, y, w, h)
+
+            @staticmethod
+            def CGWindowListCreateImage(*_args: object) -> object:
+                nonlocal pyobjc_called
+                pyobjc_called = True
+                return object()
+
+            @staticmethod
+            def CGWindowListCopyWindowInfo(*_args: object) -> list[object]:
+                nonlocal pyobjc_called
+                pyobjc_called = True
+                return []
+
+        drv = MacOSDriver(subprocess_runner=fake_runner)
+        with mock.patch.object(macos_mod, "Quartz", _ExplodingQuartz), \
+             mock.patch.object(macos_mod, "AppKit", object()), \
+             mock.patch.object(macos_mod, "ApplicationServices", object()), \
+             mock.patch.object(drv, "_read_ax_tree_pyobjc", side_effect=AssertionError("Must not call PyObjC AX")):
+            nodes = drv.read_ax_tree()
+            frame = drv.capture_frame(region=BBoxPx(0, 0, 320, 240), exclude_apps=("SecretApp",))
+
+        self.assertFalse(pyobjc_called)
+        self.assertEqual(len(nodes), 1)
+        self.assertEqual(nodes[0].label, "Mock OK")
+        self.assertEqual((frame.width, frame.height), (320, 240))
+
+        # 2. Native _capture_via_quartz on Retina 2x (640x480 physical for 320x240 logical region) resizes to (320, 240)
+        raw_bgra = bytes([45, 220, 15, 255] * (640 * 480))
+
+        class _RetinaQuartz:
+            kCGWindowListOptionOnScreenOnly = 1
+            kCGNullWindowID = 0
+            kCGWindowImageDefault = 0
+            CGRectInfinite = (0, 0, 0, 0)
+
+            @staticmethod
+            def CGRectMake(x: int, y: int, w: int, h: int) -> tuple[int, int, int, int]:
+                return (x, y, w, h)
+
+            @staticmethod
+            def CGWindowListCreateImage(*_args: object) -> object:
+                return object()
+
+            @staticmethod
+            def CGImageGetWidth(_img: object) -> int:
+                return 640
+
+            @staticmethod
+            def CGImageGetHeight(_img: object) -> int:
+                return 480
+
+            @staticmethod
+            def CGImageGetBytesPerRow(_img: object) -> int:
+                return 640 * 4
+
+            @staticmethod
+            def CGImageGetDataProvider(_img: object) -> object:
+                return object()
+
+            @staticmethod
+            def CGDataProviderCopyData(_prov: object) -> bytes:
+                return raw_bgra
+
+        native_drv = MacOSDriver()
+        with mock.patch.object(macos_mod, "Quartz", _RetinaQuartz):
+            img = native_drv._capture_via_quartz(region=BBoxPx(10, 20, 320, 240), exclude_apps=())
+        self.assertIsNotNone(img)
+        assert img is not None
+        self.assertEqual(img.size, (320, 240))
+
     def test_macos_drive_fill_and_focus(self) -> None:
         events: list[tuple[str, object]] = []
 

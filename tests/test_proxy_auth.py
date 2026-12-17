@@ -386,7 +386,13 @@ class ProxyAuthUnitTests(unittest.TestCase):
                 conn_resp = s.recv(4096)
                 self.assertIn(b"200 Connection Established", conn_resp)
                 s.sendall(b"GET /via-connect HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-                tun_resp = s.recv(4096)
+                chunks: list[bytes] = []
+                while True:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                tun_resp = b"".join(chunks)
                 self.assertIn(b"Proxied Page OK", tun_resp)
 
         self.assertGreaterEqual(len(upstream.seen_requests), 2)
