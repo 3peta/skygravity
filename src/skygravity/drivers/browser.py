@@ -222,6 +222,8 @@ class CDPBrowserDriver:
 
     @property
     def is_running(self) -> bool:
+        if self._closing:
+            return False
         if self._proc is not None and self._proc.poll() is None:
             return True
         if self._cdp.enabled:
@@ -500,31 +502,33 @@ class CDPBrowserDriver:
                     pass
             return
 
-        # Windows: terminate parent, then fall back to taskkill /F /T to reap child processes.
+        # Windows: run taskkill /F /T /PID first while parent-child links are intact so all Chromium
+        # child processes (renderers, GPU, crashpad) are reaped together, then ensure parent exit.
         if proc.poll() is None:
             try:
-                proc.terminate()
-                proc.wait(timeout=3.0)
-            except subprocess.TimeoutExpired:
-                try:
-                    subprocess.run(
-                        ["taskkill", "/F", "/T", "/PID", str(pid)],
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=3.0,
-                        check=False,
-                    )
-                except Exception:
-                    pass
-                if proc.poll() is None:
-                    try:
-                        proc.kill()
-                        proc.wait(timeout=2.0)
-                    except Exception:
-                        pass
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(pid)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5.0,
+                    check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
             except Exception:
                 pass
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                pass
+            except Exception:
+                pass
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    pass
 
     def close(self) -> None:
         """Close pooled WebSockets and terminate the managed Chromium process group if owned."""

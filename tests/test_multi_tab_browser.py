@@ -675,7 +675,9 @@ class RealHeadlessChromeMultiTabE2ETests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(bg_obs.frame)
         assert bg_obs.frame is not None
         self.assertGreater(len(bg_obs.frame.jpeg_bytes), 500)
-        self.assertEqual(bg_obs.frame.width, 1280)
+        # Windows --headless=new subtracts OS window frame borders (~22px -> 1258px for --window-size=1280,800)
+        self.assertGreaterEqual(bg_obs.frame.width, 1200)
+        self.assertLessEqual(bg_obs.frame.width, 1280)
         self.assertEqual(orch.active_tab_id, active_before)
 
         # MCP sky_observe(all_tabs=True, include_image=True) automatically downscales thumbnails to 640px

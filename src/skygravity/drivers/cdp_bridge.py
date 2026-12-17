@@ -826,7 +826,7 @@ class CDPBrowserBridge:
                 pass
 
     def close(self) -> None:
-        """Close all open persistent loopback CDP WebSocket connections in the pool."""
+        """Close all open persistent loopback CDP WebSocket connections in the pool and clear caches."""
         with self._ws_pool_lock:
             conns = list(self._ws_pool.values())
             self._ws_pool.clear()
@@ -836,6 +836,7 @@ class CDPBrowserBridge:
                 conn.close()
             except Exception:
                 pass
+        self.invalidate_cache()
 
     def _call_cdp(
         self,
