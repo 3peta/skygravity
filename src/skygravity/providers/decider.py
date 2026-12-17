@@ -190,8 +190,10 @@ _V03_INTERRUPT_PARALLEL_RE = re.compile(
     re.IGNORECASE,
 )
 _V03_INTERRUPT_STEER_RE = re.compile(
-    r"(\b(instead|actually|only|skip|sort\s+by|filter|change\s+to|narrow\s+down|focus\s+on|also\s+include|add)\b|"
-    r"(やっぱ|やっぱり|変更|変えて|だけにして|スキップ|飛ばして|安い順|高い順|絞り込|条件を|代わりに|追加で|そっちじゃなくて))",
+    r"(\b(instead|actually|only|skip|sort\s+by|filter|change\s+to|narrow\s+down|focus\s+on|"
+    r"also\s+include|add|make\s+it|switch\s+to|use\s+bullet|keep\s+the\s+english|prioritize)\b|"
+    r"(やっぱ|やっぱり|変更|変えて|にして|だけにして|の方[,、\s]|スキップ|飛ばして|安い順|高い順|"
+    r"絞り込|条件を|代わりに|追加で|そっちじゃなくて|併記|含めて|優先して|箇条書き|ですます|敬語|常体|短めに|詳しめに))",
     re.IGNORECASE,
 )
 _V03_CONFIRM_APPROVE_RE = re.compile(
@@ -607,6 +609,89 @@ class OfflineHeuristicDecider:
         has_pending_confirm = kv.get("pendingconfirmations", "0").strip().lower() not in {"", "0", "false", "no"}
         opts = list(question.options)
 
+        if question.name == "interrupt_target_task":
+            # Detect explicit "all" cue vs specific active task match by goal/track token overlap
+            all_cue = bool(
+                re.search(
+                    r"(\b(all|everything|every\s+task)\b|(全部|すべて|全て|みんな|全員))",
+                    utterance,
+                    re.IGNORECASE,
+                )
+            )
+            if all_cue and "all" in opts:
+                return DecisionAnswer(
+                    name=question.name,
+                    probability=0.92,
+                    choice="all",
+                    reason="Utterance explicitly targets all active tasks",
+                    via="offline_heuristic",
+                )
+
+            raw_tasks = kv.get("activetasks", "")
+            tasks_list: list[dict[str, Any]] = []
+            if raw_tasks:
+                try:
+                    parsed = json.loads(raw_tasks)
+                    if isinstance(parsed, list):
+                        tasks_list = [t for t in parsed if isinstance(t, dict)]
+                except Exception:
+                    tasks_list = []
+
+            utt_tokens = _tokenize_for_choice(utterance)
+            utt_low = utterance.lower()
+            best_tid = ""
+            best_score = -1.0
+            for item in tasks_list:
+                tid = str(item.get("task_id") or "")
+                if not tid or (opts and tid not in opts):
+                    continue
+                goal_s = str(item.get("goal") or "")
+                track_s = str(item.get("track") or "")
+                state_s = str(item.get("state") or "")
+                score = 0.0
+                if tid.lower() in utt_low:
+                    score += 10.0
+                g_tokens = _tokenize_for_choice(goal_s)
+                if g_tokens and utt_tokens:
+                    overlap = utt_tokens & g_tokens
+                    score += len(overlap) * 1.5
+                # Domain-specific JA/EN keyword boosts for mixed doc/search/summary/translation workloads
+                domain_groups = (
+                    ("ドキュメント", "文書", "資料作成", "レポート", "下書き", "document", "doc", "draft", "report"),
+                    ("検索", "調査", "リサーチ", "比較", "要約", "まとめ", "search", "research", "summar", "compare"),
+                    ("翻訳", "英訳", "和訳", "日本語訳", "translate", "translation"),
+                )
+                goal_low = goal_s.lower()
+                for grp in domain_groups:
+                    if any(w in utt_low for w in grp) and any(w in goal_low for w in grp):
+                        score += 6.0
+                if has_pending_confirm and state_s == "awaiting_confirm" and (
+                    _V03_CONFIRM_APPROVE_RE.search(utterance) or _V03_CONFIRM_DENY_RE.search(utterance)
+                ):
+                    score += 8.0
+                if track_s and track_s.lower() in utt_low:
+                    score += 2.0
+                if score > best_score:
+                    best_score = score
+                    best_tid = tid
+
+            if best_tid and best_score > 0.0:
+                return DecisionAnswer(
+                    name=question.name,
+                    probability=0.90 if best_score >= 4.0 else 0.72,
+                    choice=best_tid,
+                    reason=f"Matched utterance to task {best_tid} (score={best_score:.1f})",
+                    via="offline_heuristic",
+                )
+            fallback = opts[0] if opts else ""
+            return DecisionAnswer(
+                name=question.name,
+                probability=0.55,
+                choice=fallback,
+                reason="Defaulting to primary active task",
+                via="offline_heuristic",
+            )
+
         if question.name == "interrupt_confirm_approved":
             denied = bool(_V03_CONFIRM_DENY_RE.search(utterance))
             approved = bool(_V03_CONFIRM_APPROVE_RE.search(utterance)) and not denied
@@ -621,7 +706,7 @@ class OfflineHeuristicDecider:
         if question.name == "interrupt_intent":
             if has_pending_confirm and (
                 _V03_CONFIRM_APPROVE_RE.search(utterance) or _V03_CONFIRM_DENY_RE.search(utterance)
-            ):
+            ) and not _V03_INTERRUPT_STEER_RE.search(utterance) and not _V03_INTERRUPT_PARALLEL_RE.search(utterance):
                 intent, prob, reason = ("confirm_reply", 0.92, "Pending confirmation matched approval/denial reply")
             elif _V03_INTERRUPT_ABORT_RE.search(utterance):
                 intent, prob, reason = ("abort", 0.92, "Matched explicit abort/stop utterance")

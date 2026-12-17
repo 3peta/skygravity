@@ -118,8 +118,9 @@ def _compose_worker_goal(ledger: TaskLedger, subtask: str = "") -> str:
     parts = [f"TaskGoal: {ledger.goal}"]
     if phase is not None and phase.goal and phase.goal != ledger.goal:
         parts.append(f"Phase({phase.phase_id}: {phase.title}): {phase.goal}")
-    if subtask:
-        parts.append(f"Subtask: {subtask}")
+    eff_subtask = subtask or (phase.subtasks[0] if (phase is not None and phase.subtasks) else "")
+    if eff_subtask and eff_subtask != ledger.goal:
+        parts.append(f"Subtask: {eff_subtask}")
     if ledger.constraints:
         parts.append(f"Constraints: {json.dumps(ledger.constraints[-6:], ensure_ascii=False)}")
     if ledger.facts:

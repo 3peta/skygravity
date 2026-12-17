@@ -95,6 +95,7 @@ class TaskSupervisor:
         self.events = TaskEventBus()
         self.ledgers: dict[str, TaskLedger] = {}
         self._bg_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._task_locks: dict[str, asyncio.Lock] = {}
         self._confirm_waiters: dict[str, asyncio.Future[bool]] = {}
         self._tracks: dict[str, ExecutionTrack] = {
             "reflex_live": ReflexLiveTrack(reflex_handler=reflex_handler),
@@ -102,6 +103,13 @@ class TaskSupervisor:
             "leader_workers": LeaderWorkersTrack(),
             "external_agent": ExternalAgentTrack(adapter=external_adapter),
         }
+
+    def _get_task_lock(self, task_id: str) -> asyncio.Lock:
+        lock = self._task_locks.get(task_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._task_locks[task_id] = lock
+        return lock
 
     # --- Role client factories (multi-provider, lazy, testable) ---
 
@@ -294,7 +302,10 @@ class TaskSupervisor:
             return run_res
 
         if background:
-            bg = asyncio.create_task(self.run_task(task_id, max_steps=max_steps, mode=mode), name=f"sky_task_{task_id}")
+            bg = asyncio.create_task(
+                self.run_task(task_id, max_steps=max_steps, mode=mode, wait_for_confirm=True),
+                name=f"sky_task_{task_id}",
+            )
             self._bg_tasks[task_id] = bg
             bg.add_done_callback(lambda _t, tid=task_id: self._bg_tasks.pop(tid, None))
 
@@ -482,6 +493,8 @@ class TaskSupervisor:
         *,
         max_steps: int = 16,
         mode: str | None = None,
+        wait_for_confirm: bool = False,
+        confirm_timeout_s: float = 30.0,
     ) -> dict[str, Any]:
         """Run a task across dynamic track promotions/demotions until completed, paused, awaiting external/confirm, or max_steps."""
         ledger = self.get_ledger(task_id)
@@ -494,6 +507,7 @@ class TaskSupervisor:
                 "ledger": ledger.to_wire_dict(),
             }
 
+        task_lock = self._get_task_lock(task_id)
         ledger.state = "running"
         ledger.updated_at = time.time()
         limit = max(1, int(max_steps))
@@ -509,136 +523,163 @@ class TaskSupervisor:
                 ledger.state = "paused"
                 break
 
-            # Process any injected human steers before running next track step
-            if ledger.pending_steers:
-                steers = list(ledger.pending_steers)
-                ledger.pending_steers.clear()
-                combined = "; ".join(str(s.get("text", "")) for s in steers if s.get("text"))
-                if combined:
-                    ledger.constraints.append(f"steer:{combined}")
-                    await self.handle_realization(
-                        task_id,
-                        RealizationSignal(
-                            kind="human_steer",
-                            source="live",
-                            summary=combined,
-                        ),
-                    )
-                    if ledger.state != "running":
-                        break
+            # Drain any unreviewed human steers under per-task lock before stepping
+            async with task_lock:
+                unreviewed = [s for s in ledger.pending_steers if not s.get("reviewed")]
+                if unreviewed:
+                    for s in unreviewed:
+                        s["reviewed"] = True
+                    combined = "; ".join(str(s.get("text", "")) for s in unreviewed if s.get("text"))
+                    if combined:
+                        await self.handle_realization(
+                            task_id,
+                            RealizationSignal(
+                                kind="human_steer",
+                                source="live",
+                                summary=combined,
+                            ),
+                        )
+                if ledger.state != "running":
+                    break
+                cur_track_name = ledger.active_topology.track
+                track = self._tracks.get(cur_track_name) or self._tracks["solo_worker"]
 
-            cur_track_name = ledger.active_topology.track
-            track = self._tracks.get(cur_track_name) or self._tracks["solo_worker"]
             step_res: TrackStepResult = await track.step(ledger, self, mode=mode)
 
-            ledger.step_count += 1
-            ledger.steps_since_last_review += 1
-            ledger.steps_since_last_transition += 1
-            ledger.updated_at = time.time()
+            async with task_lock:
+                if ledger.state == "aborted":
+                    break
+                ledger.step_count += 1
+                ledger.steps_since_last_review += 1
+                ledger.steps_since_last_transition += 1
+                ledger.updated_at = time.time()
 
-            for f in step_res.facts:
-                if f and (not ledger.facts or ledger.facts[-1] != f):
-                    ledger.facts.append(f)
+                for f in step_res.facts:
+                    if f and (not ledger.facts or ledger.facts[-1] != f):
+                        ledger.facts.append(f)
 
-            if step_res.ok:
-                ledger.error_streak = 0
-            else:
-                ledger.error_streak += 1
+                if step_res.ok:
+                    ledger.error_streak = 0
+                else:
+                    ledger.error_streak += 1
 
-            if step_res.waiting_external:
-                ledger.state = "awaiting_external"
-                ledger.result_summary = step_res.summary
-                self._emit(
-                    "external_handoff",
-                    task_id,
-                    step_res.summary or f"Awaiting external_agent for {task_id}",
-                    {"ledger": ledger.compact_summary()},
-                )
-                break
+                if step_res.waiting_external:
+                    ledger.state = "awaiting_external"
+                    ledger.result_summary = step_res.summary
+                    self._emit(
+                        "external_handoff",
+                        task_id,
+                        step_res.summary or f"Awaiting external_agent for {task_id}",
+                        {"ledger": ledger.compact_summary()},
+                    )
+                    break
 
-            if step_res.waiting_confirm:
-                creq = step_res.confirm_request or {"action": step_res.summary, "reason": "SafetyGate confirmation"}
-                self.request_confirmation(
-                    task_id,
-                    action=str(creq.get("action") or step_res.summary),
-                    reason=str(creq.get("reason") or "Confirmation required"),
-                    tab_id=str(creq.get("tab_id") or ""),
-                )
-                break
+                if step_res.waiting_confirm:
+                    creq = step_res.confirm_request or {"action": step_res.summary, "reason": "SafetyGate confirmation"}
+                    c_res = self.request_confirmation(
+                        task_id,
+                        action=str(creq.get("action") or step_res.summary),
+                        reason=str(creq.get("reason") or "Confirmation required"),
+                        tab_id=str(creq.get("tab_id") or ""),
+                    )
+                    cid = str(c_res["confirmation"]["confirm_id"])
+                    if not wait_for_confirm:
+                        break
+                    loop = asyncio.get_running_loop()
+                    waiter: asyncio.Future[bool] = loop.create_future()
+                    self._confirm_waiters[cid] = waiter
+                else:
+                    waiter = None
+                    cid = ""
 
-            # Explicit handoff from an external adapter back to an internal track
-            if step_res.handoff_track and step_res.handoff_track in TASK_TRACKS:
-                self.handoff_task(
-                    task_id,
-                    step_res.handoff_track,
-                    reason=step_res.summary or f"Handoff to {step_res.handoff_track}",
-                )
+            if waiter is not None:
+                try:
+                    approved = await asyncio.wait_for(waiter, timeout=max(0.1, float(confirm_timeout_s)))
+                except (asyncio.TimeoutError, asyncio.CancelledError):
+                    self._confirm_waiters.pop(cid, None)
+                    break
+                if not approved or ledger.state != "running":
+                    break
+                ledger.facts.append(f"confirm_approved:{cid}")
                 continue
 
-            # Advance planned phase if current phase finished
-            planned_phase_switched = False
-            if step_res.phase_done:
-                cur_phase = ledger.plan.active_phase()
-                if cur_phase is not None:
-                    cur_phase.status = "done"
-                if ledger.plan.active_phase_index + 1 < len(ledger.plan.phases):
-                    ledger.plan.active_phase_index += 1
-                    next_phase = ledger.plan.active_phase()
-                    if next_phase is not None:
-                        next_phase.status = "active"
-                        old_topo = ledger.active_topology
-                        if next_phase.topology.track != old_topo.track or next_phase.topology.worker_count != old_topo.worker_count:
-                            if TRACK_ORDER.get(next_phase.topology.track, 0) < TRACK_ORDER.get(old_topo.track, 0):
-                                keep = 0 if next_phase.topology.track == "reflex_live" else max(1, next_phase.topology.worker_count)
-                                self._release_task_leases(ledger, keep_count=keep)
-                            ledger.active_topology = next_phase.topology
-                            ledger.steps_since_last_transition = 0
-                            ledger.last_transition_ts = time.time()
-                            planned_phase_switched = True
-                            rec = TransitionRecord(
-                                seq=len(ledger.transitions) + 1,
-                                timestamp=time.time(),
-                                trigger="phase_complete",
-                                action=(
-                                    "demote"
-                                    if TRACK_ORDER.get(next_phase.topology.track, 0) < TRACK_ORDER.get(old_topo.track, 0)
-                                    else (
-                                        "promote"
-                                        if TRACK_ORDER.get(next_phase.topology.track, 0) > TRACK_ORDER.get(old_topo.track, 0)
-                                        else "reconfigure_workers"
-                                    )
-                                ),
-                                from_topology=old_topo.to_wire_dict(),
-                                to_topology=next_phase.topology.to_wire_dict(),
-                                reason=f"Planned phase transition to {next_phase.title}",
-                                confidence=1.0,
-                            )
-                            ledger.transitions.append(rec)
-                            self._emit(
-                                "phase_changed",
-                                task_id,
-                                f"Advanced to phase '{next_phase.title}' on track={next_phase.topology.track}",
-                                {"phase": next_phase.to_wire_dict(), "transition": rec.to_wire_dict()},
-                            )
+            async with task_lock:
+                if ledger.state != "running":
+                    break
 
-            # Complete if task finished
-            if step_res.done:
-                self.complete_task(task_id, summary=step_res.summary)
-                break
+                # Explicit handoff from an external adapter back to an internal track
+                if step_res.handoff_track and step_res.handoff_track in TASK_TRACKS:
+                    self.handoff_task(
+                        task_id,
+                        step_res.handoff_track,
+                        reason=step_res.summary or f"Handoff to {step_res.handoff_track}",
+                    )
+                    continue
 
-            # Realization-triggered review OR periodic heartbeat review (long/medium horizon)
-            sig_to_review = step_res.signal
-            if planned_phase_switched and sig_to_review is not None and sig_to_review.kind == "phase_complete":
-                sig_to_review = None
-            if sig_to_review is None and not planned_phase_switched and self._heartbeat_due(ledger):
-                sig_to_review = RealizationSignal(
-                    kind="heartbeat",
-                    source="heartbeat",
-                    summary=f"Periodic checkpoint at step {ledger.step_count}",
-                    metrics={"step_count": ledger.step_count, "error_streak": ledger.error_streak},
-                )
-            if sig_to_review is not None:
-                await self.handle_realization(task_id, sig_to_review)
+                # Advance planned phase if current phase finished
+                planned_phase_switched = False
+                if step_res.phase_done:
+                    cur_phase = ledger.plan.active_phase()
+                    if cur_phase is not None:
+                        cur_phase.status = "done"
+                    if ledger.plan.active_phase_index + 1 < len(ledger.plan.phases):
+                        ledger.plan.active_phase_index += 1
+                        next_phase = ledger.plan.active_phase()
+                        if next_phase is not None:
+                            next_phase.status = "active"
+                            old_topo = ledger.active_topology
+                            if next_phase.topology.track != old_topo.track or next_phase.topology.worker_count != old_topo.worker_count:
+                                if TRACK_ORDER.get(next_phase.topology.track, 0) < TRACK_ORDER.get(old_topo.track, 0):
+                                    keep = 0 if next_phase.topology.track == "reflex_live" else max(1, next_phase.topology.worker_count)
+                                    self._release_task_leases(ledger, keep_count=keep)
+                                ledger.active_topology = next_phase.topology
+                                ledger.steps_since_last_transition = 0
+                                ledger.last_transition_ts = time.time()
+                                planned_phase_switched = True
+                                rec = TransitionRecord(
+                                    seq=len(ledger.transitions) + 1,
+                                    timestamp=time.time(),
+                                    trigger="phase_complete",
+                                    action=(
+                                        "demote"
+                                        if TRACK_ORDER.get(next_phase.topology.track, 0) < TRACK_ORDER.get(old_topo.track, 0)
+                                        else (
+                                            "promote"
+                                            if TRACK_ORDER.get(next_phase.topology.track, 0) > TRACK_ORDER.get(old_topo.track, 0)
+                                            else "reconfigure_workers"
+                                        )
+                                    ),
+                                    from_topology=old_topo.to_wire_dict(),
+                                    to_topology=next_phase.topology.to_wire_dict(),
+                                    reason=f"Planned phase transition to {next_phase.title}",
+                                    confidence=1.0,
+                                )
+                                ledger.transitions.append(rec)
+                                self._emit(
+                                    "phase_changed",
+                                    task_id,
+                                    f"Advanced to phase '{next_phase.title}' on track={next_phase.topology.track}",
+                                    {"phase": next_phase.to_wire_dict(), "transition": rec.to_wire_dict()},
+                                )
+
+                # Complete if task finished
+                if step_res.done:
+                    self.complete_task(task_id, summary=step_res.summary)
+                    break
+
+                # Realization-triggered review OR periodic heartbeat review (long/medium horizon)
+                sig_to_review = step_res.signal
+                if planned_phase_switched and sig_to_review is not None and sig_to_review.kind == "phase_complete":
+                    sig_to_review = None
+                if sig_to_review is None and not planned_phase_switched and self._heartbeat_due(ledger):
+                    sig_to_review = RealizationSignal(
+                        kind="heartbeat",
+                        source="heartbeat",
+                        summary=f"Periodic checkpoint at step {ledger.step_count}",
+                        metrics={"step_count": ledger.step_count, "error_streak": ledger.error_streak},
+                    )
+                if sig_to_review is not None:
+                    await self.handle_realization(task_id, sig_to_review)
 
         return {
             "ok": ledger.state == "completed",
@@ -676,6 +717,12 @@ class TaskSupervisor:
                 has_pending_confirm=has_confirm,
             )
             primary = active[0]
+            resolved_ld = (
+                self.ledgers.get(decision.target_task_id)
+                if (decision.target_task_id and decision.target_task_id != "all")
+                else None
+            )
+            target_ld = resolved_ld if (resolved_ld is not None and resolved_ld.state in _ACTIVE_STATES) else primary
 
             if decision.intent == "status_query":
                 return {
@@ -686,22 +733,29 @@ class TaskSupervisor:
                 }
 
             if decision.intent == "confirm_reply":
-                target_ld = next(
-                    (
-                        ld
-                        for ld in active
-                        if any(c.get("status") == "pending" for c in ld.pending_confirmations)
-                        or ld.state == "awaiting_confirm"
-                    ),
-                    primary,
+                confirm_ld = (
+                    target_ld
+                    if (
+                        any(c.get("status") == "pending" for c in target_ld.pending_confirmations)
+                        or target_ld.state == "awaiting_confirm"
+                    )
+                    else next(
+                        (
+                            ld
+                            for ld in active
+                            if any(c.get("status") == "pending" for c in ld.pending_confirmations)
+                            or ld.state == "awaiting_confirm"
+                        ),
+                        target_ld,
+                    )
                 )
                 pending = next(
-                    (c for c in target_ld.pending_confirmations if c.get("status") == "pending"),
+                    (c for c in confirm_ld.pending_confirmations if c.get("status") == "pending"),
                     None,
                 )
                 approved = bool(decision.confirm_approved)
                 res = self.resolve_confirmation(
-                    target_ld.task_id,
+                    confirm_ld.task_id,
                     pending["confirm_id"] if pending else "",
                     approved,
                     note=text,
@@ -709,12 +763,17 @@ class TaskSupervisor:
                 return {
                     "ok": True,
                     "handled_as": "confirm_reply",
+                    "task_id": confirm_ld.task_id,
                     "interrupt": decision.to_wire_dict(),
                     "confirmation": res,
                 }
 
             if decision.intent == "abort":
-                aborted = self.abort_all(reason=f"voice_abort:{text}")
+                if len(active) >= 2 and resolved_ld is not None and decision.target_task_id != "all":
+                    self.abort_task(resolved_ld.task_id, reason=f"voice_abort:{text}")
+                    aborted = [resolved_ld.task_id]
+                else:
+                    aborted = self.abort_all(reason=f"voice_abort:{text}")
                 return {
                     "ok": True,
                     "handled_as": "abort",
@@ -723,22 +782,25 @@ class TaskSupervisor:
                 }
 
             if decision.intent == "steer":
-                self.inject_steer(primary.task_id, text, source="voice")
-                review = await self.handle_realization(
-                    primary.task_id,
-                    RealizationSignal(
-                        kind="human_steer",
-                        source="live",
-                        summary=text,
-                    ),
-                )
+                t_lock = self._get_task_lock(target_ld.task_id)
+                async with t_lock:
+                    steer_res = self.inject_steer(target_ld.task_id, text, source="voice")
+                    steer_res["steer"]["reviewed"] = True
+                    review = await self.handle_realization(
+                        target_ld.task_id,
+                        RealizationSignal(
+                            kind="human_steer",
+                            source="live",
+                            summary=text,
+                        ),
+                    )
                 return {
                     "ok": True,
                     "handled_as": "steer",
-                    "task_id": primary.task_id,
+                    "task_id": target_ld.task_id,
                     "interrupt": decision.to_wire_dict(),
                     "review": review.to_wire_dict(),
-                    "topology": primary.active_topology.to_wire_dict(),
+                    "topology": target_ld.active_topology.to_wire_dict(),
                 }
 
             if decision.intent == "parallel_new":
@@ -1058,6 +1120,11 @@ class TaskSupervisor:
 
     def abort_task(self, task_id: str, *, reason: str = "aborted") -> dict[str, Any]:
         ledger = self.get_ledger(task_id)
+        for item in ledger.pending_confirmations:
+            cid = str(item.get("confirm_id") or "")
+            fut = self._confirm_waiters.pop(cid, None)
+            if fut is not None and not fut.done():
+                fut.set_result(False)
         bg = self._bg_tasks.pop(task_id, None)
         if bg is not None and not bg.done():
             bg.cancel()
@@ -1079,6 +1146,18 @@ class TaskSupervisor:
             self.abort_task(ld.task_id, reason=reason)
             aborted.append(ld.task_id)
         return aborted
+
+    async def wait_all_background(self, *, timeout_s: float = 10.0) -> list[Any]:
+        """Await all currently running background tasks up to `timeout_s`."""
+        tasks = [t for t in list(self._bg_tasks.values()) if not t.done()]
+        if not tasks:
+            return []
+        return list(
+            await asyncio.wait_for(
+                asyncio.gather(*tasks, return_exceptions=True),
+                timeout=max(0.1, float(timeout_s)),
+            )
+        )
 
 
 __all__ = [

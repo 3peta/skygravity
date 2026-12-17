@@ -918,6 +918,19 @@ class _OrchestratorDecisionMixin:
                     prompt="If this utterance replies to a pending confirmation, did the user explicitly approve it?",
                 )
             )
+        active_ids = [str(t.get("task_id") or "").strip() for t in active_tasks if str(t.get("task_id") or "").strip()]
+        if len(active_ids) >= 2:
+            questions.append(
+                DecisionQuestion(
+                    name="interrupt_target_task",
+                    kind="choice",
+                    prompt=(
+                        "Which active task does this utterance target? Pick a specific task_id when the user "
+                        "mentions one task (e.g. translation, search, document), or 'all' when stopping/targeting all tasks."
+                    ),
+                    options=[*active_ids[:8], "all"],
+                )
+            )
 
         ctx_lines = [
             f"Utterance: {clean_utt}",
@@ -931,7 +944,7 @@ class _OrchestratorDecisionMixin:
                     "track": (t.get("topology") or {}).get("track", "") if isinstance(t.get("topology"), Mapping) else "",
                     "state": t.get("state", ""),
                 }
-                for t in list(active_tasks)[:5]
+                for t in list(active_tasks)[:8]
             ]
             ctx_lines.append(
                 f"ActiveTasks: {json.dumps(compact_tasks, ensure_ascii=False, separators=(',', ':'))}"
@@ -950,6 +963,7 @@ class _OrchestratorDecisionMixin:
         by_name = {a.name: a for a in answers}
         int_ans = by_name.get("interrupt_intent")
         conf_ans = by_name.get("interrupt_confirm_approved")
+        tgt_ans = by_name.get("interrupt_target_task")
 
         intent = (int_ans.choice.strip().lower() if int_ans else "") or "chatter"
         if intent not in INTERRUPT_INTENTS:
@@ -958,12 +972,18 @@ class _OrchestratorDecisionMixin:
         if intent == "confirm_reply" and conf_ans is not None:
             approved = conf_ans.choice.strip().lower() == "yes" or conf_ans.probability >= 0.65
 
+        resolved_target = target_tid
+        if tgt_ans is not None:
+            cand = str(tgt_ans.choice or "").strip()
+            if cand == "all" or cand in active_ids:
+                resolved_target = cand
+
         return InterruptDecision(
             utterance=clean_utt,
             intent=intent,
             confidence=float(int_ans.probability) if int_ans else 0.0,
             confirm_approved=approved,
-            target_task_id=target_tid,
+            target_task_id=resolved_target,
             rationale=int_ans.reason if int_ans else "",
             via=int_ans.via if int_ans else "",
             latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
