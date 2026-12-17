@@ -241,10 +241,15 @@ MCP_TOOLS: tuple[dict[str, Any], ...] = (
                     "description": "Max seconds to wait for page load readiness (default: 8.0).",
                     "default": 8.0,
                 },
+                "refresh": {
+                    "type": "boolean",
+                    "description": "Bypass CDP tab-list cache for action='list' (default: true).",
+                    "default": True,
+                },
                 "force": {
                     "type": "boolean",
-                    "description": "Bypass CDP cache (list) or force release/close across lease owners.",
-                    "default": True,
+                    "description": "Force release/close across lease owners (default: false). If explicitly passed to action='list' without 'refresh', also controls cache bypass.",
+                    "default": False,
                 },
             },
         },
@@ -581,8 +586,13 @@ class SkyGravityMCPServer:
         if name == "sky_tabs":
             action = str(args.get("action") or "list").strip().lower()
             if action == "list":
-                force = bool(args.get("force", True))
-                tabs = await self.orchestrator.list_tabs_async(force=force)
+                if "refresh" in args and args.get("refresh") is not None:
+                    force_list = bool(args["refresh"])
+                elif "force" in args and args.get("force") is not None:
+                    force_list = bool(args["force"])
+                else:
+                    force_list = True
+                tabs = await self.orchestrator.list_tabs_async(force=force_list)
                 return self._tool_result(
                     {
                         "ok": True,
@@ -1155,15 +1165,21 @@ class SkyGravityMCPServer:
                     include_tabs=include_tabs,
                     timeout_s=timeout_s,
                 )
-            except ValueError as exc:
+            except (ValueError, KeyError) as exc:
                 return self._tool_result({"ok": False, "error": str(exc)}, is_error=True)
+            resolved_tid = getattr(self.orchestrator, "_last_decider_tab_id", "") or tab_id_arg or ""
+            resolved_rev = (
+                int(getattr(self.orchestrator, "_last_decider_scene_rev", self.orchestrator.scene_graph.rev))
+                if resolved_tid
+                else self.orchestrator.scene_graph.rev
+            )
             payload_check: dict[str, Any] = {
                 "ok": True,
-                "scene_revision": self.orchestrator.scene_graph.rev,
+                "scene_revision": resolved_rev,
                 "answers": [dataclasses.asdict(a) for a in answers],
             }
-            if tab_id_arg:
-                payload_check["tab_id"] = tab_id_arg
+            if resolved_tid:
+                payload_check["tab_id"] = resolved_tid
             dec_diag = getattr(self.orchestrator.decider, "last_diagnostic", None)
             if isinstance(dec_diag, dict) and dec_diag:
                 payload_check["diagnostic"] = dict(dec_diag)
@@ -1190,23 +1206,26 @@ class SkyGravityMCPServer:
             include_frame = bool(args.get("include_frame", False))
             context_arg = str(args.get("context") or "")
             timeout_s = float(args.get("timeout_s", 5.0) or 5.0)
-            triage = await self.orchestrator.triage_task(
-                goal_arg,
-                urls=urls_arg,
-                subtasks=subtasks_arg,
-                max_workers=max_workers,
-                min_confidence=min_confidence,
-                tab_id=tab_id_arg,
-                include_tabs=include_tabs,
-                include_frame=include_frame,
-                context=context_arg,
-                timeout_s=timeout_s,
-                respect_intuition=respect_intuition,
-                solo_threshold_s=solo_threshold_s,
-                elapsed_s=elapsed_s,
-                steps_taken=steps_taken,
-                discovered_items=discovered_items,
-            )
+            try:
+                triage = await self.orchestrator.triage_task(
+                    goal_arg,
+                    urls=urls_arg,
+                    subtasks=subtasks_arg,
+                    max_workers=max_workers,
+                    min_confidence=min_confidence,
+                    tab_id=tab_id_arg,
+                    include_tabs=include_tabs,
+                    include_frame=include_frame,
+                    context=context_arg,
+                    timeout_s=timeout_s,
+                    respect_intuition=respect_intuition,
+                    solo_threshold_s=solo_threshold_s,
+                    elapsed_s=elapsed_s,
+                    steps_taken=steps_taken,
+                    discovered_items=discovered_items,
+                )
+            except (ValueError, KeyError) as exc:
+                return self._tool_result({"ok": False, "error": str(exc)}, is_error=True)
             triage_payload = triage.to_wire_dict()
             triage_payload["ok"] = True
             return self._tool_result(triage_payload)

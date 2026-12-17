@@ -159,6 +159,8 @@ class SkyGravityOrchestrator:
         self.active_tab_id: str = ""
         self._active_action_count: int = 0
         self._pre_acting_state: str = SessionState.IDLE
+        self._last_decider_tab_id: str = ""
+        self._last_decider_scene_rev: int = 0
 
         self.metrics: dict[str, Any] = {
             "observe_count": 0,
@@ -927,6 +929,27 @@ class SkyGravityOrchestrator:
         finally:
             await self.release_tab_lease(tid, owner_id=owner_id, force=True)
 
+    async def _resolve_canonical_tab_id(
+        self,
+        tab_ref: str | int | None,
+        *,
+        ensure_started: bool = False,
+    ) -> str:
+        """Resolve an index, short prefix, or @query tab reference to its canonical full tab_id."""
+        if tab_ref is None:
+            return ""
+        raw = str(tab_ref).strip()
+        if not raw:
+            return ""
+        cdp = await self._get_cdp_async(ensure_started=ensure_started)
+        if cdp is not None and callable(getattr(cdp, "resolve_tab", None)):
+            target = await asyncio.to_thread(cdp.resolve_tab, tab_ref, force=False)
+            if target is None:
+                target = await asyncio.to_thread(cdp.resolve_tab, tab_ref, force=True)
+            if target is not None and getattr(target, "tab_id", ""):
+                return str(target.tab_id)
+        return raw
+
     async def switch_tab(self, tab_ref: str | int, *, owner_id: str | None = None) -> dict[str, Any]:
         """Switch active browser tab and rebind orchestrator's active SceneGraph."""
         cdp = await self._get_cdp_async(ensure_started=True)
@@ -934,8 +957,10 @@ class SkyGravityOrchestrator:
             return {"ok": False, "status": "error", "error": "CDP bridge unavailable", "tab": None}
         if callable(getattr(cdp, "resolve_tab", None)):
             target = await asyncio.to_thread(cdp.resolve_tab, tab_ref, force=False)
+            if target is None:
+                target = await asyncio.to_thread(cdp.resolve_tab, tab_ref, force=True)
             if target is not None:
-                ok_lease, lease_err = self._check_tab_lease(target.tab_id, owner_id)
+                ok_lease, lease_err = self._check_tab_lease(target.tab_id, owner_id, renew_ttl_s=180.0)
                 if not ok_lease:
                     return {"ok": False, "status": "lease_conflict", "error": lease_err, "tab": None}
         ok, tab, detail = await asyncio.to_thread(cdp.activate_tab, tab_ref)
@@ -962,10 +987,16 @@ class SkyGravityOrchestrator:
         cdp = await self._get_cdp_async(ensure_started=True)
         if cdp is None or not callable(getattr(cdp, "close_tab", None)):
             return {"ok": False, "status": "error", "error": "CDP bridge unavailable", "closed_tab_id": ""}
-        if not force and callable(getattr(cdp, "resolve_tab", None)):
-            target = await asyncio.to_thread(cdp.resolve_tab, tab_ref, force=False)
-            if target is not None:
-                ok_lease, lease_err = self._check_tab_lease(target.tab_id, owner_id)
+        if not force:
+            eff_ref = tab_ref if (tab_ref is not None and str(tab_ref).strip() != "") else (self.active_tab_id or None)
+            target = None
+            if eff_ref is not None and callable(getattr(cdp, "resolve_tab", None)):
+                target = await asyncio.to_thread(cdp.resolve_tab, eff_ref, force=False)
+                if target is None:
+                    target = await asyncio.to_thread(cdp.resolve_tab, eff_ref, force=True)
+            check_tid = target.tab_id if target is not None else (str(eff_ref).strip() if eff_ref is not None else "")
+            if check_tid:
+                ok_lease, lease_err = self._check_tab_lease(check_tid, owner_id)
                 if not ok_lease:
                     return {
                         "ok": False,
@@ -1611,11 +1642,52 @@ class SkyGravityOrchestrator:
         if not qs or self.decider is None:
             return []
 
-        session = self._tab_sessions.get(str(tab_id).strip()) if tab_id else None
-        if session is None and self.active_tab_id:
+        session: TabSession | None = None
+        resolved_tab_id = ""
+        req_tid = str(tab_id).strip() if tab_id not in (None, "") else ""
+        if req_tid:
+            if req_tid in self._tab_sessions:
+                resolved_tab_id = req_tid
+                session = self._tab_sessions[req_tid]
+            else:
+                cdp = await self._get_cdp_async(
+                    ensure_started=(getattr(self.driver, "platform_name", "") == "browser")
+                )
+                if cdp is not None and callable(getattr(cdp, "resolve_tab", None)):
+                    resolved = await asyncio.to_thread(cdp.resolve_tab, req_tid, force=False)
+                    if resolved is None:
+                        resolved = await asyncio.to_thread(cdp.resolve_tab, req_tid, force=True)
+                    if resolved is None:
+                        raise KeyError(f"Tab not found: {req_tid!r}")
+                    resolved_tab_id = str(resolved.tab_id)
+                    session = self._tab_sessions.get(resolved_tab_id)
+                else:
+                    raise KeyError(f"Tab not found: {req_tid!r}")
+
+            if session is None or (
+                (include_scene and session.scene_graph.rev == 0)
+                or (include_frame and session.ring.newest() is None)
+            ):
+                cdp_obs = await self._get_cdp_async(
+                    ensure_started=(getattr(self.driver, "platform_name", "") == "browser")
+                )
+                if cdp_obs is not None and getattr(cdp_obs, "enabled", False):
+                    await self._observe_cdp_tab(
+                        resolved_tab_id,
+                        include_frame=include_frame,
+                        bind_active=False,
+                    )
+                    session = self._tab_sessions.get(resolved_tab_id)
+                elif session is None:
+                    raise KeyError(f"Tab session not available: {resolved_tab_id!r}")
+        elif self.active_tab_id:
             session = self._tab_sessions.get(self.active_tab_id)
+            resolved_tab_id = session.tab_id if session is not None else self.active_tab_id
+
         sg = session.scene_graph if session is not None else self.scene_graph
         ring = session.ring if session is not None else self.ring
+        self._last_decider_tab_id = resolved_tab_id
+        self._last_decider_scene_rev = sg.rev
 
         frames: Sequence[Frame] = ()
         if include_frame:
@@ -1998,6 +2070,8 @@ class SkyGravityOrchestrator:
         cmd: Command,
         expected_effect: str,
         obs: Observation,
+        *,
+        frame: Frame | None = None,
     ) -> VerifyVerdict:
         q = DecisionQuestion(
             name="verify_effect",
@@ -2008,7 +2082,7 @@ class SkyGravityOrchestrator:
                 f"Focused={obs.focused_id!r}, Rev={obs.scene_revision}."
             ),
         )
-        newest = self.ring.newest()
+        newest = frame if frame is not None else (obs.frame if obs.frame is not None else self.ring.newest())
         frames = [newest] if newest is not None else ()
         res = self.decider.decide([q], frames=frames)
         if inspect.isawaitable(res):
@@ -2096,6 +2170,22 @@ class SkyGravityOrchestrator:
         eff_rev_snaps = tab_sess.rev_node_snapshots if tab_sess is not None else self._rev_node_snapshots
         eff_last_canvas = tab_sess.last_canvas_crop if tab_sess is not None else self.last_canvas_crop
         out_tab_id = eff_tab_id or self.active_tab_id
+
+        # Enforce exclusive tab lease ownership on the resolved canonical tab_id
+        if out_tab_id and envelope.command.verb not in TAB_VERBS:
+            ok_lease, lease_err = self._check_tab_lease(out_tab_id, envelope.owner_id, renew_ttl_s=180.0)
+            if not ok_lease:
+                return self._record_outcome_metrics(
+                    ExecOutcome(
+                        ok=False,
+                        command_id=envelope.command_id,
+                        status="lease_conflict",
+                        detail=lease_err,
+                        new_scene_revision=sg.rev,
+                        tab_id=out_tab_id,
+                    ),
+                    t0,
+                )
 
         interrupt = self.check_interrupts()
         if interrupt is not None or self.state in {SessionState.PAUSED, SessionState.TERMINATED}:
@@ -2525,13 +2615,13 @@ class SkyGravityOrchestrator:
                 )
             if cmd.verb == "switch_tab":
                 ref = cmd.text or cmd.target_query or ""
-                res = await self.switch_tab(ref)
+                res = await self.switch_tab(ref, owner_id=envelope.owner_id)
                 if not res.get("ok"):
                     return self._record_outcome_metrics(
                         ExecOutcome(
                             ok=False,
                             command_id=envelope.command_id,
-                            status="error",
+                            status=str(res.get("status") or "error"),
                             detail=str(res.get("error") or f"switch_tab failed: {ref!r}"),
                             tier_used="tier0_5_cdp",
                             new_scene_revision=self.scene_graph.rev,
@@ -2554,13 +2644,13 @@ class SkyGravityOrchestrator:
                 )
             if cmd.verb == "close_tab":
                 ref = cmd.text or cmd.target_query or envelope.tab_id
-                res = await self.close_tab(ref)
+                res = await self.close_tab(ref, owner_id=envelope.owner_id)
                 if not res.get("ok"):
                     return self._record_outcome_metrics(
                         ExecOutcome(
                             ok=False,
                             command_id=envelope.command_id,
-                            status="error",
+                            status=str(res.get("status") or "error"),
                             detail=str(res.get("error") or "close_tab failed"),
                             tier_used="tier0_5_cdp",
                             new_scene_revision=self.scene_graph.rev,
@@ -2778,7 +2868,12 @@ class SkyGravityOrchestrator:
                     self.metrics["local_verify_count"] += 1
                 elif envelope.expected_effect and self.decider is not None:
                     self.metrics["decider_verify_count"] += 1
-                    verify = await self._verify_with_decider(cmd, envelope.expected_effect, post_obs)
+                    verify = await self._verify_with_decider(
+                        cmd,
+                        envelope.expected_effect,
+                        post_obs,
+                        frame=eff_ring.newest(),
+                    )
 
                 last_verify = verify
                 if verify is None or verify.status != "contradicted":
@@ -2832,6 +2927,13 @@ class SkyGravityOrchestrator:
 
         eff_mode = mode if (mode and mode in ActionMode.ALL) else self.mode
         running_tab_id: str | None = str(tab_id).strip() if (tab_id is not None and str(tab_id).strip()) else None
+        if running_tab_id is not None:
+            resolved_running = await self._resolve_canonical_tab_id(
+                running_tab_id,
+                ensure_started=(getattr(self.driver, "platform_name", "") == "browser"),
+            )
+            if resolved_running:
+                running_tab_id = resolved_running
         if scene_revision is not None:
             running_rev = int(scene_revision)
         elif running_tab_id is not None and running_tab_id in self._tab_sessions:
@@ -2839,9 +2941,10 @@ class SkyGravityOrchestrator:
         else:
             running_rev = self.scene_graph.rev
 
-        # Enforce exclusive tab lease ownership before mutating a leased tab
-        check_tid = running_tab_id or self.active_tab_id
-        if check_tid:
+        # Enforce exclusive tab lease ownership on canonical tab_id before mutating a leased tab
+        has_non_tab_cmd = any(c.verb not in TAB_VERBS for c in commands)
+        check_tid = running_tab_id or (self.active_tab_id if has_non_tab_cmd else "")
+        if check_tid and (running_tab_id is not None or has_non_tab_cmd):
             ok_lease, lease_err = self._check_tab_lease(check_tid, owner_id, renew_ttl_s=180.0)
             if not ok_lease:
                 return [
@@ -2870,20 +2973,28 @@ class SkyGravityOrchestrator:
         )
 
         for cmd in commands:
-            if cmd.verb in {"close_tab", "switch_tab"} and cmd.text:
-                ok_t, err_t = self._check_tab_lease(cmd.text.strip(), owner_id, renew_ttl_s=180.0)
-                if not ok_t:
-                    outcomes.append(
-                        ExecOutcome(
-                            ok=False,
-                            command_id=f"cmd_{uuid.uuid4().hex[:8]}",
-                            status="lease_conflict",
-                            detail=err_t,
-                            new_scene_revision=running_rev,
-                            tab_id=cmd.text.strip(),
-                        )
+            if cmd.verb in {"close_tab", "switch_tab"}:
+                raw_target_ref = cmd.text or cmd.target_query or (
+                    (running_tab_id or self.active_tab_id) if cmd.verb == "close_tab" else ""
+                )
+                if raw_target_ref:
+                    canonical_ref = await self._resolve_canonical_tab_id(
+                        raw_target_ref,
+                        ensure_started=(getattr(self.driver, "platform_name", "") == "browser"),
                     )
-                    break
+                    ok_t, err_t = self._check_tab_lease(canonical_ref, owner_id, renew_ttl_s=180.0)
+                    if not ok_t:
+                        outcomes.append(
+                            ExecOutcome(
+                                ok=False,
+                                command_id=f"cmd_{uuid.uuid4().hex[:8]}",
+                                status="lease_conflict",
+                                detail=err_t,
+                                new_scene_revision=running_rev,
+                                tab_id=canonical_ref,
+                            )
+                        )
+                        break
             eff_cmd = cmd
             if address_bar_focused and cmd.verb in {"type", "fill", "press"}:
                 if cmd.verb != "press" or frozenset(k.lower() for k in cmd.keys) in {
@@ -2903,6 +3014,7 @@ class SkyGravityOrchestrator:
                 expected_app=expected_app,
                 expected_window=expected_window,
                 tab_id=running_tab_id,
+                owner_id=owner_id,
             )
             outcome = await self.execute_envelope(env, from_mcp=from_mcp)
             outcomes.append(outcome)

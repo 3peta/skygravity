@@ -357,6 +357,7 @@ class ActionEnvelope:
     expected_app: str = ""
     expected_window: str = ""
     tab_id: str | None = None
+    owner_id: str | None = None
 
 
 @dataclass(slots=True)
