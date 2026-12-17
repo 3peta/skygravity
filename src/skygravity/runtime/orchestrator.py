@@ -2378,7 +2378,8 @@ class SkyGravityOrchestrator:
         eff_resolver = tab_sess.resolver if tab_sess is not None else self.resolver
         eff_rev_snaps = tab_sess.rev_node_snapshots if tab_sess is not None else self._rev_node_snapshots
         eff_last_canvas = tab_sess.last_canvas_crop if tab_sess is not None else self.last_canvas_crop
-        out_tab_id = eff_tab_id or self.active_tab_id
+        is_browser_platform = getattr(self.driver, "platform_name", "") == "browser"
+        out_tab_id = eff_tab_id or (self.active_tab_id if is_browser_platform else "")
 
         # Enforce exclusive tab lease ownership on the resolved canonical tab_id
         if out_tab_id and envelope.command.verb not in TAB_VERBS:
@@ -3121,6 +3122,7 @@ class SkyGravityOrchestrator:
         owner_id: str | None = None,
     ) -> list[ExecOutcome]:
         """Parse command lines via `parse_command_batch` and execute sequentially until failure."""
+        is_browser_platform = getattr(self.driver, "platform_name", "") == "browser"
         try:
             commands = parse_command_batch(lines)
         except CommandParseError as exc:
@@ -3131,7 +3133,7 @@ class SkyGravityOrchestrator:
                     status="error",
                     detail=f"Command parse error: {exc}",
                     new_scene_revision=self.scene_graph.rev,
-                    tab_id=str(tab_id or self.active_tab_id),
+                    tab_id=str(tab_id or (self.active_tab_id if is_browser_platform else "")),
                 )
             ]
 
@@ -3140,7 +3142,7 @@ class SkyGravityOrchestrator:
         if running_tab_id is not None:
             resolved_running = await self._resolve_canonical_tab_id(
                 running_tab_id,
-                ensure_started=(getattr(self.driver, "platform_name", "") == "browser"),
+                ensure_started=is_browser_platform,
             )
             if resolved_running:
                 running_tab_id = resolved_running
@@ -3153,7 +3155,7 @@ class SkyGravityOrchestrator:
 
         # Enforce exclusive tab lease ownership on canonical tab_id before mutating a leased tab
         has_non_tab_cmd = any(c.verb not in TAB_VERBS for c in commands)
-        check_tid = running_tab_id or (self.active_tab_id if has_non_tab_cmd else "")
+        check_tid = running_tab_id or (self.active_tab_id if (has_non_tab_cmd and is_browser_platform) else "")
         if check_tid and (running_tab_id is not None or has_non_tab_cmd):
             ok_lease, lease_err = self._check_tab_lease(check_tid, owner_id, renew_ttl_s=180.0)
             if not ok_lease:

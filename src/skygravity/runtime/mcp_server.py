@@ -1169,10 +1169,11 @@ class SkyGravityMCPServer:
                 self._cancellable_action_tasks.discard(act_task)
 
             all_ok = all(o.ok for o in outcomes)
+            is_browser_platform = getattr(self.orchestrator.driver, "platform_name", "") == "browser"
             res_tab_id = (
                 outcomes[-1].tab_id
                 if outcomes and outcomes[-1].tab_id
-                else (tab_id_arg or self.orchestrator.active_tab_id)
+                else (tab_id_arg or (self.orchestrator.active_tab_id if is_browser_platform else ""))
             )
             res_rev = (
                 outcomes[-1].new_scene_revision

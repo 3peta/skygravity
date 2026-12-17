@@ -182,6 +182,22 @@ def _matches_any(text: str, en_re: re.Pattern[str], ja_terms: tuple[str, ...]) -
 
 
 _ARTICLE_LINK_SEPARATORS: tuple[str, ...] = (" - ", " | ", "｜", " — ", " – ")
+_ARTICLE_MENU_BUTTON_SEPARATORS: tuple[str, ...] = (" - ", " : ", "：", " | ", "｜", " — ", " – ")
+_SAFE_MENU_BUTTON_PREFIXES: frozenset[str] = frozenset(
+    {
+        "もっと見る",
+        "詳細",
+        "その他",
+        "メニュー",
+        "オプション",
+        "more",
+        "more options",
+        "options",
+        "menu",
+        "details",
+        "actions",
+    }
+)
 
 
 def _is_article_headline_link(label: str) -> bool:
@@ -190,6 +206,20 @@ def _is_article_headline_link(label: str) -> bool:
         return True
     if len(label) >= 16 and any(sep in label for sep in _ARTICLE_LINK_SEPARATORS):
         return True
+    return False
+
+
+def _is_article_menu_button(label: str) -> bool:
+    """Return True for overflow/more menu buttons carrying an article title (e.g. 'もっと見る - <headline>')."""
+    for sep in _ARTICLE_MENU_BUTTON_SEPARATORS:
+        if sep in label:
+            head, tail = label.split(sep, 1)
+            head_clean = head.strip().lower()
+            tail_clean = tail.strip()
+            if head_clean in _SAFE_MENU_BUTTON_PREFIXES and (
+                len(tail_clean) >= 16 or _is_article_headline_link(tail_clean)
+            ):
+                return True
     return False
 
 
@@ -207,7 +237,10 @@ def classify_node_risk(label: str, role: str, dialog_context: str = "") -> str:
         if _matches_any(clean_dialog, _CONFIRM_EN_RE, _CONFIRM_JA_TERMS):
             return "confirm"
         if _matches_any(clean_label, _CONFIRM_EN_RE, _CONFIRM_JA_TERMS):
-            if not (canon_role == "link" and _is_article_headline_link(clean_label)):
+            if not (
+                (canon_role == "link" and _is_article_headline_link(clean_label))
+                or (canon_role == "button" and _is_article_menu_button(clean_label))
+            ):
                 return "confirm"
 
     if canon_role in _INTERACTIVE_MUTATING_ROLES:

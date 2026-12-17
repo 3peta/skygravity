@@ -1287,6 +1287,16 @@ class PhaseCReviewHardeningTests(unittest.IsolatedAsyncioTestCase):
         status = orch_on.status_summary()
         self.assertTrue(status.get("managed_browser_fallback"))
 
+        # Untargeted OS-side sky_observe / sky_act must NOT leak managed Chromium's tab_id
+        os_obs_res = await mcp_on._handle_tool_call({"name": "sky_observe", "arguments": {}})
+        self.assertFalse(os_obs_res["isError"])
+        self.assertNotIn("tab_id", os_obs_res["structuredContent"])
+
+        os_act_res = await mcp_on._handle_tool_call({"name": "sky_act", "arguments": {"lines": ["wait 10"]}})
+        self.assertFalse(os_act_res["isError"])
+        self.assertNotIn("tab_id", os_act_res["structuredContent"])
+        self.assertEqual(os_act_res["structuredContent"]["outcomes"][0]["tab_id"], "")
+
         # Closing orchestrator terminates the fallback managed Chromium cleanly
         fb_ref = orch_on._fallback_browser
         self.assertIsNotNone(fb_ref)
@@ -1420,6 +1430,19 @@ class PhaseCReviewHardeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             classify_node_risk("Apple publishes new Magic Keyboard firmware update - MacRumors", "link"),
             "mutating",
+        )
+
+        # Article-adjacent overflow/menu buttons carrying a headline must NOT trigger confirm
+        self.assertEqual(classify_node_risk(f"もっと見る - {headline}", "button"), "mutating")
+        self.assertEqual(
+            classify_node_risk("More options - Apple publishes new Magic Keyboard firmware update", "button"),
+            "mutating",
+        )
+        # Destructive prefix buttons or menu buttons inside a confirm dialog MUST stay 'confirm'
+        self.assertEqual(classify_node_risk(f"削除 - {headline}", "button"), "confirm")
+        self.assertEqual(
+            classify_node_risk(f"もっと見る - {headline}", "button", dialog_context="公開してよろしいですか？"),
+            "confirm",
         )
 
         # Short action links, buttons, and confirmation-dialog links MUST still be protected as 'confirm'
