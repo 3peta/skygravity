@@ -164,6 +164,7 @@ class CDPBrowserDriver:
         self._temp_profile_dir: tempfile.TemporaryDirectory[str] | None = None
         self._owns_browser = False
         self._closing = False
+        self._close_gen = 0
         self._frame_seq = 0
         self._kill_latched = False
 
@@ -275,9 +276,29 @@ class CDPBrowserDriver:
             except Exception:
                 pass
 
+    def _cleanup_failed_launch_locked(self) -> None:
+        """Clean up a failed Chrome launch attempt without setting _closing=True."""
+        self._cdp.close()
+        proc = self._proc
+        self._proc = None
+        owns = self._owns_browser
+        self._owns_browser = False
+        if owns and proc is not None:
+            self._terminate_process_tree(proc)
+            if proc.stderr is not None:
+                try:
+                    proc.stderr.close()
+                except Exception:
+                    pass
+        self._stop_proxy_forwarder()
+        self._cleanup_temp_profile()
+
     def start(self) -> tuple[bool, str]:
         """Ensure a CDP-enabled Chromium browser is reachable (launching headless Chrome if needed)."""
         with self._lock:
+            self._closing = False
+            launch_gen = self._close_gen
+
             if self._cdp.enabled:
                 ok, detail, _ = self._cdp.probe(force=True)
                 if ok:
@@ -300,109 +321,123 @@ class CDPBrowserDriver:
                     "No Chromium/Google Chrome executable found (set SKYGRAVITY_CHROME_PATH or install google-chrome/chromium)",
                 )
 
-            port = _allocate_loopback_port()
-            if self._explicit_user_data_dir:
-                os.makedirs(self._explicit_user_data_dir, exist_ok=True)
-                profile_dir = self._explicit_user_data_dir
-            else:
-                self._temp_profile_dir = tempfile.TemporaryDirectory(prefix="skygravity_chrome_")
-                profile_dir = self._temp_profile_dir.name
-
-            proxy_server_arg: str | None = None
-            proxy_bypass_arg: str | None = None
-            child_env = strip_proxy_env(self._env)
-            if self._proxy_config is not None:
-                proxy_bypass_arg = self._proxy_config.chrome_bypass_list()
-                if self._proxy_config.needs_local_forwarder:
-                    self._stop_proxy_forwarder()
-                    fwd = LocalAuthProxyForwarder(self._proxy_config)
-                    proxy_server_arg = fwd.start()
-                    self._proxy_forwarder = fwd
-                else:
-                    proxy_server_arg = self._proxy_config.safe_url()
-
-            cmd = self.build_launch_args(
-                exe,
-                port,
-                profile_dir,
-                proxy_server=proxy_server_arg,
-                proxy_bypass_list=proxy_bypass_arg,
-            )
-            stderr_log_path = os.path.join(profile_dir, "skygravity_chrome_stderr.log")
-            stderr_file: Any = None
-            try:
-                if self._closing:
-                    self._stop_proxy_forwarder()
-                    self._cleanup_temp_profile()
+            last_err = "Timed out waiting for Chromium CDP endpoint"
+            for launch_attempt in range(2):
+                if self._closing or self._close_gen != launch_gen:
+                    self._cleanup_failed_launch_locked()
                     return (False, "Chromium launch aborted: driver is closing")
-                stderr_file = open(stderr_log_path, "wb")
-                popen_kwargs: dict[str, Any] = {
-                    "stdin": subprocess.DEVNULL,
-                    "stdout": subprocess.DEVNULL,
-                    "stderr": stderr_file,
-                    "env": child_env,
-                    "start_new_session": (sys.platform != "win32"),
-                }
-                if sys.platform == "win32":
-                    popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-                self._proc = subprocess.Popen(cmd, **popen_kwargs)
-            except Exception as exc:
-                if stderr_file is not None:
-                    try:
-                        stderr_file.close()
-                    except Exception:
-                        pass
-                self._stop_proxy_forwarder()
-                self._cleanup_temp_profile()
-                return (False, f"Failed to launch Chromium ({exe}): {exc}")
-            finally:
-                if stderr_file is not None:
-                    try:
-                        stderr_file.close()
-                    except Exception:
-                        pass
 
-            self._owns_browser = True
-            self._cdp.close()
-            self._cdp = CDPBrowserBridge(
-                endpoint_url=f"http://127.0.0.1:{port}",
-                env=self._env,
-                timeout_s=0.5,
-                backoff_s=0.2,
-                target_cache_ttl_s=0.25,
-                max_tabs=self.max_tabs,
-                enable_page_events=self.enable_page_events,
-                auto_handle_dialogs=self.auto_handle_dialogs,
-                trusted_click=self.trusted_click,
-            )
+                port = _allocate_loopback_port()
+                if self._explicit_user_data_dir:
+                    os.makedirs(self._explicit_user_data_dir, exist_ok=True)
+                    profile_dir = self._explicit_user_data_dir
+                else:
+                    self._temp_profile_dir = tempfile.TemporaryDirectory(prefix="skygravity_chrome_")
+                    profile_dir = self._temp_profile_dir.name
 
-            deadline = time.monotonic() + self.startup_timeout_s
-            last_detail = "Timed out waiting for Chromium CDP endpoint"
-            while time.monotonic() < deadline:
-                if self._closing:
-                    self.close()
-                    return (False, "Chromium launch aborted: driver closed")
-                if self._proc.poll() is not None:
-                    rc = self._proc.returncode
-                    stderr_snippet = ""
-                    try:
-                        with open(stderr_log_path, "rb") as sf:
-                            stderr_snippet = sf.read(4096).decode("utf-8", errors="replace").strip()[:400]
-                    except Exception:
+                proxy_server_arg: str | None = None
+                proxy_bypass_arg: str | None = None
+                child_env = strip_proxy_env(self._env)
+                if self._proxy_config is not None:
+                    proxy_bypass_arg = self._proxy_config.chrome_bypass_list()
+                    if self._proxy_config.needs_local_forwarder:
+                        self._stop_proxy_forwarder()
+                        fwd = LocalAuthProxyForwarder(self._proxy_config)
+                        proxy_server_arg = fwd.start()
+                        self._proxy_forwarder = fwd
+                    else:
+                        proxy_server_arg = self._proxy_config.safe_url()
+
+                cmd = self.build_launch_args(
+                    exe,
+                    port,
+                    profile_dir,
+                    proxy_server=proxy_server_arg,
+                    proxy_bypass_list=proxy_bypass_arg,
+                )
+                stderr_log_path = os.path.join(profile_dir, "skygravity_chrome_stderr.log")
+                stderr_file: Any = None
+                try:
+                    if self._closing or self._close_gen != launch_gen:
+                        self._cleanup_failed_launch_locked()
+                        return (False, "Chromium launch aborted: driver is closing")
+                    stderr_file = open(stderr_log_path, "wb")
+                    popen_kwargs: dict[str, Any] = {
+                        "stdin": subprocess.DEVNULL,
+                        "stdout": subprocess.DEVNULL,
+                        "stderr": stderr_file,
+                        "env": child_env,
+                        "start_new_session": (sys.platform != "win32"),
+                    }
+                    if sys.platform == "win32":
+                        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                    self._proc = subprocess.Popen(cmd, **popen_kwargs)
+                except Exception as exc:
+                    if stderr_file is not None:
+                        try:
+                            stderr_file.close()
+                        except Exception:
+                            pass
+                    self._cleanup_failed_launch_locked()
+                    return (False, f"Failed to launch Chromium ({exe}): {exc}")
+                finally:
+                    if stderr_file is not None:
+                        try:
+                            stderr_file.close()
+                        except Exception:
+                            pass
+
+                self._owns_browser = True
+                self._cdp.close()
+                self._cdp = CDPBrowserBridge(
+                    endpoint_url=f"http://127.0.0.1:{port}",
+                    env=self._env,
+                    timeout_s=0.5,
+                    backoff_s=0.2,
+                    target_cache_ttl_s=0.25,
+                    max_tabs=self.max_tabs,
+                    enable_page_events=self.enable_page_events,
+                    auto_handle_dialogs=self.auto_handle_dialogs,
+                    trusted_click=self.trusted_click,
+                )
+
+                deadline = time.monotonic() + self.startup_timeout_s
+                last_detail = "Timed out waiting for Chromium CDP endpoint"
+                early_exit = False
+                while time.monotonic() < deadline:
+                    if self._closing or self._close_gen != launch_gen:
+                        self._cleanup_failed_launch_locked()
+                        return (False, "Chromium launch aborted: driver closed")
+                    if self._proc.poll() is not None:
+                        rc = self._proc.returncode
                         stderr_snippet = ""
-                    self.close()
-                    return (False, f"Chromium exited early (code={rc}): {stderr_snippet}")
-                ok, detail, pages = self._cdp.probe(force=True)
-                if ok and pages:
-                    tabs = self._cdp.list_tabs(force=False)
-                    if tabs:
-                        self._cdp.active_tab_id = tabs[0].tab_id
-                    return (True, detail)
-                last_detail = detail
-                time.sleep(0.08)
+                        try:
+                            with open(stderr_log_path, "rb") as sf:
+                                stderr_snippet = sf.read(4096).decode("utf-8", errors="replace").strip()[:400]
+                        except Exception:
+                            stderr_snippet = ""
+                        last_err = f"Chromium exited early (code={rc}): {stderr_snippet}"
+                        self._cleanup_failed_launch_locked()
+                        early_exit = True
+                        break
+                    ok, detail, pages = self._cdp.probe(force=True)
+                    if ok and pages:
+                        tabs = self._cdp.list_tabs(force=False)
+                        if tabs:
+                            self._cdp.active_tab_id = tabs[0].tab_id
+                        return (True, detail)
+                    last_detail = detail
+                    time.sleep(0.08)
 
-            self.close()
-            return (False, last_detail)
+                if early_exit:
+                    if launch_attempt == 0:
+                        continue
+                    return (False, last_err)
+
+                self._cleanup_failed_launch_locked()
+                return (False, last_detail)
+
+            return (False, last_err)
 
     def ensure_started(self) -> bool:
         if self._closing:
@@ -490,22 +525,10 @@ class CDPBrowserDriver:
 
     def close(self) -> None:
         """Close pooled WebSockets and terminate the managed Chromium process group if owned."""
+        self._close_gen += 1
         self._closing = True
         with self._lock:
-            self._cdp.close()
-            proc = self._proc
-            self._proc = None
-            owns = self._owns_browser
-            self._owns_browser = False
-            if owns and proc is not None:
-                self._terminate_process_tree(proc)
-                if proc.stderr is not None:
-                    try:
-                        proc.stderr.close()
-                    except Exception:
-                        pass
-            self._stop_proxy_forwarder()
-            self._cleanup_temp_profile()
+            self._cleanup_failed_launch_locked()
 
     def __enter__(self) -> CDPBrowserDriver:
         ok, detail = self.start()

@@ -897,5 +897,304 @@ class RealHeadlessChromeMultiTabE2ETests(unittest.IsolatedAsyncioTestCase):
             )
 
 
+class PhaseCReviewHardeningTests(unittest.IsolatedAsyncioTestCase):
+    """Regression tests for Phase C review fixes (M1–M5, L1–L2)."""
+
+    async def test_m1_canvas_tab_preserves_visual_nodes_and_updates_page_url(self) -> None:
+        from skygravity.core.contracts import SceneNode
+        from skygravity.perception.scene_graph import SceneGraph
+
+        sg = SceneGraph()
+        # Initial 0-DOM-node canvas observe with explicit page_url
+        sg.ingest_ax(
+            [],
+            screen_size=(1280, 720),
+            app_name="chromium",
+            window_title="WebGL Canvas",
+            page_url="https://canvas.example.com/map?z=12",
+            dhash=0x1111,
+        )
+        self.assertEqual(sg.page_url, "https://canvas.example.com/map?z=12")
+        sg.merge_visual_nodes(
+            [
+                SceneNode(
+                    id="v_zoom_in",
+                    role="button",
+                    label="Zoom In",
+                    norm_box=(80, 140, 30, 55),
+                    bbox_px=BBoxPx(100, 100, 40, 40),
+                    source="visual",
+                )
+            ],
+            dhash=0x1111,
+        )
+        self.assertTrue(any(n.source == "visual" for n in sg.nodes.values()))
+
+        # Subsequent 0-DOM-node observe on SAME URL + same dhash must PRESERVE visual node
+        sg.ingest_ax(
+            [],
+            screen_size=(1280, 720),
+            app_name="chromium",
+            window_title="WebGL Canvas",
+            page_url="https://canvas.example.com/map?z=12",
+            dhash=0x1111,
+        )
+        self.assertTrue(any(n.source == "visual" for n in sg.nodes.values()))
+
+        # Navigating to a DIFFERENT URL on 0-DOM-node canvas updates page_url and purges stale visual node
+        sg.ingest_ax(
+            [],
+            screen_size=(1280, 720),
+            app_name="chromium",
+            window_title="WebGL Canvas",
+            page_url="https://canvas.example.com/map?z=18",
+            dhash=0x1111,
+        )
+        self.assertEqual(sg.page_url, "https://canvas.example.com/map?z=18")
+        self.assertFalse(any(n.source == "visual" for n in sg.nodes.values()))
+
+    async def test_m3_and_l1_page_enable_retry_and_dialog_url_redaction(self) -> None:
+        from skygravity.drivers.cdp_bridge import _CDPWebSocketConnection
+
+        client = _CDPWebSocketConnection(
+            "ws://127.0.0.1:9222/devtools/page/TEST1",
+            enable_page_events=True,
+            auto_handle_dialogs=True,
+        )
+        client._sock = type("_FakeSock", (), {"settimeout": lambda self, _t: None})()  # type: ignore[assignment]
+
+        calls: list[str] = []
+
+        def fake_call_locked(method: str, params: Any, timeout: float) -> dict[str, Any]:
+            calls.append(method)
+            if method == "Page.enable" and calls.count("Page.enable") == 1:
+                raise RuntimeError("transient Page.enable error")
+            return {"ok": True}
+
+        client._call_locked = fake_call_locked  # type: ignore[method-assign]
+
+        # First call: Page.enable fails -> _page_events_enabled MUST remain False!
+        res1 = client.call("Runtime.evaluate", {"expression": "1"})
+        self.assertEqual(res1, {"ok": True})
+        self.assertFalse(client._page_events_enabled)
+
+        # Second call: retries Page.enable, succeeds -> _page_events_enabled becomes True
+        res2 = client.call("Runtime.evaluate", {"expression": "2"})
+        self.assertEqual(res2, {"ok": True})
+        self.assertTrue(client._page_events_enabled)
+        self.assertEqual(calls.count("Page.enable"), 2)
+
+        # Third call: Page.enable is NOT called again
+        client.call("Runtime.evaluate", {"expression": "3"})
+        self.assertEqual(calls.count("Page.enable"), 2)
+
+        # L1: dialog_events sanitizes URL query secrets
+        client._send_text_locked = lambda _txt: None  # type: ignore[method-assign]
+        client._maybe_handle_event_locked(
+            {
+                "method": "Page.javascriptDialogOpening",
+                "params": {
+                    "type": "alert",
+                    "message": "Hello",
+                    "url": "https://app.example.com/pay?access_token=SUPER_SECRET#frag",
+                },
+            }
+        )
+        self.assertEqual(len(client.dialog_events), 1)
+        stored_url = client.dialog_events[0]["url"]
+        self.assertNotIn("SUPER_SECRET", stored_url)
+        self.assertEqual(stored_url, "https://app.example.com/pay")
+
+    async def test_m4_concurrent_acting_and_reviewing_state_restoration_and_tab_action_lock(self) -> None:
+        from skygravity.core.contracts import ActionEnvelope, Command, SessionState
+        from skygravity.drivers import MockOSDriver
+        from skygravity.providers.decider import OfflineHeuristicDecider
+
+        orch = SkyGravityOrchestrator(
+            config=SkyGravityConfig(default_mode=ActionMode.BACKGROUND),
+            driver=MockOSDriver(),
+            decider=OfflineHeuristicDecider(),
+        )
+
+        # 1. Interleaved ACTING + REVIEWING in every completion order always restores IDLE
+        self.assertEqual(orch.state, SessionState.IDLE)
+        orch._enter_transient_state("acting")
+        self.assertEqual(orch.state, SessionState.ACTING)
+        orch._enter_transient_state("reviewing")
+        self.assertEqual(orch.state, SessionState.REVIEWING)
+        # Tab A finishes ACTING while Tab B is still REVIEWING -> stays REVIEWING!
+        orch._exit_transient_state("acting")
+        self.assertEqual(orch.state, SessionState.REVIEWING)
+        # Tab B finishes REVIEWING -> restores IDLE!
+        orch._exit_transient_state("reviewing")
+        self.assertEqual(orch.state, SessionState.IDLE)
+
+        # Reverse order: REVIEWING finishes while ACTING still in flight -> returns to ACTING, then IDLE
+        orch._enter_transient_state("reviewing")
+        orch._enter_transient_state("acting")
+        self.assertEqual(orch.state, SessionState.REVIEWING)
+        orch._exit_transient_state("reviewing")
+        self.assertEqual(orch.state, SessionState.ACTING)
+        orch._exit_transient_state("acting")
+        self.assertEqual(orch.state, SessionState.IDLE)
+
+        # 2. Per-tab action_lock serializes concurrent envelopes targeting the SAME tab
+        sess = orch._get_or_create_tab_session("tab-serial")
+        in_flight = 0
+        max_concurrent = 0
+
+        orig_body = orch._execute_envelope_body
+
+        async def traced_body(envelope: ActionEnvelope, **kwargs: Any) -> Any:
+            nonlocal in_flight, max_concurrent
+            in_flight += 1
+            max_concurrent = max(max_concurrent, in_flight)
+            await asyncio.sleep(0.05)
+            in_flight -= 1
+            return await orig_body(envelope, **kwargs)
+
+        orch._execute_envelope_body = traced_body  # type: ignore[method-assign]
+        try:
+            env1 = ActionEnvelope(command_id="c1", scene_revision=0, command=Command(verb="wait", ttl_ms=1), tab_id="tab-serial")
+            env2 = ActionEnvelope(command_id="c2", scene_revision=0, command=Command(verb="wait", ttl_ms=1), tab_id="tab-serial")
+            res1, res2 = await asyncio.gather(orch.execute_envelope(env1), orch.execute_envelope(env2))
+            self.assertTrue(res1.ok and res2.ok)
+            self.assertEqual(max_concurrent, 1)
+            self.assertFalse(sess.action_lock.locked())
+        finally:
+            orch._execute_envelope_body = orig_body  # type: ignore[method-assign]
+
+    async def test_l2_mcp_serve_stdio_closes_orchestrator_once(self) -> None:
+        from skygravity.drivers import MockOSDriver
+        from skygravity.providers.decider import OfflineHeuristicDecider
+
+        orch = SkyGravityOrchestrator(
+            config=SkyGravityConfig(default_mode=ActionMode.BACKGROUND),
+            driver=MockOSDriver(),
+            decider=OfflineHeuristicDecider(),
+        )
+        close_calls = 0
+        orig_close = orch.close
+
+        def counting_close() -> None:
+            nonlocal close_calls
+            close_calls += 1
+            orig_close()
+
+        orch.close = counting_close  # type: ignore[method-assign]
+        mcp = SkyGravityMCPServer(orch)
+
+        # serve_streams called with close_on_exit=False (as serve_stdio now does) does NOT close;
+        # serve_streams with close_on_exit=True closes exactly once.
+        class _EmptyReader:
+            async def readline(self) -> bytes:
+                return b""
+
+        class _DummyWriter:
+            def write(self, data: bytes) -> None:
+                return
+
+            async def drain(self) -> None:
+                return
+
+            def close(self) -> None:
+                return
+
+        await mcp.serve_streams(_EmptyReader(), _DummyWriter(), close_on_exit=False)
+        self.assertEqual(close_calls, 0)
+        await mcp.serve_streams(_EmptyReader(), _DummyWriter(), close_on_exit=True)
+        self.assertEqual(close_calls, 1)
+
+    async def test_m2_and_m5_real_chrome_scrolled_bordered_iframe_click_and_driver_restart(self) -> None:
+        chrome_bin = find_chromium_executable()
+        if not chrome_bin:
+            self.skipTest("No Chromium/Google Chrome executable available in environment")
+
+        class _ScrolledIframeHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path == "/inner":
+                    html = (
+                        '<!doctype html><html><body style="margin:0;padding:8px;">'
+                        '<button id="inner_btn" type="button" '
+                        'style="width:160px;height:40px;" '
+                        'onclick="document.getElementById(\'inner_out\').textContent=\'ScrolledIframe:\'+event.isTrusted">'
+                        "Deep Iframe Button</button>"
+                        '<h2 id="inner_out">Init</h2></body></html>'
+                    )
+                else:
+                    # 1000px spacer forces el.scrollIntoView() to scroll the outer document!
+                    # 12px border exercises clientLeft/clientTop offset math!
+                    html = (
+                        '<!doctype html><html><head><title>ScrolledIframeHost</title></head>'
+                        '<body style="margin:0;padding:0;">'
+                        '<div style="height:1000px;">Spacer</div>'
+                        '<iframe id="deep_frame" src="/inner" '
+                        'style="width:300px;height:140px;border:12px solid #333;margin-left:40px;"></iframe>'
+                        "</body></html>"
+                    )
+                body = html.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        httpd = _ThreadedHTTPServer(("127.0.0.1", 0), _ScrolledIframeHandler)
+        port = httpd.server_address[1]
+        thr = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thr.start()
+        self.addCleanup(httpd.shutdown)
+        self.addCleanup(httpd.server_close)
+
+        driver = CDPBrowserDriver(headless=True, width=1024, height=600, auto_launch=True)
+        self.addCleanup(driver.close)
+
+        # 1. Start Chrome, close it, then RESTART the SAME driver instance (M5)
+        ok1, detail1 = await asyncio.to_thread(driver.start)
+        self.assertTrue(ok1, f"Initial start failed: {detail1}")
+        await asyncio.to_thread(driver.close)
+        self.assertFalse(driver.is_running)
+
+        ok2, detail2 = await asyncio.to_thread(driver.start)
+        self.assertTrue(ok2, f"Restart after close() failed (M5): {detail2}")
+        self.assertTrue(driver.is_running)
+
+        # 2. Navigate to scrolled + bordered iframe page, scroll down to observe iframe button,
+        # then scroll back up to top (y=0) and trusted-click so scrollIntoView() MUST scroll outer page!
+        cfg = SkyGravityConfig()
+        cfg.models.decider_model = "offline"
+        orch = SkyGravityOrchestrator(config=cfg, driver=driver)
+        opened = await orch.open_tab(f"http://127.0.0.1:{port}/host", wait_until="load")
+        self.assertTrue(opened["ok"], opened)
+        tid = opened["tab"]["tab_id"]
+
+        # scroll_tab(0, -8) scrolls DOWN by 960px so iframe enters viewport
+        await asyncio.to_thread(driver.cdp.scroll_tab, 0, -8, tab_id=tid)
+        obs, _ = await orch.observe(tab_id=tid, include_frame=False)
+        btn_node = next((n for n in obs.nodes if "Deep Iframe Button" in n.get("label", "")), None)
+        self.assertIsNotNone(btn_node, f"Deep Iframe Button not observed: {obs.nodes}")
+        # Scroll BACK UP to y=0 so act_node's scrollIntoView shifts outer iframe bounding rect!
+        await asyncio.to_thread(driver.cdp.scroll_tab, 0, 8, tab_id=tid)
+
+        # Now click the iframe button while outer page is at scrollY=0 -> scrollIntoView scrolls outer page AND trusted click must hit!
+        out = await orch.execute_lines(
+            [f"click #{btn_node['id']}"],
+            scene_revision=obs.scene_revision,
+            tab_id=tid,
+        )
+        self.assertTrue(out[0].ok, f"Scrolled bordered iframe trusted click failed: {out[0]}")
+        self.assertEqual(out[0].detail, "cdp_click")
+
+        obs_after, _ = await orch.observe(tab_id=tid, include_frame=False)
+        labels_after = [n.get("label", "") for n in obs_after.nodes]
+        self.assertTrue(
+            any("ScrolledIframe:true" in lbl for lbl in labels_after),
+            f"Expected ScrolledIframe:true in {labels_after}",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

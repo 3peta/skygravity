@@ -22,6 +22,7 @@ from typing import Any, Callable, Mapping, Sequence
 from PIL import Image
 
 from skygravity.core.contracts import BBoxPx, BrowserTab, Command, Frame, RawAXNode, SceneNode, clean_ui_text
+from skygravity.perception.page_profiles import sanitize_page_url
 from ._utils import compute_dhash
 
 DEFAULT_CDP_URL = "http://127.0.0.1:9222"
@@ -183,7 +184,9 @@ _DOM_EXTRACT_JS = r"""
           if (idoc) {
             const ir = el.getBoundingClientRect();
             if (ir && ir.width >= 2 && ir.height >= 2) {
-              collectRoot(idoc, offsetX + ir.left, offsetY + ir.top, prefixPath + '/iframe[' + i + ']', depth + 1);
+              const bx = el.clientLeft || 0;
+              const by = el.clientTop || 0;
+              collectRoot(idoc, offsetX + ir.left + bx, offsetY + ir.top + by, prefixPath + '/iframe[' + i + ']', depth + 1);
             }
           }
         } catch (_) {}
@@ -538,7 +541,7 @@ class _CDPWebSocketConnection:
             {
                 "type": dlg_type,
                 "message": dlg_msg[:240],
-                "url": dlg_url,
+                "url": sanitize_page_url(dlg_url),
                 "accept": accept,
                 "handled": handled,
                 "timestamp": time.time(),
@@ -596,9 +599,9 @@ class _CDPWebSocketConnection:
                     and "/devtools/page/" in self._path
                     and method != "Page.enable"
                 ):
-                    self._page_events_enabled = True
                     try:
                         self._call_locked("Page.enable", {}, min(t, 1.5))
+                        self._page_events_enabled = True
                     except Exception:
                         pass
 
@@ -1845,7 +1848,7 @@ class CDPBrowserBridge:
   const aid = {aid_js};
   const wantTrusted = {trusted_js};
   {css_esc_js}
-  const findDeep = (root, ox, oy, depth) => {{
+  const findDeep = (root, frames, depth) => {{
     if (!root || depth > 6) return null;
     try {{
       let el = ref ? root.querySelector('[data-sky-ref="' + cssEsc(ref) + '"]') : null;
@@ -1854,7 +1857,7 @@ class CDPBrowserBridge:
           || root.querySelector('[id="' + cssEsc(aid) + '"]')
           || root.querySelector('[data-testid="' + cssEsc(aid) + '"]');
       }}
-      if (el) return {{el, ox, oy}};
+      if (el) return {{el, frames}};
       const stack = [];
       const kids = root.children || [];
       for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
@@ -1862,14 +1865,13 @@ class CDPBrowserBridge:
         const cur = stack.pop();
         if (!cur) continue;
         if (cur.shadowRoot) {{
-          const hit = findDeep(cur.shadowRoot, ox, oy, depth + 1);
+          const hit = findDeep(cur.shadowRoot, frames, depth + 1);
           if (hit) return hit;
         }}
         if ((cur.tagName || '').toLowerCase() === 'iframe') {{
           try {{
             if (cur.contentDocument) {{
-              const ir = cur.getBoundingClientRect();
-              const hit = findDeep(cur.contentDocument, ox + ir.left, oy + ir.top, depth + 1);
+              const hit = findDeep(cur.contentDocument, frames.concat([cur]), depth + 1);
               if (hit) return hit;
             }}
           }} catch (_) {{}}
@@ -1880,7 +1882,7 @@ class CDPBrowserBridge:
     }} catch (_) {{}}
     return null;
   }};
-  const found = findDeep(document, 0, 0, 0);
+  const found = findDeep(document, [], 0);
   const el = found ? found.el : null;
   if (!el) return {{ok: false, detail: 'cdp_element_not_found'}};
   const verb = {verb_js};
@@ -1889,14 +1891,24 @@ class CDPBrowserBridge:
     return {{ok: true, detail: 'cdp_focused'}};
   }}
   if (verb === 'click' || verb === 'double') {{
+    for (const fr of (found.frames || [])) {{
+      try {{ fr.scrollIntoView({{block: 'center', inline: 'nearest'}}); }} catch (_) {{}}
+    }}
     el.scrollIntoView({{block: 'nearest', inline: 'nearest'}});
     if (wantTrusted) {{
+      let ox = 0;
+      let oy = 0;
+      for (const fr of (found.frames || [])) {{
+        const ir = fr.getBoundingClientRect();
+        ox += ir.left + (fr.clientLeft || 0);
+        oy += ir.top + (fr.clientTop || 0);
+      }}
       const r = el.getBoundingClientRect();
       if (r && r.width >= 1 && r.height >= 1) {{
         return {{
           ok: true,
           detail: 'cdp_trusted_coords',
-          trusted_xy: [found.ox + r.left + r.width / 2, found.oy + r.top + r.height / 2]
+          trusted_xy: [ox + r.left + r.width / 2, oy + r.top + r.height / 2]
         }};
       }}
     }}

@@ -1467,7 +1467,7 @@ class SkyGravityMCPServer:
                 reader: Any = _ThreadStdinReader(sys.stdin.buffer)
                 writer: Any = _SyncStdoutWriter(sys.stdout.buffer)
                 serve_task = asyncio.create_task(
-                    self.serve_streams(reader, writer, close_on_exit=close_on_exit)
+                    self.serve_streams(reader, writer, close_on_exit=False)
                 )
                 try:
                     await serve_task
@@ -1487,7 +1487,7 @@ class SkyGravityMCPServer:
             )
             writer = asyncio.StreamWriter(write_transport, write_protocol, reader, loop)
             serve_task = asyncio.create_task(
-                self.serve_streams(reader, writer, close_on_exit=close_on_exit)
+                self.serve_streams(reader, writer, close_on_exit=False)
             )
             try:
                 await serve_task

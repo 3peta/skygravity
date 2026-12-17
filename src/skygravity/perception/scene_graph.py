@@ -339,6 +339,7 @@ class SceneGraph:
         canvas_dirty_rect: BBoxPx | None = None,
         max_nodes: int = 120,
         dhash: int = 0,
+        page_url: str = "",
     ) -> SceneDelta:
         ts = time.monotonic() if now is None else float(now)
         sw, sh = int(screen_size[0]), int(screen_size[1])
@@ -346,7 +347,7 @@ class SceneGraph:
 
         raw_app = next((r.app_name for r in raw_nodes if r.app_name), "")
         raw_win = next((r.window_title for r in raw_nodes if r.window_title), "")
-        raw_page_url = next((r.page_url for r in raw_nodes if r.page_url), "")
+        raw_page_url = next((r.page_url for r in raw_nodes if r.page_url), "") or str(page_url or "").strip()
         eff_app = app_name or raw_app or self.app_name
         eff_win = window_title or raw_win or self.window_title
 

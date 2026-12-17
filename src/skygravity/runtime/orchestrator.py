@@ -66,6 +66,7 @@ class TabSession:
     rev_order: deque[int] = dataclasses.field(default_factory=lambda: deque(maxlen=64))
     last_canvas_crop: Frame | None = None
     lock: asyncio.Lock = dataclasses.field(default_factory=asyncio.Lock)
+    action_lock: asyncio.Lock = dataclasses.field(default_factory=asyncio.Lock)
 
 
 class SkyGravityOrchestrator:
@@ -158,6 +159,8 @@ class SkyGravityOrchestrator:
         self._lease_lock = threading.RLock()
         self.active_tab_id: str = ""
         self._active_action_count: int = 0
+        self._reviewing_count: int = 0
+        self._base_state: str = SessionState.IDLE
         self._pre_acting_state: str = SessionState.IDLE
         self._last_decider_tab_id: str = ""
         self._last_decider_scene_rev: int = 0
@@ -1120,17 +1123,22 @@ class SkyGravityOrchestrator:
             screen_size = self.driver.get_screen_size()
             now_mono = time.monotonic()
 
-            raw_nodes = await asyncio.to_thread(
-                cdp.read_dom_nodes,
-                active_window={
+            read_kwargs: dict[str, Any] = {
+                "active_window": {
                     "app_name": "chromium",
                     "window_title": tab.title,
                     "window_id": tab.tab_id,
                     "pid": 0,
                 },
-                max_nodes=250,
-                tab_id=tab.tab_id,
-            )
+                "max_nodes": 250,
+                "tab_id": tab.tab_id,
+            }
+            if tab.url:
+                tab_root, tab_excludes = self._resolve_cdp_scope(tab.url)
+                if tab_root or tab_excludes:
+                    read_kwargs["root_selector"] = tab_root
+                    read_kwargs["exclude_selectors"] = tab_excludes
+            raw_nodes = await asyncio.to_thread(cdp.read_dom_nodes, **read_kwargs)
 
             frame: Frame | None = None
             changed_frac = 0.0
@@ -1163,9 +1171,8 @@ class SkyGravityOrchestrator:
                 scroll_debounce_s=self.config.scroll_debounce_s,
                 canvas_dirty_rect=canvas_rect,
                 dhash=frame_dhash,
+                page_url=eff_url,
             )
-            if eff_url and not session.scene_graph.page_url:
-                session.scene_graph.page_url = eff_url
 
             page_key = normalize_page_key(
                 session.scene_graph.page_url,
@@ -2128,6 +2135,36 @@ class SkyGravityOrchestrator:
                 self.metrics["last_error"] = outcome.detail
         return outcome
 
+    def _enter_transient_state(self, kind: str) -> None:
+        """Enter ACTING or REVIEWING with ref-counting so concurrent multi-tab calls never corrupt SessionState."""
+        if (
+            self._active_action_count == 0
+            and self._reviewing_count == 0
+            and self.state not in {SessionState.ACTING, SessionState.REVIEWING}
+        ):
+            self._base_state = self.state
+            self._pre_acting_state = self.state
+        if kind == "reviewing":
+            self._reviewing_count += 1
+        else:
+            self._active_action_count += 1
+        if self.state not in {SessionState.PAUSED, SessionState.TERMINATED}:
+            self.state = SessionState.REVIEWING if self._reviewing_count > 0 else SessionState.ACTING
+
+    def _exit_transient_state(self, kind: str) -> None:
+        """Exit ACTING or REVIEWING and restore base state only when all concurrent operations finish."""
+        if kind == "reviewing":
+            self._reviewing_count = max(0, self._reviewing_count - 1)
+        else:
+            self._active_action_count = max(0, self._active_action_count - 1)
+        if self.state in {SessionState.ACTING, SessionState.REVIEWING}:
+            if self._reviewing_count > 0:
+                self.state = SessionState.REVIEWING
+            elif self._active_action_count > 0:
+                self.state = SessionState.ACTING
+            else:
+                self.state = self._base_state
+
     async def execute_envelope(
         self,
         envelope: ActionEnvelope,
@@ -2164,6 +2201,32 @@ class SkyGravityOrchestrator:
             eff_tab_id = self.active_tab_id
             tab_sess = self._get_or_create_tab_session(eff_tab_id)
 
+        if tab_sess is not None:
+            async with tab_sess.action_lock:
+                return await self._execute_envelope_body(
+                    envelope,
+                    eff_tab_id=eff_tab_id,
+                    tab_sess=tab_sess,
+                    t0=t0,
+                    from_mcp=from_mcp,
+                )
+        return await self._execute_envelope_body(
+            envelope,
+            eff_tab_id=eff_tab_id,
+            tab_sess=None,
+            t0=t0,
+            from_mcp=from_mcp,
+        )
+
+    async def _execute_envelope_body(
+        self,
+        envelope: ActionEnvelope,
+        *,
+        eff_tab_id: str | None,
+        tab_sess: TabSession | None,
+        t0: float,
+        from_mcp: bool = False,
+    ) -> ExecOutcome:
         sg = tab_sess.scene_graph if tab_sess is not None else self.scene_graph
         eff_ring = tab_sess.ring if tab_sess is not None else self.ring
         eff_resolver = tab_sess.resolver if tab_sess is not None else self.resolver
@@ -2408,8 +2471,7 @@ class SkyGravityOrchestrator:
                 else None
             )
 
-            prev_state = self.state
-            self.state = SessionState.REVIEWING
+            self._enter_transient_state("reviewing")
             try:
                 confirmed = await self.overlay.request_confirmation(
                     envelope.command_id,
@@ -2418,8 +2480,7 @@ class SkyGravityOrchestrator:
                     responder=responder_fn,
                 )
             finally:
-                if self.state == SessionState.REVIEWING:
-                    self.state = prev_state
+                self._exit_transient_state("reviewing")
 
             if self.state in {SessionState.PAUSED, SessionState.TERMINATED}:
                 return self._record_outcome_metrics(
@@ -2678,10 +2739,7 @@ class SkyGravityOrchestrator:
         last_verify: VerifyVerdict | None = None
         is_browser_tab_exec = (eff_tab_id is not None) or (getattr(self.driver, "platform_name", "") == "browser")
 
-        if self._active_action_count == 0:
-            self._pre_acting_state = self.state
-            self.state = SessionState.ACTING
-        self._active_action_count += 1
+        self._enter_transient_state("acting")
         try:
             for attempt in range(max_attempts):
                 if self.check_interrupts() is not None or self.state in {SessionState.PAUSED, SessionState.TERMINATED}:
@@ -2879,9 +2937,7 @@ class SkyGravityOrchestrator:
                 if verify is None or verify.status != "contradicted":
                     break
         finally:
-            self._active_action_count = max(0, self._active_action_count - 1)
-            if self._active_action_count == 0 and self.state == SessionState.ACTING:
-                self.state = self._pre_acting_state
+            self._exit_transient_state("acting")
 
         return self._record_outcome_metrics(
             ExecOutcome(
