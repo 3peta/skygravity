@@ -1533,6 +1533,198 @@ class PhaseCReviewHardeningTests(unittest.IsolatedAsyncioTestCase):
             [("Target.createTarget", {"url": "https://example.com", "background": True, "newWindow": True})],
         )
 
+    async def test_sky_observe_prefer_main_and_compact_unit(self) -> None:
+        from skygravity.core.contracts import RawAXNode
+        from skygravity.drivers.mock import MockOSDriver
+        from skygravity.providers.decider import OfflineHeuristicDecider
+
+        class _LandmarkMockDriver(MockOSDriver):
+            def read_ax_tree(self, exclude_apps: tuple[str, ...] = (), max_nodes: int = 250) -> list[RawAXNode]:
+                nodes: list[RawAXNode] = []
+                # 30 header/nav links first (mimics nav-heavy news sites like TechCrunch)
+                for i in range(30):
+                    nodes.append(
+                        RawAXNode(
+                            window_id="win_news",
+                            raw_role="cdp:link",
+                            role="link",
+                            label=f"Nav Menu {i}",
+                            automation_id=f"nav_{i}",
+                            bbox_px=BBoxPx(10 + (i % 10) * 80, 10 + (i // 10) * 24, 70, 20),
+                            enabled=True,
+                            landmark="chrome",
+                        )
+                    )
+                # 5 main article headlines + 1 confirm button inside <main>
+                for i in range(5):
+                    nodes.append(
+                        RawAXNode(
+                            window_id="win_news",
+                            raw_role="cdp:link",
+                            role="link",
+                            label=f"Breaking AI Headline {i}",
+                            automation_id=f"art_{i}",
+                            bbox_px=BBoxPx(100, 200 + i * 40, 420, 28),
+                            enabled=True,
+                            landmark="main",
+                        )
+                    )
+                nodes.append(
+                    RawAXNode(
+                        window_id="win_news",
+                        raw_role="cdp:button",
+                        role="button",
+                        label="公開 (Publish)",
+                        automation_id="btn_pub",
+                        bbox_px=BBoxPx(100, 450, 140, 32),
+                        enabled=True,
+                        landmark="main",
+                    )
+                )
+                return nodes
+
+        orch = SkyGravityOrchestrator(
+            config=SkyGravityConfig(default_mode=ActionMode.BACKGROUND),
+            driver=_LandmarkMockDriver(),
+            decider=OfflineHeuristicDecider(),
+        )
+        mcp = SkyGravityMCPServer(orch)
+
+        # Without prefer_main, max_nodes=8 is consumed by the first 8 nav links
+        res_plain = await mcp._handle_tool_call(
+            {"name": "sky_observe", "arguments": {"max_nodes": 8, "include_delta": False}}
+        )
+        p_plain = res_plain["structuredContent"]
+        self.assertTrue(all(n["label"].startswith("Nav Menu") for n in p_plain["nodes"]))
+
+        # With prefer_main=True + compact=True, all 6 main-landmark nodes come first & payload shrinks sharply
+        res_main = await mcp._handle_tool_call(
+            {
+                "name": "sky_observe",
+                "arguments": {"max_nodes": 8, "prefer_main": True, "compact": True, "include_delta": False},
+            }
+        )
+        p_main = res_main["structuredContent"]
+        labels = [n["label"] for n in p_main["nodes"]]
+        for i in range(5):
+            self.assertIn(f"Breaking AI Headline {i}", labels[:6])
+        self.assertIn("公開 (Publish)", labels[:6])
+        self.assertNotIn("dhash", p_main)
+        self.assertNotIn("screen_size", p_main)
+        self.assertTrue(all("norm_box" not in n for n in p_main["nodes"]))
+        pub_node = next(n for n in p_main["nodes"] if n["label"] == "公開 (Publish)")
+        self.assertEqual(pub_node.get("risk"), "confirm")
+        self.assertTrue(str(pub_node.get("id", "")).startswith("e_"))
+
+        # Compact JSON must be substantially smaller than full JSON for the same nodes
+        res_full_main = await mcp._handle_tool_call(
+            {
+                "name": "sky_observe",
+                "arguments": {"max_nodes": 8, "prefer_main": True, "compact": False, "include_delta": False},
+            }
+        )
+        full_len = len(json.dumps(res_full_main["structuredContent"], ensure_ascii=False))
+        compact_len = len(json.dumps(p_main, ensure_ascii=False))
+        self.assertLess(compact_len, full_len * 0.75)
+
+    async def test_live_chrome_prefer_main_and_compact_all_tabs(self) -> None:
+        from skygravity.providers.decider import OfflineHeuristicDecider
+
+        if not find_chromium_executable():
+            self.skipTest("No Chromium/Google Chrome executable available")
+
+        nav_items = "".join(f'<a href="#nav{i}">TopNavItem{i}</a> ' for i in range(35))
+        page_a = (
+            f"<!doctype html><html><head><title>News Site A</title></head><body>"
+            f"<header><nav>{nav_items}</nav></header>"
+            f"<main><article>"
+            f'<a href="#story-a">Main Story Alpha Headline</a>'
+            f'<button id="btn-a" onclick="document.title=\'Clicked Alpha\'">Read Alpha</button>'
+            f"</article></main></body></html>"
+        ).encode("utf-8")
+        page_b = (
+            f"<!doctype html><html><head><title>News Site B</title></head><body>"
+            f"<header><nav>{nav_items}</nav></header>"
+            f"<main><article>"
+            f'<a href="#story-b">Main Story Beta Headline</a>'
+            f"</article></main></body></html>"
+        ).encode("utf-8")
+
+        class _NewsHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                body = page_b if self.path.startswith("/b") else page_a
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args: Any) -> None:
+                return
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _NewsHandler)
+        port = srv.server_address[1]
+        thr = threading.Thread(target=srv.serve_forever, daemon=True)
+        thr.start()
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(srv.server_close)
+
+        driver = CDPBrowserDriver(headless=True, width=1024, height=700, startup_timeout_s=15.0)
+        try:
+            ok, detail = await asyncio.to_thread(driver.start)
+            self.assertTrue(ok, f"Chrome failed to start: {detail}")
+            orch = SkyGravityOrchestrator(
+                config=SkyGravityConfig(default_mode=ActionMode.BACKGROUND),
+                driver=driver,
+                decider=OfflineHeuristicDecider(),
+            )
+            mcp = SkyGravityMCPServer(orch)
+            t_a = await orch.open_tab(f"http://127.0.0.1:{port}/a", wait_until="load")
+            t_b = await orch.open_tab(f"http://127.0.0.1:{port}/b", wait_until="load")
+            self.assertTrue(t_a["ok"] and t_b["ok"])
+
+            # Observe all tabs with prefer_main=True, compact=True, max_nodes=8
+            res_compact = await mcp._handle_tool_call(
+                {
+                    "name": "sky_observe",
+                    "arguments": {
+                        "all_tabs": True,
+                        "max_nodes": 8,
+                        "prefer_main": True,
+                        "compact": True,
+                        "include_delta": False,
+                    },
+                }
+            )
+            self.assertFalse(res_compact["isError"])
+            pc = res_compact["structuredContent"]
+            tab_a_entry = next(t for t in pc["tabs"] if t["tab_id"] == t_a["tab"]["tab_id"])
+            tab_b_entry = next(t for t in pc["tabs"] if t["tab_id"] == t_b["tab"]["tab_id"])
+            labels_a = [n["label"] for n in tab_a_entry["nodes"]]
+            labels_b = [n["label"] for n in tab_b_entry["nodes"]]
+            self.assertIn("Main Story Alpha Headline", labels_a)
+            self.assertIn("Read Alpha", labels_a)
+            self.assertIn("Main Story Beta Headline", labels_b)
+            self.assertTrue(all("norm_box" not in n for n in tab_a_entry["nodes"]))
+
+            # Node ID from compact output remains directly actionable via sky_act
+            btn_a = next(n for n in tab_a_entry["nodes"] if n["label"] == "Read Alpha")
+            act_res = await mcp._handle_tool_call(
+                {
+                    "name": "sky_act",
+                    "arguments": {
+                        "lines": [f"click #{btn_a['id']}"],
+                        "tab_id": t_a["tab"]["tab_id"],
+                        "scene_revision": tab_a_entry["scene_revision"],
+                    },
+                }
+            )
+            self.assertFalse(act_res["isError"], act_res)
+            obs_after, _ = await orch.observe(tab_id=t_a["tab"]["tab_id"], include_frame=False)
+            self.assertEqual(obs_after.window_title, "Clicked Alpha")
+        finally:
+            await asyncio.to_thread(driver.close)
+
 
 if __name__ == "__main__":
     unittest.main()

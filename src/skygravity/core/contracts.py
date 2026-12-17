@@ -90,6 +90,7 @@ class RawAXNode:
     pid: int = 0
     native_handle: Any = None
     page_url: str = ""
+    landmark: str = ""  # "main" | "chrome" | ""
 
 
 @dataclass(slots=True)
@@ -117,6 +118,7 @@ class SceneNode:
     native_handle: Any = field(default=None, repr=False)
     automation_id: str = ""
     page_url: str = ""
+    landmark: str = ""  # "main" | "chrome" | ""
 
     def to_wire_dict(self) -> dict[str, Any]:
         """Compact JSON representation sent to Gemini Live / MCP clients."""

@@ -447,6 +447,7 @@ class SceneGraph:
                 native_handle=raw.native_handle,
                 automation_id=raw.automation_id,
                 page_url=raw.page_url,
+                landmark=raw.landmark,
             )
             built_nodes.append(node)
 

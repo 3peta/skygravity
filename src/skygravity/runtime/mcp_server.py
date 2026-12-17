@@ -172,6 +172,16 @@ MCP_TOOLS: tuple[dict[str, Any], ...] = (
                     "description": "Include the SceneDelta object in the response (default: true). When interactive_only/filter_text/max_nodes are set, delta.added/updated are also filtered and capped; set include_delta=false to omit delta entirely.",
                     "default": True,
                 },
+                "prefer_main": {
+                    "type": "boolean",
+                    "description": "When true, prioritize nodes inside <main>/[role=main]/<article> landmarks ahead of <nav>/<header>/<footer>/<aside> chrome when ordering and capping via max_nodes.",
+                    "default": False,
+                },
+                "compact": {
+                    "type": "boolean",
+                    "description": "When true, strip coordinates (norm_box) and redundant metadata from returned nodes and tab envelopes to minimize payload size for multi-tab reading while keeping actionable node IDs and risk flags.",
+                    "default": False,
+                },
             },
         },
     },
@@ -808,6 +818,8 @@ class SkyGravityMCPServer:
             need_frame = include_image or inline_image_b64 or (validated_save_path is not None)
             include_delta = bool(args.get("include_delta", True))
             interactive_only = bool(args.get("interactive_only", False))
+            prefer_main = bool(args.get("prefer_main", False))
+            compact = bool(args.get("compact", False))
             filter_text = str(args.get("filter_text") or "").strip().lower()
             raw_max_nodes = args.get("max_nodes")
             max_nodes_cap: int | None = None
@@ -841,7 +853,57 @@ class SkyGravityMCPServer:
                     or n.get("role") in interactive_roles
                 )
 
-            def _filter_nodes(raw_nodes_list: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            def _landmark_map_for_tab(tid: str | None) -> dict[str, str]:
+                if not prefer_main:
+                    return {}
+                sessions = getattr(self.orchestrator, "_tab_sessions", None)
+                sg = None
+                if tid and isinstance(sessions, dict) and tid in sessions:
+                    sg = getattr(sessions[tid], "scene_graph", None)
+                if sg is None:
+                    sg = getattr(self.orchestrator, "scene_graph", None)
+                if sg is None:
+                    return {}
+                return {
+                    nid: lm
+                    for nid, node in sg.nodes.items()
+                    if (lm := getattr(node, "landmark", ""))
+                }
+
+            def _landmark_rank(n: dict[str, Any], lmap: dict[str, str]) -> int:
+                lm = lmap.get(str(n.get("id") or ""), "")
+                if lm == "main":
+                    return 0
+                if lm == "chrome":
+                    return 2
+                return 1
+
+            def _compact_node(n: dict[str, Any]) -> dict[str, Any]:
+                out: dict[str, Any] = {
+                    "id": n.get("id", ""),
+                    "role": n.get("role", ""),
+                    "label": n.get("label", ""),
+                }
+                if n.get("value"):
+                    out["value"] = n["value"]
+                if n.get("editable") is True:
+                    out["editable"] = True
+                if n.get("focused") is True:
+                    out["focused"] = True
+                if n.get("enabled") is False:
+                    out["enabled"] = False
+                if n.get("risk") and n.get("risk") != "safe":
+                    out["risk"] = n["risk"]
+                if n.get("dialog"):
+                    out["dialog"] = n["dialog"]
+                return out
+
+            def _filter_nodes(
+                raw_nodes_list: list[dict[str, Any]],
+                *,
+                landmark_map: dict[str, str] | None = None,
+            ) -> list[dict[str, Any]]:
+                lmap = landmark_map or {}
                 out_nodes = list(raw_nodes_list)
                 if interactive_only:
                     out_nodes = [n for n in out_nodes if _is_interactive(n)]
@@ -855,20 +917,51 @@ class SkyGravityMCPServer:
                         )
                     ]
                 if max_nodes_cap is not None and len(out_nodes) > max_nodes_cap:
-                    ranked = sorted(
-                        enumerate(out_nodes),
-                        key=lambda item: (
-                            0
-                            if item[1].get("focused") is True
-                            else (1 if _is_interactive(item[1]) else 2),
-                            item[0],
-                        ),
-                    )
-                    kept_indices = {idx for idx, _ in ranked[:max_nodes_cap]}
-                    out_nodes = [n for idx, n in enumerate(out_nodes) if idx in kept_indices]
+                    if prefer_main:
+                        ranked = sorted(
+                            enumerate(out_nodes),
+                            key=lambda item: (
+                                0 if item[1].get("focused") is True else 1,
+                                _landmark_rank(item[1], lmap),
+                                0 if _is_interactive(item[1]) else 1,
+                                item[0],
+                            ),
+                        )
+                        kept = sorted(
+                            ranked[:max_nodes_cap],
+                            key=lambda item: (_landmark_rank(item[1], lmap), item[0]),
+                        )
+                        out_nodes = [item[1] for item in kept]
+                    else:
+                        ranked = sorted(
+                            enumerate(out_nodes),
+                            key=lambda item: (
+                                0
+                                if item[1].get("focused") is True
+                                else (1 if _is_interactive(item[1]) else 2),
+                                item[0],
+                            ),
+                        )
+                        kept_indices = {idx for idx, _ in ranked[:max_nodes_cap]}
+                        out_nodes = [n for idx, n in enumerate(out_nodes) if idx in kept_indices]
+                elif prefer_main and lmap:
+                    out_nodes = [
+                        item[1]
+                        for item in sorted(
+                            enumerate(out_nodes),
+                            key=lambda item: (_landmark_rank(item[1], lmap), item[0]),
+                        )
+                    ]
+                if compact:
+                    out_nodes = [_compact_node(n) for n in out_nodes]
                 return out_nodes
 
-            def _filter_delta(raw_delta: dict[str, Any], full_nodes: list[dict[str, Any]]) -> dict[str, Any]:
+            def _filter_delta(
+                raw_delta: dict[str, Any],
+                full_nodes: list[dict[str, Any]],
+                *,
+                landmark_map: dict[str, str] | None = None,
+            ) -> dict[str, Any]:
                 out_delta = dict(raw_delta)
                 # On initial observation, `nodes` already contains the snapshot, so duplicating
                 # all nodes in `delta.added` doubles payload size (especially for all_tabs=True).
@@ -877,14 +970,14 @@ class SkyGravityMCPServer:
                     if isinstance(raw_init_added, list) and raw_init_added:
                         out_delta["added_total"] = len(raw_init_added)
 
-                has_filter = interactive_only or bool(filter_text) or (max_nodes_cap is not None)
+                has_filter = interactive_only or prefer_main or compact or bool(filter_text) or (max_nodes_cap is not None)
                 if not has_filter:
                     return out_delta
                 node_by_id = {str(n.get("id") or ""): n for n in full_nodes}
 
                 raw_added = out_delta.get("added")
                 if isinstance(raw_added, list) and raw_added:
-                    filtered_added = _filter_nodes(raw_added)
+                    filtered_added = _filter_nodes(raw_added, landmark_map=landmark_map)
                     if len(filtered_added) != len(raw_added):
                         out_delta["added_total"] = len(raw_added)
                     if filtered_added:
@@ -929,7 +1022,8 @@ class SkyGravityMCPServer:
                 tab_payloads: list[dict[str, Any]] = []
                 extra_multi: list[dict[str, Any]] = []
                 for tab_meta, t_obs, t_delta in tab_snaps:
-                    f_nodes = _filter_nodes(t_obs.nodes)
+                    t_lmap = _landmark_map_for_tab(tab_meta.tab_id)
+                    f_nodes = _filter_nodes(t_obs.nodes, landmark_map=t_lmap)
                     entry: dict[str, Any] = {
                         "tab_id": tab_meta.tab_id,
                         "index": tab_meta.index,
@@ -937,15 +1031,18 @@ class SkyGravityMCPServer:
                         "title": t_obs.window_title or tab_meta.title,
                         "url": sanitize_page_url(t_obs.page_url or tab_meta.url),
                         "scene_revision": t_obs.scene_revision,
-                        "focused_id": t_obs.focused_id,
                         "nodes": f_nodes,
                         "total_node_count": len(t_obs.nodes),
                         "returned_node_count": len(f_nodes),
                     }
+                    if not compact:
+                        entry["focused_id"] = t_obs.focused_id
+                        if t_obs.page_key:
+                            entry["page_key"] = t_obs.page_key
+                    elif t_obs.focused_id:
+                        entry["focused_id"] = t_obs.focused_id
                     if include_delta:
-                        entry["delta"] = _filter_delta(t_delta.to_wire_dict(), t_obs.nodes)
-                    if t_obs.page_key:
-                        entry["page_key"] = t_obs.page_key
+                        entry["delta"] = _filter_delta(t_delta.to_wire_dict(), t_obs.nodes, landmark_map=t_lmap)
                     if include_image and t_obs.frame is not None:
                         img_bytes, img_w, img_h = await asyncio.to_thread(
                             _resize_frame_jpeg,
@@ -989,26 +1086,40 @@ class SkyGravityMCPServer:
                     is_error=True,
                 )
 
-            filtered_nodes = _filter_nodes(obs.nodes)
+            single_lmap = _landmark_map_for_tab(obs.tab_id or tab_id_arg)
+            filtered_nodes = _filter_nodes(obs.nodes, landmark_map=single_lmap)
 
-            payload: dict[str, Any] = {
-                "ok": True,
-                "scene_revision": obs.scene_revision,
-                "dhash": obs.dhash,
-                "timestamp": obs.timestamp,
-                "app": obs.app_name,
-                "window": obs.window_title,
-                "screen_size": [obs.screen_width, obs.screen_height],
-                "focused_id": obs.focused_id,
-                "nodes": filtered_nodes,
-                "total_node_count": len(obs.nodes),
-                "returned_node_count": len(filtered_nodes),
-            }
+            if compact:
+                payload: dict[str, Any] = {
+                    "ok": True,
+                    "scene_revision": obs.scene_revision,
+                    "app": obs.app_name,
+                    "window": obs.window_title,
+                    "nodes": filtered_nodes,
+                    "total_node_count": len(obs.nodes),
+                    "returned_node_count": len(filtered_nodes),
+                }
+                if obs.focused_id:
+                    payload["focused_id"] = obs.focused_id
+            else:
+                payload = {
+                    "ok": True,
+                    "scene_revision": obs.scene_revision,
+                    "dhash": obs.dhash,
+                    "timestamp": obs.timestamp,
+                    "app": obs.app_name,
+                    "window": obs.window_title,
+                    "screen_size": [obs.screen_width, obs.screen_height],
+                    "focused_id": obs.focused_id,
+                    "nodes": filtered_nodes,
+                    "total_node_count": len(obs.nodes),
+                    "returned_node_count": len(filtered_nodes),
+                }
             if include_delta:
-                payload["delta"] = _filter_delta(delta.to_wire_dict(), obs.nodes)
+                payload["delta"] = _filter_delta(delta.to_wire_dict(), obs.nodes, landmark_map=single_lmap)
             if obs.tab_id:
                 payload["tab_id"] = obs.tab_id
-            if obs.page_key:
+            if not compact and obs.page_key:
                 payload["page_key"] = obs.page_key
             sanitized_url = sanitize_page_url(obs.page_url)
             if sanitized_url:

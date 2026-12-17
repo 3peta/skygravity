@@ -257,6 +257,14 @@ _DOM_EXTRACT_JS = r"""
 
       const dialogEl = el.closest ? el.closest('[role="dialog"], dialog') : null;
       const dialogCtx = dialogEl ? (dialogEl.getAttribute('aria-label') || 'dialog').slice(0, 80) : '';
+      let region = '';
+      if (el.closest) {
+        if (el.closest('main, [role="main"], article, [role="article"]')) {
+          region = 'main';
+        } else if (el.closest('nav, [role="navigation"], header, [role="banner"], footer, [role="contentinfo"], aside, [role="complementary"]')) {
+          region = 'chrome';
+        }
+      }
 
       nodes.push({
         ref,
@@ -267,6 +275,7 @@ _DOM_EXTRACT_JS = r"""
         enabled: !el.disabled && el.getAttribute('aria-disabled') !== 'true',
         focused: el === deepActive,
         dialog_context: dialogCtx,
+        region,
         automation_id: el.id || el.getAttribute('data-testid') || el.getAttribute('name') || '',
         rect: [Math.round(absLeft), Math.round(absTop), Math.round(r.width), Math.round(r.height)],
         path: prefixPath + '/' + tag + '[' + i + ']'
@@ -1781,6 +1790,7 @@ class CDPBrowserBridge:
                         tab_id=target_id,
                     ),
                     page_url=page_url,
+                    landmark=str(item.get("region") or "").strip().lower(),
                 )
             )
         return out
