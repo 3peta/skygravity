@@ -844,6 +844,7 @@ class WindowsDriver:
         self._esc_prev_down = False
         self._kill_latched = False
         self._last_synthetic_mono: float = 0.0
+        self._last_synthetic_input_tick: int | None = None
 
         self.esc_detector = DoubleEscDetector(window_s=esc_window_s)
         self.takeover_detector = PhysicalTakeoverDetector(deadband_px=deadband_px)
@@ -1569,6 +1570,19 @@ if ($act -eq 'focus') {{
         self._held_keys.clear()
         self._mouse_down = False
 
+    def _record_synthetic_input_tick(self) -> None:
+        """Record monotonic time and post-SendInput GetLastInputInfo dwTime to ignore self-generated inputs."""
+        self._last_synthetic_mono = time.monotonic()
+        if self._user32 is None:
+            return
+        try:
+            lii = LASTINPUTINFO()
+            lii.cbSize = ctypes.sizeof(LASTINPUTINFO)
+            if self._user32.GetLastInputInfo(ctypes.byref(lii)):
+                self._last_synthetic_input_tick = int(lii.dwTime)
+        except Exception:
+            pass
+
     def seconds_since_human_input(self) -> float | None:
         if self._user32 is None or self._kernel32 is None:
             return None
@@ -1577,8 +1591,11 @@ if ($act -eq 'focus') {{
             lii.cbSize = ctypes.sizeof(LASTINPUTINFO)
             if not self._user32.GetLastInputInfo(ctypes.byref(lii)):
                 return None
+            cur_tick = int(lii.dwTime)
+            if self._last_synthetic_input_tick is not None and cur_tick == self._last_synthetic_input_tick:
+                return None
             tick_now = int(self._kernel32.GetTickCount())
-            elapsed_s = ((tick_now - int(lii.dwTime)) & 0xFFFFFFFF) / 1000.0
+            elapsed_s = ((tick_now - cur_tick) & 0xFFFFFFFF) / 1000.0
             if self._last_synthetic_mono > 0.0:
                 since_synth = time.monotonic() - self._last_synthetic_mono
                 if elapsed_s >= since_synth - 0.15:
@@ -1723,6 +1740,7 @@ if ($act -eq 'focus') {{
         self._last_synthetic_mono = time.monotonic()
         arr = (INPUT * len(inputs))(*inputs)
         self._user32.SendInput(len(inputs), arr, ctypes.sizeof(INPUT))
+        self._record_synthetic_input_tick()
 
     def _send_mouse_abs_move(self, x: int, y: int) -> None:
         sw, sh = self.get_screen_size()

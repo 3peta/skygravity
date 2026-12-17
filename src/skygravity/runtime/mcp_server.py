@@ -231,7 +231,12 @@ MCP_TOOLS: tuple[dict[str, Any], ...] = (
                 },
                 "background": {
                     "type": "boolean",
-                    "description": "When true with action='open' or 'lease', keep the current active tab focused while opening new tab(s) in the background.",
+                    "description": "When true with action='open' or 'lease', keep the current active tab focused while opening new tab(s) in the background (default: true).",
+                    "default": True,
+                },
+                "new_window": {
+                    "type": "boolean",
+                    "description": "When true with action='open', isolate newly opened tab(s) in a separate browser window via CDP Target.createTarget(newWindow=true).",
                     "default": False,
                 },
                 "wait_until": {
@@ -612,7 +617,8 @@ class SkyGravityMCPServer:
                     list_payload["warning"] = self.orchestrator._last_cdp_unavailable_reason
                 return self._tool_result(list_payload)
             if action == "open":
-                background = bool(args.get("background", False))
+                background = bool(args.get("background", True))
+                new_window = bool(args.get("new_window", False))
                 wait_until = str(args.get("wait_until") or "domcontentloaded").strip().lower()
                 raw_wt = args.get("wait_timeout_s")
                 try:
@@ -626,6 +632,7 @@ class SkyGravityMCPServer:
                         background=background,
                         wait_until=wait_until,
                         wait_timeout_s=wait_timeout_s,
+                        new_window=new_window,
                     )
                     all_ok = all(bool(r.get("ok")) for r in results)
                     batch_payload: dict[str, Any] = {
@@ -648,6 +655,7 @@ class SkyGravityMCPServer:
                     background=background,
                     wait_until=wait_until,
                     wait_timeout_s=wait_timeout_s,
+                    new_window=new_window,
                 )
                 res["action"] = "open"
                 return self._tool_result(res, is_error=not bool(res.get("ok")))

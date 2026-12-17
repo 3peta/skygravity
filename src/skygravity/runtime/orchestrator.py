@@ -558,6 +558,7 @@ class SkyGravityOrchestrator:
         background: bool = False,
         wait_until: str = "domcontentloaded",
         wait_timeout_s: float = 8.0,
+        new_window: bool = False,
     ) -> dict[str, Any]:
         """Validate URL through SafetyGate and open a new CDP browser tab."""
         clean_url = (url or "about:blank").strip() or "about:blank"
@@ -588,13 +589,14 @@ class SkyGravityOrchestrator:
                 "tab": None,
             }
 
-        ok, tab, detail = await asyncio.to_thread(
-            cdp.new_tab,
-            clean_url,
-            background=bool(background),
-            wait_until=wait_until,
-            wait_timeout_s=wait_timeout_s,
-        )
+        new_tab_kwargs: dict[str, Any] = {
+            "background": bool(background),
+            "wait_until": wait_until,
+            "wait_timeout_s": wait_timeout_s,
+        }
+        if new_window:
+            new_tab_kwargs["new_window"] = True
+        ok, tab, detail = await asyncio.to_thread(cdp.new_tab, clean_url, **new_tab_kwargs)
         if not ok or tab is None:
             return {"ok": False, "status": "error", "error": detail, "tab": None}
         self._get_or_create_tab_session(tab.tab_id)
@@ -620,6 +622,7 @@ class SkyGravityOrchestrator:
         background: bool = True,
         wait_until: str = "domcontentloaded",
         wait_timeout_s: float = 8.0,
+        new_window: bool = False,
     ) -> list[dict[str, Any]]:
         """Batch-open multiple browser tabs concurrently after SafetyGate URL validation."""
         url_list = [str(u or "about:blank").strip() or "about:blank" for u in urls]
@@ -665,12 +668,13 @@ class SkyGravityOrchestrator:
             return [r for r in results if r is not None]
 
         # Batch-create all safe targets with a single /json/list refresh, then wait for load in parallel
-        batch_raw = await asyncio.to_thread(
-            cdp.new_tabs,
-            safe_urls,
-            background=bool(background),
-            wait_until="none",
-        )
+        batch_kwargs: dict[str, Any] = {
+            "background": bool(background),
+            "wait_until": "none",
+        }
+        if new_window:
+            batch_kwargs["new_window"] = True
+        batch_raw = await asyncio.to_thread(cdp.new_tabs, safe_urls, **batch_kwargs)
 
         created_tabs: list[tuple[int, str, BrowserTab]] = []
         for pos, (ok, tab, detail) in enumerate(batch_raw):

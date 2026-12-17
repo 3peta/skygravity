@@ -181,6 +181,18 @@ def _matches_any(text: str, en_re: re.Pattern[str], ja_terms: tuple[str, ...]) -
     return any(term in text for term in ja_terms)
 
 
+_ARTICLE_LINK_SEPARATORS: tuple[str, ...] = (" - ", " | ", "｜", " — ", " – ")
+
+
+def _is_article_headline_link(label: str) -> bool:
+    """Return True when a hyperlink label looks like an article/news headline rather than a short action control."""
+    if len(label) > 24:
+        return True
+    if len(label) >= 16 and any(sep in label for sep in _ARTICLE_LINK_SEPARATORS):
+        return True
+    return False
+
+
 def classify_node_risk(label: str, role: str, dialog_context: str = "") -> str:
     """Classify UI node action risk as 'confirm', 'mutating', or 'safe'."""
     canon_role, _ = canonicalize_role(role)
@@ -192,10 +204,11 @@ def classify_node_risk(label: str, role: str, dialog_context: str = "") -> str:
 
     is_backout = _matches_any(clean_label, _SAFE_BACKOUT_EN_RE, _SAFE_BACKOUT_JA_TERMS)
     if not is_backout:
-        if _matches_any(clean_label, _CONFIRM_EN_RE, _CONFIRM_JA_TERMS) or _matches_any(
-            clean_dialog, _CONFIRM_EN_RE, _CONFIRM_JA_TERMS
-        ):
+        if _matches_any(clean_dialog, _CONFIRM_EN_RE, _CONFIRM_JA_TERMS):
             return "confirm"
+        if _matches_any(clean_label, _CONFIRM_EN_RE, _CONFIRM_JA_TERMS):
+            if not (canon_role == "link" and _is_article_headline_link(clean_label)):
+                return "confirm"
 
     if canon_role in _INTERACTIVE_MUTATING_ROLES:
         return "mutating"

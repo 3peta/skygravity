@@ -370,7 +370,10 @@ class CDPBrowserDriver:
                         "start_new_session": (sys.platform != "win32"),
                     }
                     if sys.platform == "win32":
-                        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                        popen_kwargs["creationflags"] = (
+                            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                        )
                     self._proc = subprocess.Popen(cmd, **popen_kwargs)
                 except Exception as exc:
                     if stderr_file is not None:

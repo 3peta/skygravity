@@ -1173,11 +1173,20 @@ class CDPBrowserBridge:
 
         return (False, f"wait_for_load({mode}) timed out after {timeout_s:.1f}s (last={last_state})")
 
-    def _create_target_raw(self, clean_url: str, *, background: bool) -> tuple[str, dict[str, Any] | None, str]:
+    def _create_target_raw(
+        self,
+        clean_url: str,
+        *,
+        background: bool,
+        new_window: bool = False,
+    ) -> tuple[str, dict[str, Any] | None, str]:
         created_id = ""
         created_dict: dict[str, Any] | None = None
+        target_params: dict[str, Any] = {"url": clean_url, "background": bool(background)}
+        if new_window:
+            target_params["newWindow"] = True
 
-        # Prefer browser-level Target.createTarget when available (native background flag & fast batching)
+        # Prefer browser-level Target.createTarget when available (native background/newWindow flags & fast batching)
         if not self._custom_http_request:
             browser_ws = self._get_browser_ws_url()
             if browser_ws:
@@ -1185,7 +1194,7 @@ class CDPBrowserBridge:
                     res = self._call_cdp(
                         browser_ws,
                         "Target.createTarget",
-                        {"url": clean_url, "background": bool(background)},
+                        target_params,
                         timeout=max(1.5, self.timeout_s * 5.0),
                     )
                     created_id = str(res.get("targetId") or "")
@@ -1212,7 +1221,7 @@ class CDPBrowserBridge:
                     res = self._call_cdp(
                         browser_ws,
                         "Target.createTarget",
-                        {"url": clean_url, "background": bool(background)},
+                        target_params,
                         timeout=max(1.5, self.timeout_s * 5.0),
                     )
                     created_id = str(res.get("targetId") or "")
@@ -1230,8 +1239,9 @@ class CDPBrowserBridge:
         background: bool = False,
         wait_until: str = "none",
         wait_timeout_s: float = 8.0,
+        new_window: bool = False,
     ) -> tuple[bool, BrowserTab | None, str]:
-        """Open a new browser tab via CDP (enforces `max_tabs`, supports background & `wait_until`)."""
+        """Open a new browser tab via CDP (enforces `max_tabs`, supports background, `new_window`, & `wait_until`)."""
         if not self.enabled:
             return (False, None, "CDP bridge disabled or non-loopback URL")
         existing_tabs = self.list_tabs(force=False)
@@ -1240,7 +1250,11 @@ class CDPBrowserBridge:
 
         clean_url = (url or "about:blank").strip() or "about:blank"
         prev_active = self._active_tab_id
-        created_id, created_dict, err = self._create_target_raw(clean_url, background=background)
+        created_id, created_dict, err = self._create_target_raw(
+            clean_url,
+            background=background,
+            new_window=new_window,
+        )
         if not created_id:
             return (False, None, err or "cdp new_tab did not return a target ID")
 
@@ -1297,6 +1311,7 @@ class CDPBrowserBridge:
         background: bool = True,
         wait_until: str = "none",
         wait_timeout_s: float = 8.0,
+        new_window: bool = False,
     ) -> list[tuple[bool, BrowserTab | None, str]]:
         """Batch-open multiple tabs via CDP with one target refresh and deterministic active-tab selection."""
         url_list = [(str(u or "about:blank").strip() or "about:blank") for u in urls]
@@ -1317,7 +1332,11 @@ class CDPBrowserBridge:
                 )
                 continue
             # Create all as background initially, then deterministically activate the last if background=False
-            tid, cdict, err = self._create_target_raw(clean_url, background=True)
+            tid, cdict, err = self._create_target_raw(
+                clean_url,
+                background=True,
+                new_window=(new_window and idx == 0),
+            )
             created_specs.append((idx, clean_url, tid, cdict, err))
 
         self.invalidate_cache()

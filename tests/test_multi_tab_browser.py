@@ -1365,6 +1365,104 @@ class PhaseCReviewHardeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(p2["nodes"]), 10)
         self.assertNotIn("delta", p2)
 
+    async def test_windows_human_takeover_guard_ignores_self_sendinput_tick_but_detects_real_human(self) -> None:
+        import ctypes
+        from skygravity.drivers.windows import WindowsDriver
+
+        drv = WindowsDriver(ps_runner=lambda _s, _t: "")
+        state = {"tick": 10_000, "last_input": 9_000}
+
+        class _FakeUser32:
+            def SendInput(self, count: int, arr: Any, size: int) -> int:
+                # Simulate Win32 updating GetLastInputInfo dwTime to current tick on SendInput
+                state["last_input"] = state["tick"]
+                return count
+
+            def GetLastInputInfo(self, lii_ptr: Any) -> int:
+                lii = ctypes.cast(lii_ptr, ctypes.POINTER(type(lii_ptr._obj))).contents
+                lii.dwTime = state["last_input"]
+                return 1
+
+        class _FakeKernel32:
+            def GetTickCount(self) -> int:
+                return state["tick"]
+
+        drv._user32 = _FakeUser32()
+        drv._kernel32 = _FakeKernel32()
+
+        # 1. SkyGravity sends a synthetic input (e.g. press win+4) at tick=10_000
+        drv._send_inputs([drv._make_key_input(vk=0x34, flags=0)])
+        self.assertEqual(drv._last_synthetic_input_tick, 10_000)
+
+        # 2. 400ms later (tick=10_400), even if monotonic clock drifted so elapsed_s < since_synth - 0.15,
+        # exact dwTime match (10_000 == 10_000) MUST still ignore SkyGravity's own SendInput!
+        state["tick"] = 10_400
+        drv._last_synthetic_mono = time.monotonic() - 1.5  # simulate clock drift / shell delay
+        self.assertIsNone(drv.seconds_since_human_input())
+
+        # 3. Real human presses a key 50ms later (last_input advances to 10_450, tick=10_500) -> MUST detect 0.05s!
+        state["last_input"] = 10_450
+        state["tick"] = 10_500
+        idle_s = drv.seconds_since_human_input()
+        self.assertIsNotNone(idle_s)
+        assert idle_s is not None
+        self.assertAlmostEqual(idle_s, 0.05, places=3)
+
+    async def test_news_headline_link_not_classified_as_confirm_while_action_controls_stay_protected(self) -> None:
+        from skygravity.perception.scene_graph import classify_node_risk
+
+        # Long news headline link containing "公開" must NOT trigger confirm
+        headline = "Magic KeyboardやMouse、Trackpadに新ファームウェア公開 - iPhone Mania"
+        self.assertEqual(classify_node_risk(headline, "link"), "mutating")
+        self.assertEqual(classify_node_risk("iPhone新機能公開 - ITmedia", "link"), "mutating")
+        self.assertEqual(
+            classify_node_risk("Apple publishes new Magic Keyboard firmware update - MacRumors", "link"),
+            "mutating",
+        )
+
+        # Short action links, buttons, and confirmation-dialog links MUST still be protected as 'confirm'
+        self.assertEqual(classify_node_risk("公開", "link"), "confirm")
+        self.assertEqual(classify_node_risk("公開する", "link"), "confirm")
+        self.assertEqual(classify_node_risk("公開 (Publish)", "button"), "confirm")
+        self.assertEqual(classify_node_risk("Delete account", "link"), "confirm")
+        self.assertEqual(classify_node_risk(headline, "button"), "confirm")
+        self.assertEqual(classify_node_risk(headline, "link", dialog_context="公開してよろしいですか？"), "confirm")
+
+    async def test_sky_tabs_background_default_true_and_new_window_param(self) -> None:
+        from skygravity.drivers import MockOSDriver
+        from skygravity.providers.decider import OfflineHeuristicDecider
+
+        # 1. MCP schema defaults background=True and exposes new_window=False
+        orch = SkyGravityOrchestrator(
+            config=SkyGravityConfig(default_mode=ActionMode.BACKGROUND),
+            driver=MockOSDriver(),
+            decider=OfflineHeuristicDecider(),
+        )
+        mcp = SkyGravityMCPServer(orch)
+        tools_resp = await mcp._dispatch_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+        assert tools_resp is not None
+        props = next(t for t in tools_resp["result"]["tools"] if t["name"] == "sky_tabs")["inputSchema"]["properties"]
+        self.assertIs(props["background"]["default"], True)
+        self.assertIs(props["new_window"]["default"], False)
+
+        # 2. CDPBrowserBridge._create_target_raw forwards newWindow=True to Target.createTarget
+        bridge = CDPBrowserBridge(endpoint_url="http://127.0.0.1:9222")
+        recorded: list[tuple[str, dict[str, Any]]] = []
+        bridge._get_browser_ws_url = lambda: "ws://127.0.0.1:9222/devtools/browser/FAKE"  # type: ignore[method-assign]
+
+        def fake_call_cdp(ws_url: str, method: str, params: dict[str, Any], timeout: float = 1.0) -> dict[str, Any]:
+            recorded.append((method, dict(params)))
+            return {"targetId": "T_NEW_WIN"}
+
+        bridge._call_cdp = fake_call_cdp  # type: ignore[method-assign]
+        tid, _, err = bridge._create_target_raw("https://example.com", background=True, new_window=True)
+        self.assertEqual(err, "")
+        self.assertEqual(tid, "T_NEW_WIN")
+        self.assertEqual(
+            recorded,
+            [("Target.createTarget", {"url": "https://example.com", "background": True, "newWindow": True})],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
