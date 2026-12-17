@@ -8,6 +8,7 @@ import dataclasses
 import inspect
 import json
 import math
+import os
 import threading
 import time
 import uuid
@@ -164,6 +165,10 @@ class SkyGravityOrchestrator:
         self._pre_acting_state: str = SessionState.IDLE
         self._last_decider_tab_id: str = ""
         self._last_decider_scene_rev: int = 0
+        self._fallback_browser: Any = None
+        self._fallback_browser_lock = threading.RLock()
+        self._using_fallback_browser: bool = False
+        self._last_cdp_unavailable_reason: str = ""
 
         self.metrics: dict[str, Any] = {
             "observe_count": 0,
@@ -257,7 +262,13 @@ class SkyGravityOrchestrator:
         self._pending_tool_tasks.clear()
         with self._lease_lock:
             self._tab_leases.clear()
-        for target in (self.driver, self.overlay):
+        with self._fallback_browser_lock:
+            fb = self._fallback_browser
+            self._fallback_browser = None
+            self._using_fallback_browser = False
+        for target in (fb, self.driver, self.overlay):
+            if target is None:
+                continue
             close_fn = getattr(target, "close", None)
             if callable(close_fn):
                 try:
@@ -304,34 +315,133 @@ class SkyGravityOrchestrator:
 
     # --- Multi-tab session & lifecycle management ---
 
-    def _get_cdp(self, *, ensure_started: bool = True) -> Any:
-        if ensure_started:
-            ensure_fn = getattr(self.driver, "ensure_started", None)
-            if callable(ensure_fn):
-                try:
-                    ensure_fn()
-                except Exception:
-                    pass
-        cdp = getattr(self.driver, "_cdp", None)
+    @property
+    def using_fallback_browser(self) -> bool:
+        return bool(self._using_fallback_browser and self._fallback_browser is not None)
+
+    @staticmethod
+    def _auto_launch_fallback_enabled() -> bool:
+        raw = str(os.environ.get("SKYGRAVITY_AUTO_LAUNCH_BROWSER", "1") or "").strip().lower()
+        return raw not in {"0", "false", "no", "off"}
+
+    def _managed_browser_fallback_note(self) -> str:
+        endpoint = str(getattr(getattr(self.driver, "_cdp", None), "endpoint_url", "") or "http://127.0.0.1:9222")
+        return (
+            f"Launched isolated managed Chromium (unauthenticated profile) because no browser CDP endpoint "
+            f"was reachable at {endpoint}. To reuse an existing Chrome session, start Chrome with "
+            "--remote-debugging-port=9222 (or set SKYGRAVITY_AUTO_LAUNCH_BROWSER=0 to disable fallback)."
+        )
+
+    def _format_cdp_unavailable_hint(self, endpoint: str = "", detail: str = "") -> str:
+        ep = (endpoint or "http://127.0.0.1:9222").strip()
+        plat = getattr(self.driver, "platform_name", "unknown")
+        if plat == "windows":
+            launch_cmd = 'chrome.exe --remote-debugging-port=9222 --user-data-dir="%TEMP%\\skygravity-cdp"'
+        elif plat == "macos":
+            launch_cmd = 'open -na "Google Chrome" --args --remote-debugging-port=9222 --user-data-dir=/tmp/skygravity-cdp'
+        else:
+            launch_cmd = "google-chrome --remote-debugging-port=9222 --user-data-dir=/tmp/skygravity-cdp"
+        extra = f" ({detail})" if detail else ""
+        return (
+            f"CDP endpoint {ep} is not reachable{extra}. "
+            f"Start Chrome with `{launch_cmd}` to attach to an existing desktop browser, "
+            "or run SkyGravity with `--platform browser` for managed headless Chromium."
+        )
+
+    def _create_fallback_browser_driver(self) -> Any:
+        from skygravity.drivers.browser import CDPBrowserDriver
+
+        return CDPBrowserDriver(headless=True, auto_launch=True)
+
+    def _attach_scope_resolver(self, cdp: Any) -> Any:
         if cdp is not None and callable(getattr(cdp, "set_scope_resolver", None)):
             if getattr(cdp, "_scope_resolver", None) is None:
                 cdp.set_scope_resolver(self._resolve_cdp_scope)
         return cdp
 
-    async def _get_cdp_async(self, *, ensure_started: bool = True) -> Any:
-        """Non-blocking variant of `_get_cdp` that offloads browser startup/probes off the event loop."""
-        if ensure_started:
-            ensure_fn = getattr(self.driver, "ensure_started", None)
-            if callable(ensure_fn):
+    def _get_cdp(self, *, ensure_started: bool = True) -> Any:
+        # 1. Native CDPBrowserDriver (already owns managed browser lifecycle)
+        ensure_fn = getattr(self.driver, "ensure_started", None)
+        if callable(ensure_fn):
+            if ensure_started:
                 try:
-                    await asyncio.to_thread(ensure_fn)
+                    ensure_fn()
                 except Exception:
                     pass
-        cdp = getattr(self.driver, "_cdp", None)
-        if cdp is not None and callable(getattr(cdp, "set_scope_resolver", None)):
-            if getattr(cdp, "_scope_resolver", None) is None:
-                cdp.set_scope_resolver(self._resolve_cdp_scope)
-        return cdp
+            return self._attach_scope_resolver(getattr(self.driver, "_cdp", None))
+
+        # 2. Reuse active managed Chromium fallback if already started
+        with self._fallback_browser_lock:
+            if self._fallback_browser is not None:
+                if getattr(self._fallback_browser, "is_running", False):
+                    return self._attach_scope_resolver(self._fallback_browser.cdp)
+                self._using_fallback_browser = False
+
+        driver_cdp = getattr(self.driver, "_cdp", None)
+        if not ensure_started:
+            return self._attach_scope_resolver(driver_cdp)
+
+        # 3. Probe existing desktop browser CDP endpoint first
+        probe_detail = ""
+        if driver_cdp is not None and getattr(driver_cdp, "enabled", False):
+            probe_fn = getattr(driver_cdp, "probe", None)
+            if not callable(probe_fn):
+                self._last_cdp_unavailable_reason = ""
+                return self._attach_scope_resolver(driver_cdp)
+            try:
+                ok, probe_detail, _ = probe_fn(force=False)
+            except Exception as exc:
+                ok, probe_detail = (False, str(exc))
+            if ok:
+                self._last_cdp_unavailable_reason = ""
+                return self._attach_scope_resolver(driver_cdp)
+
+        # Preserve mock/synthetic driver behavior in unit tests without spawning Chrome
+        platform_name = getattr(self.driver, "platform_name", "unknown")
+        if platform_name == "mock":
+            self._last_cdp_unavailable_reason = ""
+            return self._attach_scope_resolver(driver_cdp)
+
+        endpoint = str(getattr(driver_cdp, "endpoint_url", "") or "http://127.0.0.1:9222")
+
+        # 4. Auto-launch isolated managed Chromium fallback unless explicitly disabled
+        if not self._auto_launch_fallback_enabled():
+            self._last_cdp_unavailable_reason = self._format_cdp_unavailable_hint(endpoint, probe_detail)
+            return None
+
+        with self._fallback_browser_lock:
+            if self._fallback_browser is not None and getattr(self._fallback_browser, "is_running", False):
+                self._using_fallback_browser = True
+                return self._attach_scope_resolver(self._fallback_browser.cdp)
+            try:
+                fb = self._create_fallback_browser_driver()
+                ok_start, start_detail = fb.start()
+                if ok_start:
+                    self._fallback_browser = fb
+                    self._using_fallback_browser = True
+                    self._last_cdp_unavailable_reason = ""
+                    return self._attach_scope_resolver(fb.cdp)
+                try:
+                    fb.close()
+                except Exception:
+                    pass
+                self._last_cdp_unavailable_reason = self._format_cdp_unavailable_hint(
+                    endpoint,
+                    f"auto-fallback failed: {start_detail}",
+                )
+                return None
+            except Exception as exc:
+                self._last_cdp_unavailable_reason = self._format_cdp_unavailable_hint(
+                    endpoint,
+                    f"auto-fallback error: {exc}",
+                )
+                return None
+
+    async def _get_cdp_async(self, *, ensure_started: bool = True) -> Any:
+        """Non-blocking variant of `_get_cdp` that offloads browser startup/probes off the event loop."""
+        if not ensure_started:
+            return self._get_cdp(ensure_started=False)
+        return await asyncio.to_thread(self._get_cdp, ensure_started=True)
 
     def _get_or_create_tab_session(self, tab_id: str) -> TabSession:
         tid = str(tab_id or "").strip()
@@ -377,7 +487,11 @@ class SkyGravityOrchestrator:
         self._rev_node_snapshots = session.rev_node_snapshots
         self._rev_order = session.rev_order
         self.last_canvas_crop = session.last_canvas_crop
-        cdp = getattr(self.driver, "_cdp", None)
+        cdp = (
+            self._fallback_browser.cdp
+            if self._fallback_browser is not None
+            else getattr(self.driver, "_cdp", None)
+        )
         if cdp is not None and hasattr(cdp, "active_tab_id"):
             cdp.active_tab_id = session.tab_id
         return session
@@ -467,7 +581,12 @@ class SkyGravityOrchestrator:
             }
         cdp = await self._get_cdp_async(ensure_started=True)
         if cdp is None or not callable(getattr(cdp, "new_tab", None)):
-            return {"ok": False, "status": "error", "error": "CDP bridge unavailable", "tab": None}
+            return {
+                "ok": False,
+                "status": "error",
+                "error": self._last_cdp_unavailable_reason or "CDP bridge unavailable",
+                "tab": None,
+            }
 
         ok, tab, detail = await asyncio.to_thread(
             cdp.new_tab,
@@ -482,13 +601,17 @@ class SkyGravityOrchestrator:
         if not background:
             self._bind_active_tab(tab.tab_id)
             tab.active = True
-        return {
+        out: dict[str, Any] = {
             "ok": True,
             "status": "ok",
             "detail": detail,
             "tab": self._tab_wire_entry(tab),
             "active_tab_id": self.active_tab_id,
         }
+        if self.using_fallback_browser:
+            out["managed_browser_fallback"] = True
+            out["managed_browser_note"] = self._managed_browser_fallback_note()
+        return out
 
     async def open_tabs(
         self,
@@ -536,8 +659,9 @@ class SkyGravityOrchestrator:
 
         cdp = await self._get_cdp_async(ensure_started=True)
         if cdp is None or not callable(getattr(cdp, "new_tabs", None)):
+            err_msg = self._last_cdp_unavailable_reason or "CDP bridge unavailable"
             for idx in safe_indices:
-                results[idx] = {"ok": False, "status": "error", "error": "CDP bridge unavailable", "tab": None}
+                results[idx] = {"ok": False, "status": "error", "error": err_msg, "tab": None}
             return [r for r in results if r is not None]
 
         # Batch-create all safe targets with a single /json/list refresh, then wait for load in parallel
@@ -957,7 +1081,12 @@ class SkyGravityOrchestrator:
         """Switch active browser tab and rebind orchestrator's active SceneGraph."""
         cdp = await self._get_cdp_async(ensure_started=True)
         if cdp is None or not callable(getattr(cdp, "activate_tab", None)):
-            return {"ok": False, "status": "error", "error": "CDP bridge unavailable", "tab": None}
+            return {
+                "ok": False,
+                "status": "error",
+                "error": self._last_cdp_unavailable_reason or "CDP bridge unavailable",
+                "tab": None,
+            }
         if callable(getattr(cdp, "resolve_tab", None)):
             target = await asyncio.to_thread(cdp.resolve_tab, tab_ref, force=False)
             if target is None:
@@ -989,7 +1118,12 @@ class SkyGravityOrchestrator:
         """Close a browser tab and dispose of its isolated TabSession (respecting exclusive tab leases)."""
         cdp = await self._get_cdp_async(ensure_started=True)
         if cdp is None or not callable(getattr(cdp, "close_tab", None)):
-            return {"ok": False, "status": "error", "error": "CDP bridge unavailable", "closed_tab_id": ""}
+            return {
+                "ok": False,
+                "status": "error",
+                "error": self._last_cdp_unavailable_reason or "CDP bridge unavailable",
+                "closed_tab_id": "",
+            }
         if not force:
             eff_ref = tab_ref if (tab_ref is not None and str(tab_ref).strip() != "") else (self.active_tab_id or None)
             target = None
@@ -1034,14 +1168,19 @@ class SkyGravityOrchestrator:
         page_key = self._current_page_key()
         prof = self.page_profiles.get(page_key) if page_key else None
         tabs_summary: list[dict[str, Any]] = []
-        cdp = getattr(self.driver, "_cdp", None)
+        cdp = (
+            self._fallback_browser.cdp
+            if self._fallback_browser is not None
+            else getattr(self.driver, "_cdp", None)
+        )
         if cdp is not None and getattr(cdp, "enabled", False) and callable(getattr(cdp, "list_tabs", None)):
             try:
                 tabs_summary = [self._tab_wire_entry(t) for t in cdp.list_tabs(force=False)]
             except Exception:
                 tabs_summary = []
         proxy_summary: dict[str, Any] | None = None
-        proxy_info_fn = getattr(self.driver, "proxy_info", None)
+        proxy_src = self._fallback_browser if self._fallback_browser is not None else self.driver
+        proxy_info_fn = getattr(proxy_src, "proxy_info", None)
         if callable(proxy_info_fn):
             try:
                 proxy_summary = dict(proxy_info_fn())
@@ -1066,6 +1205,9 @@ class SkyGravityOrchestrator:
             "diagnostics": self.provider_diagnostics(),
             "config": self.config.to_public_dict(),
         }
+        if self.using_fallback_browser:
+            res_summary["managed_browser_fallback"] = True
+            res_summary["managed_browser_note"] = self._managed_browser_fallback_note()
         if proxy_summary is not None:
             res_summary["proxy"] = proxy_summary
         return res_summary
@@ -2822,7 +2964,8 @@ class SkyGravityOrchestrator:
                 elif use_background:
                     assert bg_node is not None
                     if is_browser_tab_exec:
-                        ok, msg = await asyncio.to_thread(self.driver.act_background, bg_node, cmd)
+                        bg_driver = self._fallback_browser if self.using_fallback_browser else self.driver
+                        ok, msg = await asyncio.to_thread(bg_driver.act_background, bg_node, cmd)
                     else:
                         ok, msg = self.driver.act_background(bg_node, cmd)
                     tier_used = "tier1_ax_bg"
@@ -2843,7 +2986,11 @@ class SkyGravityOrchestrator:
                 elif is_browser_tab_exec and cmd.verb in {"press", "type", "scroll"}:
                     cdp = await self._get_cdp_async(ensure_started=True)
                     if cdp is None:
-                        ok, msg, tier_used = (False, "CDP bridge unavailable", "tier0_5_cdp")
+                        ok, msg, tier_used = (
+                            False,
+                            self._last_cdp_unavailable_reason or "CDP bridge unavailable",
+                            "tier0_5_cdp",
+                        )
                     elif cmd.verb == "press":
                         ok, msg = await asyncio.to_thread(cdp.dispatch_key_event, cmd.keys, tab_id=eff_tab_id)
                         tier_used = "tier0_5_cdp"
@@ -2854,8 +3001,11 @@ class SkyGravityOrchestrator:
                         ok, msg = await asyncio.to_thread(cdp.scroll_tab, cmd.dx, cmd.dy, tab_id=eff_tab_id)
                         tier_used = "tier0_5_cdp"
                 elif use_drive:
-                    if eff_tab_id is not None and getattr(self.driver, "platform_name", "") == "browser":
-                        ok, msg = await asyncio.to_thread(self.driver.act_drive, cmd, tab_id=eff_tab_id)  # type: ignore[call-arg]
+                    if eff_tab_id is not None and (
+                        getattr(self.driver, "platform_name", "") == "browser" or self.using_fallback_browser
+                    ):
+                        drive_driver = self._fallback_browser if self.using_fallback_browser else self.driver
+                        ok, msg = await asyncio.to_thread(drive_driver.act_drive, cmd, tab_id=eff_tab_id)  # type: ignore[call-arg]
                     else:
                         ok, msg = self.driver.act_drive(cmd)
                     tier_used = "tier3_drive"

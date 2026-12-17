@@ -1195,6 +1195,176 @@ class PhaseCReviewHardeningTests(unittest.IsolatedAsyncioTestCase):
             f"Expected ScrolledIframe:true in {labels_after}",
         )
 
+    async def test_os_driver_cdp_auto_fallback_to_managed_chromium_and_opt_out_guidance(self) -> None:
+        import os
+
+        from skygravity.drivers import MockOSDriver
+        from skygravity.providers.decider import OfflineHeuristicDecider
+
+        class _UnreachableWindowsDriver(MockOSDriver):
+            platform_name = "windows"
+
+            def __init__(self) -> None:
+                super().__init__()
+                # Point CDP at an unreachable loopback port to simulate Chrome launched without --remote-debugging-port
+                self._cdp = CDPBrowserBridge(endpoint_url="http://127.0.0.1:1", timeout_s=0.1, backoff_s=0.1)
+
+        # 1. Opt-out via SKYGRAVITY_AUTO_LAUNCH_BROWSER=0 returns actionable Windows Chrome launch guidance
+        prev_env = os.environ.get("SKYGRAVITY_AUTO_LAUNCH_BROWSER")
+        try:
+            os.environ["SKYGRAVITY_AUTO_LAUNCH_BROWSER"] = "0"
+            orch_off = SkyGravityOrchestrator(
+                config=SkyGravityConfig(default_mode=ActionMode.BACKGROUND),
+                driver=_UnreachableWindowsDriver(),
+                decider=OfflineHeuristicDecider(),
+            )
+            mcp_off = SkyGravityMCPServer(orch_off)
+            res_off = await mcp_off._handle_tool_call(
+                {"name": "sky_tabs", "arguments": {"action": "open", "url": "about:blank"}}
+            )
+            self.assertTrue(res_off["isError"])
+            err_text = res_off["structuredContent"]["error"]
+            self.assertIn("--remote-debugging-port=9222", err_text)
+            self.assertIn("chrome.exe", err_text)
+            self.assertIn("--platform browser", err_text)
+            self.assertFalse(orch_off.using_fallback_browser)
+        finally:
+            if prev_env is None:
+                os.environ.pop("SKYGRAVITY_AUTO_LAUNCH_BROWSER", None)
+            else:
+                os.environ["SKYGRAVITY_AUTO_LAUNCH_BROWSER"] = prev_env
+
+        # 2. Default behavior auto-launches isolated managed Chromium, serves open/observe/act, and cleans up on close()
+        chrome_bin = find_chromium_executable()
+        if not chrome_bin:
+            self.skipTest("No Chromium/Google Chrome executable available in environment")
+
+        httpd = _ThreadedHTTPServer(("127.0.0.1", 0), _QuietHandler)
+        port = httpd.server_address[1]
+        thr = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thr.start()
+        self.addCleanup(httpd.shutdown)
+        self.addCleanup(httpd.server_close)
+
+        orch_on = SkyGravityOrchestrator(
+            config=SkyGravityConfig(default_mode=ActionMode.BACKGROUND),
+            driver=_UnreachableWindowsDriver(),
+            decider=OfflineHeuristicDecider(),
+        )
+        self.addCleanup(orch_on.close)
+        mcp_on = SkyGravityMCPServer(orch_on)
+
+        open_res = await mcp_on._handle_tool_call(
+            {
+                "name": "sky_tabs",
+                "arguments": {"action": "open", "url": f"http://127.0.0.1:{port}/winfallback", "wait_until": "load"},
+            }
+        )
+        self.assertFalse(open_res["isError"], open_res)
+        sc = open_res["structuredContent"]
+        self.assertTrue(sc["ok"])
+        self.assertTrue(sc.get("managed_browser_fallback"))
+        self.assertIn("--remote-debugging-port=9222", sc.get("managed_browser_note", ""))
+        self.assertTrue(orch_on.using_fallback_browser)
+        tid = sc["tab"]["tab_id"]
+
+        # Observe and act on the fallback Chromium tab directly through the Windows-platform orchestrator!
+        obs, _ = await orch_on.observe(tab_id=tid, include_frame=False)
+        self.assertTrue(any("Save winfallback" in n["label"] for n in obs.nodes), obs.nodes)
+
+        act_out = await orch_on.execute_lines(
+            ['fill @"Note winfallback" "WIN-OK"', 'click @"Save winfallback"'],
+            scene_revision=obs.scene_revision,
+            tab_id=tid,
+        )
+        self.assertTrue(all(o.ok for o in act_out), act_out)
+
+        post_obs, _ = await orch_on.observe(tab_id=tid, include_frame=False)
+        self.assertTrue(any("Saved:WIN-OK:1" in n["label"] for n in post_obs.nodes), post_obs.nodes)
+
+        status = orch_on.status_summary()
+        self.assertTrue(status.get("managed_browser_fallback"))
+
+        # Closing orchestrator terminates the fallback managed Chromium cleanly
+        fb_ref = orch_on._fallback_browser
+        self.assertIsNotNone(fb_ref)
+        orch_on.close()
+        self.assertFalse(orch_on.using_fallback_browser)
+        assert fb_ref is not None
+        self.assertFalse(fb_ref.is_running)
+
+    async def test_sky_observe_filters_delta_added_and_supports_include_delta_false(self) -> None:
+        from skygravity.core.contracts import RawAXNode
+        from skygravity.drivers import MockOSDriver
+        from skygravity.providers.decider import OfflineHeuristicDecider
+
+        class _DenseMockDriver(MockOSDriver):
+            def read_ax_tree(self, exclude_apps=(), max_nodes=250):
+                nodes = []
+                for i in range(60):
+                    nodes.append(
+                        RawAXNode(
+                            window_id="win_dense",
+                            raw_role="AXButton",
+                            role="button",
+                            label=f"Action Button {i}",
+                            automation_id=f"btn_{i}",
+                            bbox_px=BBoxPx(10, 10 + i * 8, 120, 24),
+                            enabled=True,
+                        )
+                    )
+                for i in range(40):
+                    nodes.append(
+                        RawAXNode(
+                            window_id="win_dense",
+                            raw_role="AXStaticText",
+                            role="static",
+                            label=f"Static Label {i}",
+                            automation_id=f"txt_{i}",
+                            bbox_px=BBoxPx(200, 10 + i * 8, 200, 20),
+                            enabled=True,
+                        )
+                    )
+                return nodes
+
+        orch = SkyGravityOrchestrator(
+            config=SkyGravityConfig(default_mode=ActionMode.BACKGROUND),
+            driver=_DenseMockDriver(),
+            decider=OfflineHeuristicDecider(),
+        )
+        mcp = SkyGravityMCPServer(orch)
+
+        # 1. Initial observe with interactive_only=True and max_nodes=20 caps BOTH nodes AND delta.added!
+        res1 = await mcp._handle_tool_call(
+            {
+                "name": "sky_observe",
+                "arguments": {"interactive_only": True, "max_nodes": 20},
+            }
+        )
+        self.assertFalse(res1["isError"])
+        p1 = res1["structuredContent"]
+        self.assertEqual(p1["total_node_count"], 100)
+        self.assertEqual(p1["returned_node_count"], 20)
+        self.assertEqual(len(p1["nodes"]), 20)
+        self.assertIn("delta", p1)
+        delta1 = p1["delta"]
+        self.assertEqual(delta1["transition"], "initial")
+        self.assertEqual(delta1["added_total"], 100)
+        self.assertEqual(len(delta1["added"]), 20)
+        self.assertTrue(all(n["role"] == "button" for n in delta1["added"]))
+
+        # 2. include_delta=False omits delta entirely
+        res2 = await mcp._handle_tool_call(
+            {
+                "name": "sky_observe",
+                "arguments": {"interactive_only": True, "max_nodes": 10, "include_delta": False},
+            }
+        )
+        self.assertFalse(res2["isError"])
+        p2 = res2["structuredContent"]
+        self.assertEqual(len(p2["nodes"]), 10)
+        self.assertNotIn("delta", p2)
+
 
 if __name__ == "__main__":
     unittest.main()

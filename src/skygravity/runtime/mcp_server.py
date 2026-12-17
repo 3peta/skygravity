@@ -167,6 +167,11 @@ MCP_TOOLS: tuple[dict[str, Any], ...] = (
                     "minimum": 64,
                     "description": "Optional max pixel width for returned JPEG frames (defaults to 640px when all_tabs=true to keep payloads compact).",
                 },
+                "include_delta": {
+                    "type": "boolean",
+                    "description": "Include the SceneDelta object in the response (default: true). When interactive_only/filter_text/max_nodes are set, delta.added/updated are also filtered and capped; set include_delta=false to omit delta entirely.",
+                    "default": True,
+                },
             },
         },
     },
@@ -593,15 +598,19 @@ class SkyGravityMCPServer:
                 else:
                     force_list = True
                 tabs = await self.orchestrator.list_tabs_async(force=force_list)
-                return self._tool_result(
-                    {
-                        "ok": True,
-                        "action": "list",
-                        "count": len(tabs),
-                        "active_tab_id": self.orchestrator.active_tab_id,
-                        "tabs": tabs,
-                    }
-                )
+                list_payload: dict[str, Any] = {
+                    "ok": True,
+                    "action": "list",
+                    "count": len(tabs),
+                    "active_tab_id": self.orchestrator.active_tab_id,
+                    "tabs": tabs,
+                }
+                if getattr(self.orchestrator, "using_fallback_browser", False):
+                    list_payload["managed_browser_fallback"] = True
+                    list_payload["managed_browser_note"] = self.orchestrator._managed_browser_fallback_note()
+                elif not tabs and getattr(self.orchestrator, "_last_cdp_unavailable_reason", ""):
+                    list_payload["warning"] = self.orchestrator._last_cdp_unavailable_reason
+                return self._tool_result(list_payload)
             if action == "open":
                 background = bool(args.get("background", False))
                 wait_until = str(args.get("wait_until") or "domcontentloaded").strip().lower()
@@ -619,14 +628,18 @@ class SkyGravityMCPServer:
                         wait_timeout_s=wait_timeout_s,
                     )
                     all_ok = all(bool(r.get("ok")) for r in results)
+                    batch_payload: dict[str, Any] = {
+                        "ok": all_ok,
+                        "action": "open",
+                        "count": len(results),
+                        "active_tab_id": self.orchestrator.active_tab_id,
+                        "results": results,
+                    }
+                    if getattr(self.orchestrator, "using_fallback_browser", False):
+                        batch_payload["managed_browser_fallback"] = True
+                        batch_payload["managed_browser_note"] = self.orchestrator._managed_browser_fallback_note()
                     return self._tool_result(
-                        {
-                            "ok": all_ok,
-                            "action": "open",
-                            "count": len(results),
-                            "active_tab_id": self.orchestrator.active_tab_id,
-                            "results": results,
-                        },
+                        batch_payload,
                         is_error=not all_ok,
                     )
                 url_arg = str(args.get("url") or "about:blank")
@@ -785,6 +798,7 @@ class SkyGravityMCPServer:
                     parsed_region = None
 
             need_frame = include_image or inline_image_b64 or (validated_save_path is not None)
+            include_delta = bool(args.get("include_delta", True))
             interactive_only = bool(args.get("interactive_only", False))
             filter_text = str(args.get("filter_text") or "").strip().lower()
             raw_max_nodes = args.get("max_nodes")
@@ -846,6 +860,54 @@ class SkyGravityMCPServer:
                     out_nodes = [n for idx, n in enumerate(out_nodes) if idx in kept_indices]
                 return out_nodes
 
+            def _filter_delta(raw_delta: dict[str, Any], full_nodes: list[dict[str, Any]]) -> dict[str, Any]:
+                has_filter = interactive_only or bool(filter_text) or (max_nodes_cap is not None)
+                if not has_filter:
+                    return raw_delta
+                out_delta = dict(raw_delta)
+                node_by_id = {str(n.get("id") or ""): n for n in full_nodes}
+
+                raw_added = out_delta.get("added")
+                if isinstance(raw_added, list) and raw_added:
+                    filtered_added = _filter_nodes(raw_added)
+                    if len(filtered_added) != len(raw_added):
+                        out_delta["added_total"] = len(raw_added)
+                    if filtered_added:
+                        out_delta["added"] = filtered_added
+                    else:
+                        out_delta.pop("added", None)
+
+                raw_updated = out_delta.get("updated")
+                if isinstance(raw_updated, list) and raw_updated:
+                    kept_updated: list[dict[str, Any]] = []
+                    for item in raw_updated:
+                        if not isinstance(item, dict):
+                            continue
+                        ref_node = node_by_id.get(str(item.get("id") or ""), item)
+                        if interactive_only and not _is_interactive(ref_node):
+                            continue
+                        if filter_text and not any(
+                            filter_text in str(ref_node.get(field) or item.get(field) or "").lower()
+                            for field in ("label", "value", "dialog", "id", "role")
+                        ):
+                            continue
+                        kept_updated.append(item)
+                    if max_nodes_cap is not None and len(kept_updated) > max_nodes_cap:
+                        kept_updated = kept_updated[:max_nodes_cap]
+                    if len(kept_updated) != len(raw_updated):
+                        out_delta["updated_total"] = len(raw_updated)
+                    if kept_updated:
+                        out_delta["updated"] = kept_updated
+                    else:
+                        out_delta.pop("updated", None)
+
+                raw_removed = out_delta.get("removed")
+                if isinstance(raw_removed, list) and max_nodes_cap is not None and len(raw_removed) > max_nodes_cap:
+                    out_delta["removed_total"] = len(raw_removed)
+                    out_delta["removed"] = raw_removed[:max_nodes_cap]
+
+                return out_delta
+
             if all_tabs:
                 tab_snaps = await self.orchestrator.observe_tabs(include_frame=include_image)
                 thumb_w = max_image_width if max_image_width is not None else 640
@@ -864,8 +926,9 @@ class SkyGravityMCPServer:
                         "nodes": f_nodes,
                         "total_node_count": len(t_obs.nodes),
                         "returned_node_count": len(f_nodes),
-                        "delta": t_delta.to_wire_dict(),
                     }
+                    if include_delta:
+                        entry["delta"] = _filter_delta(t_delta.to_wire_dict(), t_obs.nodes)
                     if t_obs.page_key:
                         entry["page_key"] = t_obs.page_key
                     if include_image and t_obs.frame is not None:
@@ -925,8 +988,9 @@ class SkyGravityMCPServer:
                 "nodes": filtered_nodes,
                 "total_node_count": len(obs.nodes),
                 "returned_node_count": len(filtered_nodes),
-                "delta": delta.to_wire_dict(),
             }
+            if include_delta:
+                payload["delta"] = _filter_delta(delta.to_wire_dict(), obs.nodes)
             if obs.tab_id:
                 payload["tab_id"] = obs.tab_id
             if obs.page_key:
