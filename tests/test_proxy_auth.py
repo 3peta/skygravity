@@ -18,15 +18,49 @@ from typing import Any
 from skygravity.cli import run_doctor
 from skygravity.config import SkyGravityConfig
 from skygravity.core.contracts import ActionMode
-from skygravity.drivers.browser import CDPBrowserDriver, find_chromium_executable
+from skygravity.drivers.browser import (
+    CDPBrowserDriver,
+    compute_cert_spki_sha256_b64,
+    extract_pem_certificates,
+    find_chromium_executable,
+    prepare_chrome_ca_trust,
+    resolve_browser_tls_config,
+)
 from skygravity.drivers.proxy import (
     LocalAuthProxyForwarder,
+    _ExplicitProxyHandler,
     host_matches_no_proxy,
+    redact_proxy_url,
     resolve_proxy_config,
     strip_proxy_env,
 )
 from skygravity.providers.decider import OfflineHeuristicDecider
 from skygravity.runtime.orchestrator import SkyGravityOrchestrator
+
+
+def _build_forced_proxy_opener(proxy_url: str) -> urllib.request.OpenerDirector:
+    """Build a urllib opener that always routes through `proxy_url`, immune to process NO_PROXY."""
+    return urllib.request.build_opener(_ExplicitProxyHandler({"http": proxy_url, "https": proxy_url}))
+
+
+def _recv_http_headers(sock: socket.socket) -> bytes:
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        buf += chunk
+    return buf
+
+
+def _recv_all(sock: socket.socket) -> bytes:
+    chunks: list[bytes] = []
+    while True:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 class _StrictAuthUpstreamHTTPProxy:
@@ -373,8 +407,8 @@ class ProxyAuthUnitTests(unittest.TestCase):
         )
         assert cfg is not None
         with LocalAuthProxyForwarder(cfg) as fwd:
-            # Plain HTTP request via local forwarder
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": fwd.local_url}))
+            # Plain HTTP request via local forwarder (immune to process NO_PROXY)
+            opener = _build_forced_proxy_opener(fwd.local_url)
             with opener.open(f"http://127.0.0.1:{target_port}/hello", timeout=5.0) as resp:
                 body = resp.read().decode("utf-8")
                 self.assertEqual(resp.status, 200)
@@ -383,16 +417,10 @@ class ProxyAuthUnitTests(unittest.TestCase):
             # CONNECT tunnel via local forwarder
             with socket.create_connection(("127.0.0.1", fwd.port), timeout=5.0) as s:
                 s.sendall(f"CONNECT 127.0.0.1:{target_port} HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\n\r\n".encode("ascii"))
-                conn_resp = s.recv(4096)
+                conn_resp = _recv_http_headers(s)
                 self.assertIn(b"200 Connection Established", conn_resp)
                 s.sendall(b"GET /via-connect HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-                chunks: list[bytes] = []
-                while True:
-                    chunk = s.recv(4096)
-                    if not chunk:
-                        break
-                    chunks.append(chunk)
-                tun_resp = b"".join(chunks)
+                tun_resp = _recv_all(s)
                 self.assertIn(b"Proxied Page OK", tun_resp)
 
         self.assertGreaterEqual(len(upstream.seen_requests), 2)
@@ -405,7 +433,7 @@ class ProxyAuthUnitTests(unittest.TestCase):
         )
         assert bad_cfg is not None
         with LocalAuthProxyForwarder(bad_cfg) as bad_fwd:
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": bad_fwd.local_url}))
+            opener = _build_forced_proxy_opener(bad_fwd.local_url)
             with self.assertRaises(urllib.error.HTTPError) as ctx:
                 opener.open(f"http://127.0.0.1:{target_port}/fail", timeout=5.0)
             self.assertEqual(ctx.exception.code, 407)
@@ -419,7 +447,7 @@ class ProxyAuthUnitTests(unittest.TestCase):
         )
         assert socks_cfg is not None
         with LocalAuthProxyForwarder(socks_cfg) as socks_fwd:
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": socks_fwd.local_url}))
+            opener = _build_forced_proxy_opener(socks_fwd.local_url)
             with opener.open(f"http://127.0.0.1:{target_port}/via-socks5", timeout=5.0) as resp:
                 self.assertEqual(resp.status, 200)
                 self.assertIn("Proxied Page OK", resp.read().decode("utf-8"))
@@ -450,20 +478,14 @@ class ProxyAuthUnitTests(unittest.TestCase):
                     "Proxy-Connection: keep-alive\r\n"
                     "Connection: keep-alive\r\n\r\n".encode("ascii")
                 )
-                chunks: list[bytes] = []
-                while True:
-                    part = cli.recv(4096)
-                    if not part:
-                        break
-                    chunks.append(part)
+                raw_resp = _recv_all(cli)
             elapsed = time.perf_counter() - t0
-            raw_resp = b"".join(chunks)
             self.assertIn(b"Proxied Page OK", raw_resp)
             self.assertLess(elapsed, 0.75, f"Plain HTTP keep-alive stalled for {elapsed:.2f}s!")
 
             # 2. Plain HTTP POST with Content-Length forwards exact body without stalling
             t1 = time.perf_counter()
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": fwd.local_url}))
+            opener = _build_forced_proxy_opener(fwd.local_url)
             req = urllib.request.Request(
                 f"http://127.0.0.1:{target_port}/echo",
                 data=b"hello-proxy-body",
@@ -496,7 +518,7 @@ class ProxyAuthUnitTests(unittest.TestCase):
         self.assertTrue(cfg_5h.needs_local_forwarder)
 
         with LocalAuthProxyForwarder(cfg_5h) as fwd:
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": fwd.local_url}))
+            opener = _build_forced_proxy_opener(fwd.local_url)
             with opener.open(f"http://localhost:{target_port}/dns-remote", timeout=5.0) as resp:
                 self.assertIn("Proxied Page OK", resp.read().decode("utf-8"))
         # socks5h must send ATYP 0x03 (domain name 'localhost')
@@ -514,7 +536,7 @@ class ProxyAuthUnitTests(unittest.TestCase):
         )
         assert cfg_5 is not None
         with LocalAuthProxyForwarder(cfg_5) as fwd:
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": fwd.local_url}))
+            opener = _build_forced_proxy_opener(fwd.local_url)
             with opener.open(f"http://localhost:{target_port}/dns-local", timeout=5.0) as resp:
                 self.assertIn("Proxied Page OK", resp.read().decode("utf-8"))
         self.assertTrue(
@@ -571,19 +593,28 @@ class ProxyAuthUnitTests(unittest.TestCase):
             ws_srv = await asyncio.start_server(handle_ws, "127.0.0.1", 0)
             ws_port = int(ws_srv.sockets[0].getsockname()[1])
 
+            from unittest import mock
+
             http_proxy = _StrictAuthUpstreamHTTPProxy("ws_user", "ws_pass")
             socks_proxy = _StrictAuthSOCKS5Proxy("ws_socks", "ws_spass")
-            prev_proxy = os.environ.get("SKYGRAVITY_PROXY_URL")
-            prev_lp = os.environ.get("SKYGRAVITY_PROXY_LOOPBACK")
             try:
                 # 1. WebSocket over authenticated HTTP CONNECT proxy
-                os.environ["SKYGRAVITY_PROXY_URL"] = f"http://ws_user:ws_pass@127.0.0.1:{http_proxy.port}"
-                os.environ["SKYGRAVITY_PROXY_LOOPBACK"] = "1"
-                tr1 = WsProtoAsyncTransport(f"ws://127.0.0.1:{ws_port}/live", connect_timeout_s=5.0)
-                await tr1.connect()
-                await tr1.send_json({"ping": "via-http-connect"})
-                reply1 = await tr1.recv_json()
-                await tr1.close()
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "SKYGRAVITY_PROXY_URL": f"http://ws_user:ws_pass@127.0.0.1:{http_proxy.port}",
+                        "SKYGRAVITY_PROXY_LOOPBACK": "1",
+                        "SKYGRAVITY_NO_PROXY": "",
+                        "NO_PROXY": "",
+                        "no_proxy": "",
+                    },
+                    clear=False,
+                ):
+                    tr1 = WsProtoAsyncTransport(f"ws://127.0.0.1:{ws_port}/live", connect_timeout_s=5.0)
+                    await tr1.connect()
+                    await tr1.send_json({"ping": "via-http-connect"})
+                    reply1 = await tr1.recv_json()
+                    await tr1.close()
                 self.assertEqual(reply1, {"echo": "via-http-connect"})
                 self.assertTrue(
                     any(m == "CONNECT" and authed for m, _t, authed in http_proxy.seen_requests),
@@ -591,24 +622,25 @@ class ProxyAuthUnitTests(unittest.TestCase):
                 )
 
                 # 2. WebSocket over authenticated SOCKS5 proxy
-                os.environ["SKYGRAVITY_PROXY_URL"] = f"socks5://ws_socks:ws_spass@127.0.0.1:{socks_proxy.port}"
-                os.environ["SKYGRAVITY_PROXY_LOOPBACK"] = "1"
-                tr2 = WsProtoAsyncTransport(f"ws://127.0.0.1:{ws_port}/live", connect_timeout_s=5.0)
-                await tr2.connect()
-                await tr2.send_json({"ping": "via-socks5"})
-                reply2 = await tr2.recv_json()
-                await tr2.close()
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "SKYGRAVITY_PROXY_URL": f"socks5://ws_socks:ws_spass@127.0.0.1:{socks_proxy.port}",
+                        "SKYGRAVITY_PROXY_LOOPBACK": "1",
+                        "SKYGRAVITY_NO_PROXY": "",
+                        "NO_PROXY": "",
+                        "no_proxy": "",
+                    },
+                    clear=False,
+                ):
+                    tr2 = WsProtoAsyncTransport(f"ws://127.0.0.1:{ws_port}/live", connect_timeout_s=5.0)
+                    await tr2.connect()
+                    await tr2.send_json({"ping": "via-socks5"})
+                    reply2 = await tr2.recv_json()
+                    await tr2.close()
                 self.assertEqual(reply2, {"echo": "via-socks5"})
                 self.assertGreaterEqual(socks_proxy.authed_connections, 1)
             finally:
-                if prev_proxy is None:
-                    os.environ.pop("SKYGRAVITY_PROXY_URL", None)
-                else:
-                    os.environ["SKYGRAVITY_PROXY_URL"] = prev_proxy
-                if prev_lp is None:
-                    os.environ.pop("SKYGRAVITY_PROXY_LOOPBACK", None)
-                else:
-                    os.environ["SKYGRAVITY_PROXY_LOOPBACK"] = prev_lp
                 http_proxy.close()
                 socks_proxy.close()
                 ws_srv.close()
@@ -713,6 +745,226 @@ class RealHeadlessChromeAuthProxyE2ETests(unittest.IsolatedAsyncioTestCase):
             await asyncio.to_thread(driver.close)
             if fwd is not None:
                 self.assertFalse(fwd.is_running)
+
+    async def test_live_vm_mitm_ca_and_explicit_ignore_cert_errors_e2e(self) -> None:
+        import shutil
+        import ssl
+        import subprocess
+        import tempfile
+        from unittest import mock
+
+        if not find_chromium_executable():
+            self.skipTest("No Chromium/Google Chrome executable available")
+        if not shutil.which("openssl"):
+            self.skipTest("openssl not available for generating ephemeral MITM test CA")
+
+        with tempfile.TemporaryDirectory(prefix="skygravity_mitm_ca_") as td:
+            ca_key = os.path.join(td, "mitm_ca.key")
+            ca_crt = os.path.join(td, "mitm_ca.pem")
+            srv_key = os.path.join(td, "srv.key")
+            srv_csr = os.path.join(td, "srv.csr")
+            srv_crt = os.path.join(td, "srv.pem")
+            chain_crt = os.path.join(td, "chain.pem")
+            ext_cfg = os.path.join(td, "ext.cnf")
+            with open(ext_cfg, "w", encoding="ascii") as f:
+                f.write("subjectAltName=IP:127.0.0.1,DNS:localhost\nbasicConstraints=CA:FALSE\n")
+            subprocess.run(
+                ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", ca_key, "-out", ca_crt, "-days", "1", "-subj", "/CN=SkyGravityTestMITMCA"],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["openssl", "req", "-newkey", "rsa:2048", "-nodes", "-keyout", srv_key, "-out", srv_csr, "-subj", "/CN=127.0.0.1"],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["openssl", "x509", "-req", "-in", srv_csr, "-CA", ca_crt, "-CAkey", ca_key, "-CAcreateserial", "-out", srv_crt, "-days", "1", "-extfile", ext_cfg],
+                check=True,
+                capture_output=True,
+            )
+            from pathlib import Path
+
+            Path(chain_crt).write_bytes(Path(srv_crt).read_bytes() + Path(ca_crt).read_bytes())
+
+            # Pure-Python SPKI computation must match openssl output identically
+            pub_pem = subprocess.check_output(["openssl", "x509", "-in", ca_crt, "-pubkey", "-noout"])
+            spki_der = subprocess.check_output(["openssl", "pkey", "-pubin", "-outform", "der"], input=pub_pem)
+            import hashlib
+
+            expected_spki = base64.b64encode(hashlib.sha256(spki_der).digest()).decode("ascii")
+            parsed_ders = extract_pem_certificates(Path(ca_crt).read_bytes())
+            self.assertEqual(len(parsed_ders), 1)
+            self.assertEqual(compute_cert_spki_sha256_b64(parsed_ders[0]), expected_spki)
+
+            https_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ProxyTargetHandler)
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(certfile=chain_crt, keyfile=srv_key)
+            https_srv.socket = ctx.wrap_socket(https_srv.socket, server_side=True)
+            https_port = https_srv.server_address[1]
+            t_thr = threading.Thread(target=https_srv.serve_forever, daemon=True)
+            t_thr.start()
+            self.addCleanup(https_srv.shutdown)
+            self.addCleanup(https_srv.server_close)
+
+            upstream = _StrictAuthUpstreamHTTPProxy("mitm_user", "mitm_s3cr3t")
+            self.addCleanup(upstream.close)
+            base_env = {
+                **os.environ,
+                "HTTPS_PROXY": f"http://mitm_user:mitm_s3cr3t@127.0.0.1:{upstream.port}",
+                "HTTP_PROXY": f"http://mitm_user:mitm_s3cr3t@127.0.0.1:{upstream.port}",
+                "NO_PROXY": "127.0.0.1,localhost",
+            }
+            base_env.pop("SKYGRAVITY_IGNORE_CERTIFICATE_ERRORS", None)
+            base_env.pop("SKYGRAVITY_CHROME_EXTRA_ARGS", None)
+            base_env.pop("SKYGRAVITY_CA_CERT", None)
+
+            # 1. With SKYGRAVITY_CA_CERT (and NO --ignore-certificate-errors): opens HTTPS via auth proxy & extracts DOM nodes
+            ca_env = {**base_env, "SKYGRAVITY_CA_CERT": ca_crt}
+            drv_ca = CDPBrowserDriver(headless=True, width=1024, height=700, startup_timeout_s=15.0, proxy_loopback=True, env=ca_env)
+            try:
+                ok, detail = await asyncio.to_thread(drv_ca.start)
+                self.assertTrue(ok, f"Chrome failed to start with CA cert: {detail}")
+                self.assertFalse(drv_ca.tls_config.ignore_certificate_errors)
+                self.assertEqual(drv_ca.tls_info()["warning"], "")
+                self.assertGreaterEqual(drv_ca.tls_info()["custom_ca_count"], 1)
+
+                orch = SkyGravityOrchestrator(
+                    config=SkyGravityConfig(default_mode=ActionMode.BACKGROUND),
+                    driver=drv_ca,
+                    decider=OfflineHeuristicDecider(),
+                )
+                opened = await orch.open_tab(f"https://127.0.0.1:{https_port}/mitm-ok", wait_until="load")
+                self.assertTrue(opened["ok"], opened)
+                obs, _ = await orch.observe(tab_id=opened["tab"]["tab_id"], include_frame=False)
+                self.assertEqual(obs.window_title, "Proxied Page OK")
+                self.assertTrue(any("Click Proxy Button" in (n.get("label") or "") for n in obs.nodes))
+                status = orch.status_summary()
+                self.assertFalse(status["tls"]["ignore_certificate_errors"])
+                self.assertNotIn("warnings", status)
+            finally:
+                await asyncio.to_thread(drv_ca.close)
+
+            # 2. Explicit SKYGRAVITY_CHROME_EXTRA_ARGS="--ignore-certificate-errors": works AND surfaces clear warnings
+            ign_env = {**base_env, "SKYGRAVITY_CHROME_EXTRA_ARGS": "--ignore-certificate-errors --disable-sync"}
+            drv_ign = CDPBrowserDriver(headless=True, width=1024, height=700, startup_timeout_s=15.0, proxy_loopback=True, env=ign_env)
+            try:
+                ok, detail = await asyncio.to_thread(drv_ign.start)
+                self.assertTrue(ok, f"Chrome failed to start with explicit ignore-certificate-errors: {detail}")
+                self.assertTrue(drv_ign.tls_config.ignore_certificate_errors)
+                orch_ign = SkyGravityOrchestrator(
+                    config=SkyGravityConfig(default_mode=ActionMode.BACKGROUND),
+                    driver=drv_ign,
+                    decider=OfflineHeuristicDecider(),
+                )
+                opened = await orch_ign.open_tab(f"https://127.0.0.1:{https_port}/mitm-ignore", wait_until="load")
+                self.assertTrue(opened["ok"], opened)
+                obs, _ = await orch_ign.observe(tab_id=opened["tab"]["tab_id"], include_frame=False)
+                self.assertEqual(obs.window_title, "Proxied Page OK")
+
+                status = orch_ign.status_summary()
+                self.assertTrue(status["tls"]["ignore_certificate_errors"])
+                self.assertIn("warnings", status)
+                self.assertTrue(any("DISABLED" in w for w in status["warnings"]))
+
+                with mock.patch.dict(os.environ, {"SKYGRAVITY_CHROME_EXTRA_ARGS": "--ignore-certificate-errors"}, clear=False):
+                    doc = run_doctor(platform="browser")
+                tls_chk = next((c for c in doc["checks"] if c["name"] == "tls_certificates"), None)
+                self.assertIsNotNone(tls_chk)
+                assert tls_chk is not None
+                self.assertFalse(tls_chk["ok"])
+                self.assertIn("WARNING", tls_chk["detail"])
+            finally:
+                await asyncio.to_thread(drv_ign.close)
+
+
+class ProxyRedactionAndTLSConfigUnitTests(unittest.TestCase):
+    def test_resolve_proxy_config_error_messages_redact_credentials(self) -> None:
+        self.assertEqual(
+            redact_proxy_url("http://secret_user:s3cr%40t@proxy.internal:badport"),
+            "http://***@proxy.internal:badport",
+        )
+        self.assertEqual(
+            redact_proxy_url("http://secret_user:s3cr3t@:8080"),
+            "http://***@:8080",
+        )
+        with self.assertRaises(ValueError) as ctx_host:
+            resolve_proxy_config(proxy_url="http://secret_user:s3cr3t@:8080")
+        self.assertNotIn("secret_user", str(ctx_host.exception))
+        self.assertNotIn("s3cr3t", str(ctx_host.exception))
+        self.assertIn("***@", str(ctx_host.exception))
+
+        with self.assertRaises(ValueError) as ctx_port:
+            resolve_proxy_config(proxy_url="http://secret_user:s3cr3t@proxy.internal:notaport")
+        self.assertNotIn("secret_user", str(ctx_port.exception))
+        self.assertNotIn("s3cr3t", str(ctx_port.exception))
+        self.assertIn("***@", str(ctx_port.exception))
+
+    def test_chrome_extra_args_ca_cert_nss_import_and_default_strict_tls(self) -> None:
+        import subprocess
+        import tempfile
+        from unittest import mock
+
+        # Default: ignore_certificate_errors MUST be False
+        default_cfg = resolve_browser_tls_config(env={})
+        self.assertFalse(default_cfg.ignore_certificate_errors)
+        self.assertEqual(default_cfg.warning_message(), "")
+        drv_def = CDPBrowserDriver(env={})
+        launch_def = drv_def.build_launch_args("/usr/bin/chrome", 9222, "/tmp/prof")
+        self.assertNotIn("--ignore-certificate-errors", launch_def)
+
+        # SKYGRAVITY_CHROME_EXTRA_ARGS parsed via shlex and rejected on CRLF
+        extra_cfg = resolve_browser_tls_config(
+            env={"SKYGRAVITY_CHROME_EXTRA_ARGS": '--lang=ja-JP "--user-agent=Sky Test"'},
+        )
+        self.assertEqual(extra_cfg.extra_args, ("--lang=ja-JP", "--user-agent=Sky Test"))
+        self.assertFalse(extra_cfg.ignore_certificate_errors)
+        with self.assertRaises(ValueError):
+            resolve_browser_tls_config(env={"SKYGRAVITY_CHROME_EXTRA_ARGS": "--foo\n--bar"})
+
+        # Explicit SKYGRAVITY_IGNORE_CERTIFICATE_ERRORS=1 enables flag & warning
+        ign_cfg = resolve_browser_tls_config(env={"SKYGRAVITY_IGNORE_CERTIFICATE_ERRORS": "1"})
+        self.assertTrue(ign_cfg.ignore_certificate_errors)
+        self.assertEqual(ign_cfg.ignore_certificate_errors_source, "SKYGRAVITY_IGNORE_CERTIFICATE_ERRORS")
+        self.assertIn("DISABLED", ign_cfg.warning_message())
+        drv_ign = CDPBrowserDriver(env={"SKYGRAVITY_IGNORE_CERTIFICATE_ERRORS": "1"})
+        self.assertIn("--ignore-certificate-errors", drv_ign.build_launch_args("/usr/bin/chrome", 9222, "/tmp/prof"))
+
+        # NSS DB import path with mocked certutil + SPKI pin fallback
+        with tempfile.TemporaryDirectory() as td:
+            fake_ca = os.path.join(td, "custom_ca.pem")
+            # Minimal synthetic PEM with valid ASN.1 structure not needed for NSS import check
+            dummy_der = b"\x30\x03\x02\x01\x01"
+            pem_b64 = base64.encodebytes(dummy_der).decode("ascii")
+            with open(fake_ca, "w", encoding="ascii") as f:
+                f.write(f"-----BEGIN CERTIFICATE-----\n{pem_b64}-----END CERTIFICATE-----\n")
+
+            tls_cfg = resolve_browser_tls_config(env={"SSL_CERT_FILE": fake_ca})
+            self.assertEqual(tls_cfg.ca_cert_source, "SSL_CERT_FILE")
+            self.assertFalse(tls_cfg.ignore_certificate_errors)
+
+            child_env: dict[str, str] = {"HOME": "/original/home"}
+            calls: list[list[str]] = []
+
+            def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[bytes]:
+                calls.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+            with mock.patch("skygravity.drivers.browser.sys.platform", "linux"), \
+                 mock.patch("skygravity.drivers.browser.subprocess.run", side_effect=fake_run):
+                ca_state = prepare_chrome_ca_trust(
+                    tls_cfg,
+                    profile_dir=td,
+                    child_env=child_env,
+                    certutil_path="/usr/bin/certutil",
+                )
+            self.assertTrue(ca_state["nss_db_imported"])
+            self.assertEqual(ca_state["custom_ca_count"], 1)
+            self.assertEqual(child_env["HOME"], td)
+            self.assertGreaterEqual(len(calls), 2)
+            self.assertEqual(calls[0][0], "/usr/bin/certutil")
+            self.assertIn("-N", calls[0])
+            self.assertIn("-A", calls[1])
 
 
 if __name__ == "__main__":

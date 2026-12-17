@@ -196,6 +196,32 @@ class ProxyConfig:
         )
 
 
+def redact_proxy_url(raw_url: str) -> str:
+    """Redact any embedded userinfo (username/password) from a raw proxy URL string, even if malformed."""
+    text = str(raw_url or "")
+    if "@" not in text:
+        return text
+    scheme_sep = text.find("://")
+    if scheme_sep != -1:
+        prefix = text[: scheme_sep + 3]
+        rest = text[scheme_sep + 3 :]
+    else:
+        prefix = ""
+        rest = text
+    # Authority ends at first '/', '?', or '#'
+    auth_end = len(rest)
+    for sep in ("/", "?", "#"):
+        idx = rest.find(sep)
+        if idx != -1 and idx < auth_end:
+            auth_end = idx
+    authority = rest[:auth_end]
+    tail = rest[auth_end:]
+    if "@" not in authority:
+        return text
+    _, hostport = authority.rsplit("@", 1)
+    return f"{prefix}***@{hostport}{tail}"
+
+
 def resolve_proxy_config(
     *,
     proxy_url: str | None = None,
@@ -236,14 +262,14 @@ def resolve_proxy_config(
 
     host = (parsed.hostname or "").strip()
     if not host:
-        raise ValueError(f"Proxy URL missing hostname: {raw_url!r}")
+        raise ValueError(f"Proxy URL missing hostname: {redact_proxy_url(raw_url)!r}")
     _reject_crlf(host, "host")
 
     default_port = 1080 if scheme.startswith("socks") else (443 if scheme == "https" else 8080)
     try:
         port = int(parsed.port) if parsed.port is not None else default_port
     except ValueError as exc:
-        raise ValueError(f"Invalid proxy port in {raw_url!r}") from exc
+        raise ValueError(f"Invalid proxy port in {redact_proxy_url(raw_url)!r}") from exc
     if not (1 <= port <= 65535):
         raise ValueError(f"Proxy port out of range: {port}")
 
@@ -298,6 +324,27 @@ def strip_proxy_env(env: Mapping[str, str]) -> dict[str, str]:
     return cleaned
 
 
+class _ExplicitProxyHandler(urllib.request.ProxyHandler):
+    """ProxyHandler that honors explicit proxy mapping without re-evaluating process NO_PROXY env."""
+
+    def proxy_open(self, req: Any, proxy: str, type: str) -> Any:  # noqa: A002
+        orig_type = req.type
+        proxy_type, user, password, hostport = urllib.request._parse_proxy(proxy)
+        if proxy_type is None:
+            proxy_type = orig_type
+        if req.host and hostport:
+            if user and password:
+                user_pass = f"{urllib.parse.unquote(user)}:{urllib.parse.unquote(password)}"
+                creds = base64.b64encode(user_pass.encode("utf-8")).decode("ascii").strip()
+                req.add_header("Proxy-authorization", f"Basic {creds}")
+            hostport = urllib.parse.unquote(hostport)
+            req.set_proxy(hostport, proxy_type)
+            if orig_type == proxy_type or orig_type == "https":
+                return None
+            return self.parent.open(req, timeout=req.timeout)
+        return None
+
+
 def build_urllib_opener(
     target_url: str,
     *,
@@ -305,23 +352,35 @@ def build_urllib_opener(
     bypass_loopback: bool = True,
 ) -> urllib.request.OpenerDirector:
     """Build a urllib opener honoring `SKYGRAVITY_PROXY_URL`/standard proxy env while keeping loopback direct."""
+    environ = os.environ if env is None else env
+    handlers: list[Any] = []
+    ca_cert = str(environ.get("SKYGRAVITY_CA_CERT") or "").strip()
+    if ca_cert and os.path.isfile(ca_cert):
+        try:
+            handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=ca_cert)))
+        except Exception:
+            pass
+
     parsed = urllib.parse.urlsplit(str(target_url or ""))
     host = (parsed.hostname or "").strip()
     if bypass_loopback and is_loopback_host(host):
-        return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        return urllib.request.build_opener(urllib.request.ProxyHandler({}), *handlers)
 
-    proxy_cfg = resolve_proxy_config(env=env)
+    proxy_cfg = resolve_proxy_config(env=environ)
     if proxy_cfg is None:
-        return urllib.request.build_opener()
+        return urllib.request.build_opener(*handlers)
     if host_matches_no_proxy(host, proxy_cfg.no_proxy):
-        return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        return urllib.request.build_opener(urllib.request.ProxyHandler({}), *handlers)
     if proxy_cfg.scheme == "http":
         p_url = proxy_cfg.urllib_url()
-        return urllib.request.build_opener(urllib.request.ProxyHandler({"http": p_url, "https": p_url}))
+        return urllib.request.build_opener(_ExplicitProxyHandler({"http": p_url, "https": p_url}), *handlers)
     if proxy_cfg.scheme in {"https", "socks5", "socks5h"}:
         fwd = get_shared_proxy_forwarder(proxy_cfg)
-        return urllib.request.build_opener(urllib.request.ProxyHandler({"http": fwd.local_url, "https": fwd.local_url}))
-    return urllib.request.build_opener()
+        return urllib.request.build_opener(
+            _ExplicitProxyHandler({"http": fwd.local_url, "https": fwd.local_url}),
+            *handlers,
+        )
+    return urllib.request.build_opener(*handlers)
 
 
 def _recv_exact(sock: socket.socket, n: int) -> bytes:
@@ -930,6 +989,7 @@ __all__ = [
     "host_matches_no_proxy",
     "is_loopback_host",
     "open_proxied_socket",
+    "redact_proxy_url",
     "resolve_proxy_config",
     "stop_shared_proxy_forwarders",
     "strip_proxy_env",

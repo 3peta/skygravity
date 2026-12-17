@@ -1187,6 +1187,7 @@ class SkyGravityOrchestrator:
             except Exception:
                 tabs_summary = []
         proxy_summary: dict[str, Any] | None = None
+        tls_summary: dict[str, Any] | None = None
         proxy_src = self._fallback_browser if self._fallback_browser is not None else self.driver
         proxy_info_fn = getattr(proxy_src, "proxy_info", None)
         if callable(proxy_info_fn):
@@ -1194,6 +1195,21 @@ class SkyGravityOrchestrator:
                 proxy_summary = dict(proxy_info_fn())
             except Exception:
                 proxy_summary = None
+        tls_info_fn = getattr(proxy_src, "tls_info", None)
+        if callable(tls_info_fn):
+            try:
+                tls_summary = dict(tls_info_fn())
+            except Exception:
+                tls_summary = None
+        elif getattr(self.driver, "platform_name", "") != "mock":
+            try:
+                from skygravity.drivers.browser import resolve_browser_tls_config
+
+                env_tls = resolve_browser_tls_config(env=os.environ).to_public_dict()
+                if env_tls.get("ignore_certificate_errors") or env_tls.get("custom_ca_count"):
+                    tls_summary = env_tls
+            except Exception:
+                tls_summary = None
         res_summary: dict[str, Any] = {
             "ok": True,
             "state": self.state,
@@ -1218,6 +1234,11 @@ class SkyGravityOrchestrator:
             res_summary["managed_browser_note"] = self._managed_browser_fallback_note()
         if proxy_summary is not None:
             res_summary["proxy"] = proxy_summary
+        if tls_summary is not None:
+            res_summary["tls"] = tls_summary
+            warn_msg = str(tls_summary.get("warning") or "").strip()
+            if warn_msg:
+                res_summary["warnings"] = [warn_msg]
         return res_summary
 
     # --- Perception & diffs ---

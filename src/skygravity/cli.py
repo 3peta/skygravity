@@ -269,6 +269,19 @@ def run_doctor(platform: str = "auto") -> dict[str, Any]:
                 ),
             }
         )
+    elif selected == "mock":
+        checks.append(
+            {
+                "name": "mock_driver",
+                "ok": True,
+                "detail": "MockOSDriver ready (1920x1080 offline simulation)",
+                "fix": "",
+            }
+        )
+
+    is_browser_platform = selected in {"browser", "cdp", "headless"}
+    if selected != "mock":
+        from skygravity.drivers.browser import resolve_browser_tls_config
         from skygravity.drivers.proxy import resolve_proxy_config
 
         try:
@@ -293,18 +306,61 @@ def run_doctor(platform: str = "auto") -> dict[str, Any]:
                         "fix": "",
                     }
                 )
-    elif selected == "mock":
-        checks.append(
-            {
-                "name": "mock_driver",
-                "ok": True,
-                "detail": "MockOSDriver ready (1920x1080 offline simulation)",
-                "fix": "",
-            }
-        )
 
-    is_browser_platform = selected in {"browser", "cdp", "headless"}
-    if selected != "mock":
+        try:
+            tls_cfg = resolve_browser_tls_config(env=os.environ)
+        except ValueError as exc:
+            checks.append(
+                {
+                    "name": "tls_certificates",
+                    "ok": False,
+                    "detail": f"invalid SKYGRAVITY_CHROME_EXTRA_ARGS: {exc}",
+                    "fix": "Check quoting and control characters in SKYGRAVITY_CHROME_EXTRA_ARGS.",
+                }
+            )
+        else:
+            tls_pub = tls_cfg.to_public_dict()
+            if tls_cfg.ignore_certificate_errors:
+                checks.append(
+                    {
+                        "name": "tls_certificates",
+                        "ok": False,
+                        "detail": f"WARNING: {tls_cfg.warning_message()}",
+                        "fix": "Unset SKYGRAVITY_IGNORE_CERTIFICATE_ERRORS / remove --ignore-certificate-errors and set SKYGRAVITY_CA_CERT=/path/to/ca.pem instead.",
+                    }
+                )
+            elif tls_cfg.ca_cert_explicit and not tls_pub["ca_cert_exists"]:
+                checks.append(
+                    {
+                        "name": "tls_certificates",
+                        "ok": False,
+                        "detail": f"CA certificate file not found ({tls_cfg.ca_cert_source}={tls_cfg.ca_cert_path})",
+                        "fix": "Verify SKYGRAVITY_CA_CERT points to an existing PEM file.",
+                    }
+                )
+            elif tls_pub["custom_ca_count"] > 0:
+                certutil_tag = "available" if shutil.which("certutil") else "unavailable (SPKI pin fallback)"
+                checks.append(
+                    {
+                        "name": "tls_certificates",
+                        "ok": True,
+                        "detail": (
+                            f"custom CA trust ready ({tls_cfg.ca_cert_source}={tls_cfg.ca_cert_path}, "
+                            f"custom_ca={tls_pub['custom_ca_count']}, certutil={certutil_tag})"
+                        ),
+                        "fix": "",
+                    }
+                )
+            else:
+                checks.append(
+                    {
+                        "name": "tls_certificates",
+                        "ok": True,
+                        "detail": "strict TLS certificate verification enabled (default)",
+                        "fix": "",
+                    }
+                )
+
         cdp = CDPBrowserBridge(env=os.environ, timeout_s=0.15)
         cdp_ok, cdp_detail, _ = cdp.probe(force=True)
         if is_browser_platform and not cdp_ok:

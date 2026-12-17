@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import atexit
+import base64
+from dataclasses import dataclass
+import hashlib
 import os
+import re
+import shlex
 import shutil
 import signal
 import socket
@@ -55,6 +60,359 @@ _WINDOWS_CHROME_PATHS: tuple[str, ...] = (
     r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
     r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
 )
+
+_SYSTEM_CA_BUNDLE_PATHS: tuple[str, ...] = (
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/cert.pem",
+    "/etc/ssl/ca-bundle.pem",
+)
+_PEM_CERT_RE = re.compile(
+    rb"-----BEGIN CERTIFICATE-----\s*([A-Za-z0-9+/=\r\n]+?)\s*-----END CERTIFICATE-----"
+)
+_MAX_SPKI_PINS = 16
+_TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
+
+
+def _is_truthy_env(val: str | None) -> bool:
+    return str(val or "").strip().lower() in _TRUTHY_VALUES
+
+
+def parse_chrome_extra_args(raw: str | None) -> tuple[str, ...]:
+    """Parse space/quote-delimited Chrome flags from `SKYGRAVITY_CHROME_EXTRA_ARGS` safely."""
+    text = str(raw or "").strip()
+    if not text:
+        return ()
+    if "\r" in text or "\n" in text or "\x00" in text:
+        raise ValueError("Invalid control character in SKYGRAVITY_CHROME_EXTRA_ARGS")
+    parts = shlex.split(text)
+    return tuple(p for p in parts if p.strip())
+
+
+def _is_ignore_cert_errors_flag(arg: str) -> bool:
+    a = str(arg or "").strip().lower()
+    return a == "--ignore-certificate-errors"
+
+
+def extract_pem_certificates(pem_bytes: bytes) -> list[bytes]:
+    """Extract all X.509 DER certificates from a PEM file/bundle."""
+    certs: list[bytes] = []
+    seen: set[bytes] = set()
+    for match in _PEM_CERT_RE.finditer(pem_bytes):
+        try:
+            der = base64.b64decode(match.group(1), validate=False)
+        except Exception:
+            continue
+        if der and der not in seen:
+            seen.add(der)
+            certs.append(der)
+    return certs
+
+
+def _read_der_tlv(data: bytes, offset: int) -> tuple[int, int, int, int]:
+    """Read one ASN.1 DER TLV at `offset`. Returns (tag, content_start, content_end, next_offset)."""
+    if offset >= len(data):
+        raise ValueError("Truncated DER TLV")
+    tag = data[offset]
+    pos = offset + 1
+    if pos >= len(data):
+        raise ValueError("Truncated DER length")
+    first_len = data[pos]
+    pos += 1
+    if first_len < 0x80:
+        length = first_len
+    else:
+        num_octets = first_len & 0x7F
+        if num_octets == 0 or pos + num_octets > len(data):
+            raise ValueError("Invalid DER length")
+        length = int.from_bytes(data[pos : pos + num_octets], "big")
+        pos += num_octets
+    content_start = pos
+    content_end = content_start + length
+    if content_end > len(data):
+        raise ValueError("DER element exceeds buffer")
+    return tag, content_start, content_end, content_end
+
+
+def compute_cert_spki_sha256_b64(cert_der: bytes) -> str | None:
+    """Compute Chromium-compatible Base64(SHA-256(SubjectPublicKeyInfo DER)) without external tools."""
+    try:
+        # Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }
+        tag, cert_start, cert_end, _ = _read_der_tlv(cert_der, 0)
+        if tag != 0x30:
+            return None
+        # tbsCertificate ::= SEQUENCE { [0] version OPTIONAL, serialNumber, signature, issuer, validity, subject, subjectPublicKeyInfo, ... }
+        tbs_tag, tbs_start, tbs_end, _ = _read_der_tlv(cert_der, cert_start)
+        if tbs_tag != 0x30 or tbs_end > cert_end:
+            return None
+        pos = tbs_start
+        # Optional explicit [0] version tag (0xA0)
+        v_tag, _, _, v_next = _read_der_tlv(cert_der, pos)
+        if v_tag == 0xA0:
+            pos = v_next
+        # Skip 5 fields: serialNumber, signature, issuer, validity, subject
+        for _ in range(5):
+            _, _, _, pos = _read_der_tlv(cert_der, pos)
+        # Next element is SubjectPublicKeyInfo (SEQUENCE)
+        spki_start = pos
+        spki_tag, _, _, spki_end = _read_der_tlv(cert_der, spki_start)
+        if spki_tag != 0x30 or spki_end > tbs_end:
+            return None
+        spki_der = cert_der[spki_start:spki_end]
+        return base64.b64encode(hashlib.sha256(spki_der).digest()).decode("ascii")
+    except Exception:
+        return None
+
+
+def _load_system_ca_der_set(exclude_real_path: str = "") -> set[bytes]:
+    sys_ders: set[bytes] = set()
+    for sys_path in _SYSTEM_CA_BUNDLE_PATHS:
+        if not os.path.isfile(sys_path):
+            continue
+        try:
+            if exclude_real_path and os.path.realpath(sys_path) == exclude_real_path:
+                continue
+            with open(sys_path, "rb") as f:
+                sys_ders.update(extract_pem_certificates(f.read()))
+        except OSError:
+            continue
+    return sys_ders
+
+
+def select_custom_ca_certs(ca_cert_path: str, *, explicit: bool) -> list[bytes]:
+    """Extract custom (non-system) CA DER certificates from a PEM file or bundle."""
+    path = (ca_cert_path or "").strip()
+    if not path or not os.path.isfile(path):
+        return []
+    try:
+        real_path = os.path.realpath(path)
+    except OSError:
+        real_path = path
+
+    if not explicit:
+        for sys_path in _SYSTEM_CA_BUNDLE_PATHS:
+            if os.path.isfile(sys_path):
+                try:
+                    if os.path.realpath(sys_path) == real_path:
+                        return []
+                except OSError:
+                    pass
+
+    try:
+        with open(path, "rb") as f:
+            ders = extract_pem_certificates(f.read())
+    except OSError:
+        return []
+    if not ders:
+        return []
+
+    if len(ders) <= 20:
+        if explicit:
+            return ders
+        sys_ders = _load_system_ca_der_set(exclude_real_path=real_path)
+        diff = [d for d in ders if d not in sys_ders]
+        return diff if diff else ders
+
+    # Large bundle (e.g. system CA bundle + MITM CA): isolate only the added custom CA certs
+    sys_ders = _load_system_ca_der_set(exclude_real_path=real_path)
+    if sys_ders:
+        diff = [d for d in ders if d not in sys_ders]
+        if diff:
+            return diff
+    return ders[:_MAX_SPKI_PINS] if explicit else []
+
+
+@dataclass(frozen=True, slots=True)
+class BrowserTLSConfig:
+    """Resolved non-secret Chrome TLS/CA and extra-arg configuration."""
+
+    extra_args: tuple[str, ...] = ()
+    ca_cert_path: str = ""
+    ca_cert_source: str = ""
+    ca_cert_explicit: bool = False
+    ignore_certificate_errors: bool = False
+    ignore_certificate_errors_source: str = ""
+
+    def warning_message(self) -> str:
+        if not self.ignore_certificate_errors:
+            return ""
+        src = self.ignore_certificate_errors_source or "explicit config"
+        return (
+            f"TLS certificate verification is DISABLED (--ignore-certificate-errors via {src}). "
+            "Prefer SKYGRAVITY_CA_CERT=/path/to/ca.pem (or SSL_CERT_FILE) when possible."
+        )
+
+    def to_public_dict(self, runtime_state: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        rt = dict(runtime_state or {})
+        ca_exists = bool(self.ca_cert_path and os.path.isfile(self.ca_cert_path))
+        custom_ca_count = rt.get("custom_ca_count")
+        if custom_ca_count is None:
+            custom_ca_count = len(select_custom_ca_certs(self.ca_cert_path, explicit=self.ca_cert_explicit)) if ca_exists else 0
+        out: dict[str, Any] = {
+            "ignore_certificate_errors": bool(self.ignore_certificate_errors),
+            "ignore_certificate_errors_source": self.ignore_certificate_errors_source,
+            "warning": self.warning_message(),
+            "ca_cert_path": self.ca_cert_path,
+            "ca_cert_source": self.ca_cert_source,
+            "ca_cert_exists": ca_exists,
+            "custom_ca_count": int(custom_ca_count),
+            "nss_db_imported": bool(rt.get("nss_db_imported", False)),
+            "spki_pin_count": int(rt.get("spki_pin_count", 0)),
+            "extra_args_count": len(self.extra_args),
+        }
+        return out
+
+
+def resolve_browser_tls_config(
+    *,
+    extra_args: Sequence[str] = (),
+    ca_cert_path: str | None = None,
+    ignore_certificate_errors: bool | None = None,
+    env: Mapping[str, str] | None = None,
+) -> BrowserTLSConfig:
+    """Resolve Chrome extra args, CA certificate bundle path, and explicit ignore-certificate-errors setting."""
+    environ = os.environ if env is None else env
+
+    merged_extra: list[str] = []
+    seen_extra: set[str] = set()
+    arg_ignore_flag = False
+    env_ignore_flag = False
+
+    for raw in extra_args:
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        if _is_ignore_cert_errors_flag(s):
+            arg_ignore_flag = True
+        if s not in seen_extra:
+            seen_extra.add(s)
+            merged_extra.append(s)
+
+    env_extra_raw = environ.get("SKYGRAVITY_CHROME_EXTRA_ARGS")
+    for s in parse_chrome_extra_args(env_extra_raw):
+        if _is_ignore_cert_errors_flag(s):
+            env_ignore_flag = True
+        if s not in seen_extra:
+            seen_extra.add(s)
+            merged_extra.append(s)
+
+    resolved_ca = (ca_cert_path or "").strip()
+    ca_source = "arg" if resolved_ca else ""
+    ca_explicit = bool(resolved_ca)
+    if not resolved_ca:
+        for key, is_exp in (
+            ("SKYGRAVITY_CA_CERT", True),
+            ("SSL_CERT_FILE", False),
+            ("REQUESTS_CA_BUNDLE", False),
+            ("NODE_EXTRA_CA_CERTS", False),
+        ):
+            val = str(environ.get(key) or "").strip()
+            if val:
+                resolved_ca = val
+                ca_source = key
+                ca_explicit = is_exp
+                break
+
+    ignore_flag = False
+    ignore_source = ""
+    if ignore_certificate_errors is True:
+        ignore_flag = True
+        ignore_source = "arg"
+    elif ignore_certificate_errors is None and _is_truthy_env(environ.get("SKYGRAVITY_IGNORE_CERTIFICATE_ERRORS")):
+        ignore_flag = True
+        ignore_source = "SKYGRAVITY_IGNORE_CERTIFICATE_ERRORS"
+    elif env_ignore_flag:
+        ignore_flag = True
+        ignore_source = "SKYGRAVITY_CHROME_EXTRA_ARGS"
+    elif arg_ignore_flag:
+        ignore_flag = True
+        ignore_source = "extra_args"
+
+    return BrowserTLSConfig(
+        extra_args=tuple(merged_extra),
+        ca_cert_path=resolved_ca,
+        ca_cert_source=ca_source,
+        ca_cert_explicit=ca_explicit,
+        ignore_certificate_errors=ignore_flag,
+        ignore_certificate_errors_source=ignore_source,
+    )
+
+
+def prepare_chrome_ca_trust(
+    tls_config: BrowserTLSConfig,
+    *,
+    profile_dir: str,
+    child_env: dict[str, str],
+    certutil_path: str | None = None,
+) -> dict[str, Any]:
+    """Configure Chromium trust for custom CA certificates via NSS DB (when certutil exists) and SPKI pins."""
+    if not tls_config.ca_cert_path:
+        return {"custom_ca_count": 0, "nss_db_imported": False, "spki_pins": ()}
+
+    custom_ders = select_custom_ca_certs(tls_config.ca_cert_path, explicit=tls_config.ca_cert_explicit)
+    if not custom_ders:
+        return {"custom_ca_count": 0, "nss_db_imported": False, "spki_pins": ()}
+
+    nss_imported = False
+    certutil_bin = certutil_path if certutil_path is not None else (
+        shutil.which("certutil") if sys.platform.startswith("linux") else None
+    )
+    if certutil_bin and sys.platform.startswith("linux"):
+        nssdb_dir = os.path.join(profile_dir, ".pki", "nssdb")
+        try:
+            os.makedirs(nssdb_dir, exist_ok=True)
+            init_res = subprocess.run(
+                [certutil_bin, "-N", "--empty-password", "-d", f"sql:{nssdb_dir}"],
+                capture_output=True,
+                timeout=5.0,
+                check=False,
+            )
+            if init_res.returncode == 0:
+                imported_any = False
+                for idx, der in enumerate(custom_ders[:32]):
+                    pem_body = base64.encodebytes(der).decode("ascii")
+                    pem_text = f"-----BEGIN CERTIFICATE-----\n{pem_body}-----END CERTIFICATE-----\n"
+                    cert_file = os.path.join(nssdb_dir, f"skygravity_ca_{idx}.pem")
+                    with open(cert_file, "w", encoding="ascii") as cf:
+                        cf.write(pem_text)
+                    add_res = subprocess.run(
+                        [
+                            certutil_bin,
+                            "-d",
+                            f"sql:{nssdb_dir}",
+                            "-A",
+                            "-t",
+                            "C,,",
+                            "-n",
+                            f"skygravity-ca-{idx}",
+                            "-i",
+                            cert_file,
+                        ],
+                        capture_output=True,
+                        timeout=5.0,
+                        check=False,
+                    )
+                    if add_res.returncode == 0:
+                        imported_any = True
+                if imported_any:
+                    child_env["HOME"] = profile_dir
+                    nss_imported = True
+        except Exception:
+            nss_imported = False
+
+    spki_pins: list[str] = []
+    if not tls_config.ignore_certificate_errors:
+        for der in custom_ders[:_MAX_SPKI_PINS]:
+            pin = compute_cert_spki_sha256_b64(der)
+            if pin and pin not in spki_pins:
+                spki_pins.append(pin)
+
+    return {
+        "custom_ca_count": len(custom_ders),
+        "nss_db_imported": nss_imported,
+        "spki_pins": tuple(spki_pins),
+        "spki_pin_count": len(spki_pins),
+    }
 
 
 def find_chromium_executable(
@@ -132,6 +490,8 @@ class CDPBrowserDriver:
         proxy_password: str | None = None,
         no_proxy: str | Sequence[str] | None = None,
         proxy_loopback: bool | None = None,
+        ca_cert_path: str | None = None,
+        ignore_certificate_errors: bool | None = None,
         env: Mapping[str, str] | None = None,
         cdp_bridge: CDPBrowserBridge | None = None,
     ) -> None:
@@ -143,7 +503,14 @@ class CDPBrowserDriver:
         self.initial_url = (initial_url or "about:blank").strip() or "about:blank"
         self._explicit_user_data_dir = (user_data_dir or "").strip() or None
         self._chrome_path = (chrome_path or "").strip() or None
-        self._extra_args = tuple(str(a) for a in extra_args if str(a).strip())
+        self._tls_config: BrowserTLSConfig = resolve_browser_tls_config(
+            extra_args=extra_args,
+            ca_cert_path=ca_cert_path,
+            ignore_certificate_errors=ignore_certificate_errors,
+            env=self._env,
+        )
+        self._extra_args = self._tls_config.extra_args
+        self._tls_runtime_state: dict[str, Any] = {}
         self.startup_timeout_s = max(1.0, float(startup_timeout_s))
         self.max_tabs = max(1, int(max_tabs))
         self.enable_page_events = bool(enable_page_events)
@@ -212,6 +579,10 @@ class CDPBrowserDriver:
     def proxy_config(self) -> ProxyConfig | None:
         return self._proxy_config
 
+    @property
+    def tls_config(self) -> BrowserTLSConfig:
+        return self._tls_config
+
     def proxy_info(self) -> dict[str, Any]:
         """Return redacted proxy status (never includes credentials)."""
         if self._proxy_config is None:
@@ -219,6 +590,10 @@ class CDPBrowserDriver:
         info = self._proxy_config.to_public_dict()
         info["forwarder_running"] = bool(self._proxy_forwarder is not None and self._proxy_forwarder.is_running)
         return info
+
+    def tls_info(self) -> dict[str, Any]:
+        """Return non-secret TLS/CA certificate trust status and any insecure-mode warnings."""
+        return self._tls_config.to_public_dict(self._tls_runtime_state)
 
     @property
     def is_running(self) -> bool:
@@ -239,6 +614,7 @@ class CDPBrowserDriver:
         *,
         proxy_server: str | None = None,
         proxy_bypass_list: str | None = None,
+        spki_pins: Sequence[str] = (),
     ) -> list[str]:
         """Build Chromium CLI flags optimized for Linux VMs and concurrent background tabs (no proxy secrets)."""
         args = [
@@ -265,6 +641,16 @@ class CDPBrowserDriver:
             args.append("--headless=new")
         if sys.platform.startswith("linux"):
             args.extend(["--no-sandbox", "--disable-setuid-sandbox"])
+        if self._tls_config.ignore_certificate_errors:
+            if not any(_is_ignore_cert_errors_flag(a) for a in self._extra_args):
+                args.append("--ignore-certificate-errors")
+        elif spki_pins:
+            has_spki_flag = any(
+                str(a).strip().lower().startswith("--ignore-certificate-errors-spki-list=")
+                for a in self._extra_args
+            )
+            if not has_spki_flag:
+                args.append(f"--ignore-certificate-errors-spki-list={','.join(spki_pins)}")
         args.extend(self._extra_args)
         args.append(self.initial_url)
         return args
@@ -350,12 +736,23 @@ class CDPBrowserDriver:
                     else:
                         proxy_server_arg = self._proxy_config.safe_url()
 
+                ca_state = prepare_chrome_ca_trust(
+                    self._tls_config,
+                    profile_dir=profile_dir,
+                    child_env=child_env,
+                )
+                self._tls_runtime_state = {
+                    "custom_ca_count": ca_state.get("custom_ca_count", 0),
+                    "nss_db_imported": ca_state.get("nss_db_imported", False),
+                    "spki_pin_count": ca_state.get("spki_pin_count", 0),
+                }
                 cmd = self.build_launch_args(
                     exe,
                     port,
                     profile_dir,
                     proxy_server=proxy_server_arg,
                     proxy_bypass_list=proxy_bypass_arg,
+                    spki_pins=ca_state.get("spki_pins", ()),
                 )
                 stderr_log_path = os.path.join(profile_dir, "skygravity_chrome_stderr.log")
                 stderr_file: Any = None
