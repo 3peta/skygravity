@@ -869,10 +869,17 @@ class SkyGravityMCPServer:
                 return out_nodes
 
             def _filter_delta(raw_delta: dict[str, Any], full_nodes: list[dict[str, Any]]) -> dict[str, Any]:
+                out_delta = dict(raw_delta)
+                # On initial observation, `nodes` already contains the snapshot, so duplicating
+                # all nodes in `delta.added` doubles payload size (especially for all_tabs=True).
+                if out_delta.get("transition") == "initial":
+                    raw_init_added = out_delta.pop("added", None)
+                    if isinstance(raw_init_added, list) and raw_init_added:
+                        out_delta["added_total"] = len(raw_init_added)
+
                 has_filter = interactive_only or bool(filter_text) or (max_nodes_cap is not None)
                 if not has_filter:
-                    return raw_delta
-                out_delta = dict(raw_delta)
+                    return out_delta
                 node_by_id = {str(n.get("id") or ""): n for n in full_nodes}
 
                 raw_added = out_delta.get("added")

@@ -1311,6 +1311,10 @@ class PhaseCReviewHardeningTests(unittest.IsolatedAsyncioTestCase):
         from skygravity.providers.decider import OfflineHeuristicDecider
 
         class _DenseMockDriver(MockOSDriver):
+            def __init__(self) -> None:
+                super().__init__()
+                self.extra_batch = False
+
             def read_ax_tree(self, exclude_apps=(), max_nodes=250):
                 nodes = []
                 for i in range(60):
@@ -1337,16 +1341,42 @@ class PhaseCReviewHardeningTests(unittest.IsolatedAsyncioTestCase):
                             enabled=True,
                         )
                     )
+                if self.extra_batch:
+                    for i in range(30):
+                        nodes.append(
+                            RawAXNode(
+                                window_id="win_dense",
+                                raw_role="AXButton",
+                                role="button",
+                                label=f"Extra Button {i}",
+                                automation_id=f"ebtn_{i}",
+                                bbox_px=BBoxPx(420, 10 + i * 8, 120, 24),
+                                enabled=True,
+                            )
+                        )
+                    for i in range(20):
+                        nodes.append(
+                            RawAXNode(
+                                window_id="win_dense",
+                                raw_role="AXStaticText",
+                                role="static",
+                                label=f"Extra Static {i}",
+                                automation_id=f"etxt_{i}",
+                                bbox_px=BBoxPx(560, 10 + i * 8, 120, 20),
+                                enabled=True,
+                            )
+                        )
                 return nodes
 
+        drv = _DenseMockDriver()
         orch = SkyGravityOrchestrator(
             config=SkyGravityConfig(default_mode=ActionMode.BACKGROUND),
-            driver=_DenseMockDriver(),
+            driver=drv,
             decider=OfflineHeuristicDecider(),
         )
         mcp = SkyGravityMCPServer(orch)
 
-        # 1. Initial observe with interactive_only=True and max_nodes=20 caps BOTH nodes AND delta.added!
+        # 1. Initial observe omits redundant delta.added (already in nodes) and keeps added_total
         res1 = await mcp._handle_tool_call(
             {
                 "name": "sky_observe",
@@ -1362,10 +1392,25 @@ class PhaseCReviewHardeningTests(unittest.IsolatedAsyncioTestCase):
         delta1 = p1["delta"]
         self.assertEqual(delta1["transition"], "initial")
         self.assertEqual(delta1["added_total"], 100)
-        self.assertEqual(len(delta1["added"]), 20)
-        self.assertTrue(all(n["role"] == "button" for n in delta1["added"]))
+        self.assertNotIn("added", delta1)
 
-        # 2. include_delta=False omits delta entirely
+        # 2. Subsequent elements_mutated observe filters and caps delta.added to interactive nodes
+        drv.extra_batch = True
+        res_mut = await mcp._handle_tool_call(
+            {
+                "name": "sky_observe",
+                "arguments": {"interactive_only": True, "max_nodes": 15},
+            }
+        )
+        self.assertFalse(res_mut["isError"])
+        p_mut = res_mut["structuredContent"]
+        delta_mut = p_mut["delta"]
+        self.assertEqual(delta_mut["transition"], "elements_mutated")
+        self.assertEqual(len(delta_mut["added"]), 15)
+        self.assertGreater(delta_mut["added_total"], 15)
+        self.assertTrue(all(n["role"] == "button" for n in delta_mut["added"]))
+
+        # 3. include_delta=False omits delta entirely
         res2 = await mcp._handle_tool_call(
             {
                 "name": "sky_observe",
