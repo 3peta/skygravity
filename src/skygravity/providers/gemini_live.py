@@ -227,11 +227,25 @@ DEFAULT_LIVE_TOOLS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="delegate",
-        description="Delegate a longer multi-step background workflow to the planner/worker.",
+        description="Delegate a multi-step or parallel background workflow to TaskSupervisor (Decider-routed across reflex_live, solo_worker, leader_workers, or external_agent).",
         parameters={
             "type": "object",
             "properties": {
-                "task": {"type": "string", "description": "Self-contained background task description."}
+                "task": {"type": "string", "description": "Self-contained background task description."},
+                "track": {
+                    "type": "string",
+                    "description": "Optional execution track override: auto, reflex_live, solo_worker, leader_workers, or external_agent.",
+                },
+                "urls": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional target URLs for parallel tabs.",
+                },
+                "subtasks": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional explicit subtasks for worker fan-out.",
+                },
             },
             "required": ["task"],
         },

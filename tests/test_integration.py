@@ -347,6 +347,7 @@ class SkyGravityIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     "sky_guide",
                     "sky_check",
                     "sky_triage",
+                    "sky_task",
                     "sky_stop",
                     "sky_status",
                 },

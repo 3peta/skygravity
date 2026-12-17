@@ -130,12 +130,55 @@ def create_live_client(
     )
 
 
+def create_leader(
+    config: SkyGravityConfig,
+    env: Mapping[str, str] | None = None,
+    *,
+    http_post: HttpPostFn | None = None,
+) -> ChatPlannerClient:
+    ep = config.resolve_role_endpoint("leader", env=env)
+    key_provider = lambda: config.resolve_role_endpoint("leader", env=env).api_key(env) or None
+    return ChatPlannerClient(
+        protocol=ep.protocol,
+        api_key=ep.api_key(env),
+        model=ep.model,
+        base_url=ep.base_url,
+        provider=ep.provider,
+        keyless_allowed=ep.keyless_allowed,
+        extra_headers=ep.extra_headers,
+        http_post=http_post,
+        api_key_provider=key_provider,
+    )
+
+
+def create_worker(
+    config: SkyGravityConfig,
+    env: Mapping[str, str] | None = None,
+    *,
+    http_post: HttpPostFn | None = None,
+) -> ChatPlannerClient:
+    ep = config.resolve_role_endpoint("worker", env=env)
+    key_provider = lambda: config.resolve_role_endpoint("worker", env=env).api_key(env) or None
+    return ChatPlannerClient(
+        protocol=ep.protocol,
+        api_key=ep.api_key(env),
+        model=ep.model,
+        base_url=ep.base_url,
+        provider=ep.provider,
+        keyless_allowed=ep.keyless_allowed,
+        extra_headers=ep.extra_headers,
+        http_post=http_post,
+        api_key_provider=key_provider,
+    )
+
+
 def create_planner(
     config: SkyGravityConfig,
     env: Mapping[str, str] | None = None,
     *,
     http_post: HttpPostFn | None = None,
 ) -> ChatPlannerClient:
+    """Create legacy `--goal` / fallback planner client (`planner` role)."""
     ep = config.resolve_role_endpoint("planner", env=env)
     key_provider = lambda: config.resolve_role_endpoint("planner", env=env).api_key(env) or None
     return ChatPlannerClient(

@@ -11,8 +11,10 @@ from .decider import (
 from .factory import (
     create_decider,
     create_grounder,
+    create_leader,
     create_live_client,
     create_planner,
+    create_worker,
 )
 from .gemini_live import (
     DEFAULT_GEMINI_BASE,
@@ -75,7 +77,9 @@ __all__ = [
     "build_setup_payload",
     "create_decider",
     "create_grounder",
+    "create_leader",
     "create_live_client",
     "create_planner",
+    "create_worker",
 ]
 
