@@ -364,6 +364,43 @@ class SceneGraphTests(unittest.TestCase):
         self.assertEqual(obs.dhash, 42)
         self.assertEqual(obs.app_name, "Terminal")
 
+    def test_visual_node_purge_does_not_false_confirm_click_verification(self) -> None:
+        sg = SceneGraph()
+        win_ax = RawAXNode(
+            "w_chrome",
+            "AXWindow",
+            "AXWindow",
+            BBoxPx(0, 0, 1728, 1080),
+            label="e-Campus - Google Chrome",
+            automation_id="win_chrome",
+        )
+        sg.ingest_ax([win_ax], (1728, 1080), app_name="google-chrome", window_title="e-Campus", now=1.0)
+        # Inject ephemeral visual-grounder node v_*
+        vis = SceneNode(
+            id="v_0112103a",
+            role="button",
+            label="翌日",
+            norm_box=(800, 760, 860, 795),
+            bbox_px=BBoxPx(1380, 820, 100, 38),
+            source="visual",
+            window_title="e-Campus",
+            app_name="google-chrome",
+        )
+        sg.nodes[vis.id] = vis
+        prev_nodes = dict(sg.nodes)
+        prev_focused = sg.focused_id
+
+        # Simulate missed click: AX tree is unchanged, visual node purged
+        sg.nodes.pop(vis.id, None)
+        sg.ingest_ax([win_ax], (1728, 1080), app_name="google-chrome", window_title="e-Campus", now=2.0)
+
+        verdict = sg.verify_effect_locally(
+            prev_nodes,
+            prev_focused,
+            Command(verb="click", target_id=vis.id, target_query="翌日"),
+        )
+        self.assertIsNone(verdict)
+
 
 class CaptureTests(unittest.TestCase):
     def test_dhash_hamming_and_fallback(self) -> None:

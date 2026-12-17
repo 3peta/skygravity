@@ -531,6 +531,25 @@ class SafetyGate:
         if command.verb == "focus":
             return SafetyVerdict("allow", "non_mutating_focus", 0.05, "focus_read_only")
 
+        # Non-destructive single navigation keys (no modifiers, never enter/delete/backspace)
+        if command.verb == "press" and len(command.keys) == 1:
+            single_key = _KEY_ALIASES.get(command.keys[0].strip().lower(), command.keys[0].strip().lower())
+            if single_key in {
+                "home",
+                "end",
+                "pageup",
+                "page_up",
+                "pagedown",
+                "page_down",
+                "up",
+                "down",
+                "left",
+                "right",
+                "esc",
+                "escape",
+            }:
+                return SafetyVerdict("allow", f"safe_navigation_key:{single_key}", 0.05, "nav_key_fast_path")
+
         # ------------------------------------------------------------------
         # Layer 4: gemini-decision-1 Decider + Fail-Closed Timeout
         # ------------------------------------------------------------------

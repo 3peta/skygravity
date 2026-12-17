@@ -185,6 +185,51 @@ class LinuxDriverRegressionTests(unittest.TestCase):
         self.assertEqual(bare_win["window_title"], "Notes - Chromium")
         self.assertEqual(bare_win["bbox"], BBoxPx(10, 20, 1000, 700))
 
+    def test_hyprland_fractional_scaling_grim_resize_and_omarchy_lua_cursor_move(self) -> None:
+        import json
+
+        monitors_json = json.dumps(
+            [{"id": 0, "name": "eDP-1", "width": 2304, "height": 1440, "scale": 1.333333, "focused": True}]
+        )
+        recorded: list[list[str]] = []
+
+        def fake_runner(args: list[str], timeout: float = 0.8, text: bool = True) -> subprocess.CompletedProcess[object]:
+            recorded.append(list(args))
+            if args[:3] == ["hyprctl", "-j", "monitors"]:
+                return subprocess.CompletedProcess(args, 0, stdout=monitors_json, stderr="")
+            if args[0] == "grim":
+                # Simulate physical 2304x1440 screenshot on scale=1.333 display
+                img = Image.new("RGB", (2304, 1440), (40, 80, 120))
+                buf = io.BytesIO()
+                img.save(buf, format="JPEG")
+                return subprocess.CompletedProcess(args, 0, stdout=buf.getvalue(), stderr=b"")
+            if args == ["hyprctl", "dispatch", "movecursor", "1438", "839"]:
+                # Omarchy Hyprland Lua rejects legacy movecursor with exit code 7
+                return subprocess.CompletedProcess(args, 7, stdout="", stderr="unknown dispatcher")
+            if args == ["hyprctl", "dispatch", "hl.dsp.cursor.move({1438, 839})"]:
+                return subprocess.CompletedProcess(args, 0, stdout="ok", stderr="")
+            if args[0] == "ydotool":
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+        drv = LinuxOmarchyDriver(
+            env={"HYPRLAND_INSTANCE_SIGNATURE": "omarchy-1", "WAYLAND_DISPLAY": "wayland-1"},
+            subprocess_runner=fake_runner,
+            which_fn=lambda name: f"/usr/bin/{name}" if name in {"grim", "ydotool", "hyprctl"} else None,
+        )
+        # Logical screen size is 1728x1080
+        self.assertEqual(drv.get_screen_size(), (1728, 1080))
+
+        # Full-screen grim capture (2304x1440 physical) is normalized to logical (1728, 1080)
+        frame = drv.capture_frame()
+        self.assertEqual((frame.width, frame.height), (1728, 1080))
+
+        # Click moves cursor via Omarchy Lua table syntax hl.dsp.cursor.move({1438, 839}) + ydotool click
+        ok, _ = drv.act_drive(Command(verb="click", x=1438, y=839))
+        self.assertTrue(ok)
+        self.assertIn(["hyprctl", "dispatch", "hl.dsp.cursor.move({1438, 839})"], recorded)
+        self.assertTrue(drv._hypr_lua_dispatch)
+
 
 class MacOSDriverRegressionTests(unittest.TestCase):
     def test_macos_keycodes_complete_and_modifier_flags_applied(self) -> None:

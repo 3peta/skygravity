@@ -793,8 +793,10 @@ class SceneGraph:
             return None
 
         if verb in {"click", "double"}:
-            had_modal = any(bool(n.dialog_context) for n in prev_nodes.values())
-            has_modal = any(bool(n.dialog_context) for n in self.nodes.values())
+            prev_ax_nodes = {nid: n for nid, n in prev_nodes.items() if n.source != "visual"}
+            cur_ax_nodes = {nid: n for nid, n in self.nodes.items() if n.source != "visual"}
+            had_modal = any(bool(n.dialog_context) for n in prev_ax_nodes.values())
+            has_modal = any(bool(n.dialog_context) for n in cur_ax_nodes.values())
             if had_modal and not has_modal:
                 return VerifyVerdict(
                     status="confirmed",
@@ -813,14 +815,16 @@ class SceneGraph:
             if tid is not None:
                 prev_n = prev_nodes.get(tid)
                 cur_n = self.nodes.get(tid)
-                if prev_n is not None and cur_n is None:
-                    return VerifyVerdict(
-                        status="confirmed",
-                        reason=f"Target {tid} dismissed/replaced after click",
-                        confidence=0.88,
-                        via="json_delta",
-                    )
-                if prev_n is not None and cur_n is not None:
+                # Ephemeral visual-grounder nodes (v_*) are never emitted by AX trees; their purge
+                # must NOT be mistaken for a real UI dismissal when AX state is unchanged.
+                if prev_n is not None and prev_n.source != "visual":
+                    if cur_n is None:
+                        return VerifyVerdict(
+                            status="confirmed",
+                            reason=f"Target {tid} dismissed/replaced after click",
+                            confidence=0.88,
+                            via="json_delta",
+                        )
                     if (
                         cur_n.value != prev_n.value
                         or cur_n.label != prev_n.label
@@ -833,7 +837,7 @@ class SceneGraph:
                             via="json_delta",
                         )
 
-            if set(prev_nodes.keys()) != set(self.nodes.keys()):
+            if set(prev_ax_nodes.keys()) != set(cur_ax_nodes.keys()):
                 return VerifyVerdict(
                     status="confirmed",
                     reason="Visible UI elements mutated after click",
@@ -850,15 +854,17 @@ class SceneGraph:
             return None
 
         if verb == "scroll":
-            if set(prev_nodes.keys()) != set(self.nodes.keys()):
+            prev_ax_nodes = {nid: n for nid, n in prev_nodes.items() if n.source != "visual"}
+            cur_ax_nodes = {nid: n for nid, n in self.nodes.items() if n.source != "visual"}
+            if set(prev_ax_nodes.keys()) != set(cur_ax_nodes.keys()):
                 return VerifyVerdict(
                     status="confirmed",
                     reason="Visible elements changed after scroll",
                     confidence=0.85,
                     via="json_delta",
                 )
-            for nid, cur_n in self.nodes.items():
-                prev_n = prev_nodes.get(nid)
+            for nid, cur_n in cur_ax_nodes.items():
+                prev_n = prev_ax_nodes.get(nid)
                 if prev_n is not None and prev_n.norm_box != cur_n.norm_box:
                     return VerifyVerdict(
                         status="confirmed",

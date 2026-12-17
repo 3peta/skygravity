@@ -267,6 +267,22 @@ class SafetyGateLayerTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(v_err.decision, "confirm")
 
+    async def test_safe_navigation_keys_fast_path_without_decider(self) -> None:
+        gate = SafetyGate(decider_timeout_s=0.05)
+        failing_decider = _SpyDecider(exc=TimeoutError("decider timeout"))
+
+        for key in ("home", "end", "pageup", "pagedown", "up", "down", "left", "right", "esc"):
+            v = await gate.evaluate(Command(verb="press", keys=(key,)), decider=failing_decider)
+            self.assertEqual(v.decision, "allow", f"Expected 0ms allow for {key!r}, got {v}")
+            self.assertEqual(v.matched_rule, "nav_key_fast_path")
+        self.assertEqual(len(failing_decider.calls), 0)
+
+        # Destructive or modified keys must NOT take the nav_key_fast_path
+        v_del = await gate.evaluate(Command(verb="press", keys=("delete",)), decider=failing_decider)
+        self.assertEqual(v_del.decision, "confirm")
+        v_mod = await gate.evaluate(Command(verb="press", keys=("ctrl", "home")), decider=failing_decider)
+        self.assertEqual(v_mod.decision, "confirm")
+
 
 class UtteranceSpeculativeBufferTests(unittest.TestCase):
     def test_abort_words_regex(self) -> None:

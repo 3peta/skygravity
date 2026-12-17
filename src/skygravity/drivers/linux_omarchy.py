@@ -502,6 +502,20 @@ class LinuxOmarchyDriver:
 
         if self.backend in {"hyprland", "wayland"}:
             img = self._capture_via_grim(region)
+            if img is not None:
+                if region is not None:
+                    target_w, target_h = max(1, int(region.w)), max(1, int(region.h))
+                    if img.width != target_w or img.height != target_h:
+                        img = img.resize((target_w, target_h), Image.Resampling.LANCZOS)
+                else:
+                    sw, sh = self.get_screen_size()
+                    target_w, target_h = max(1, int(sw)), max(1, int(sh))
+                    # Under fractional/HiDPI scaling (e.g. 2304x1440 @ scale 1.333 -> 1728x1080),
+                    # grim outputs physical pixels while Hyprland cursor/window coords are logical.
+                    if (img.width > target_w or img.height > target_h) and (
+                        img.width != target_w or img.height != target_h
+                    ):
+                        img = img.resize((target_w, target_h), Image.Resampling.LANCZOS)
 
         if img is None and self.backend == "x11":
             img = self._capture_x11(region)
@@ -568,27 +582,29 @@ class LinuxOmarchyDriver:
 
     def _hypr_dispatch(
         self,
-        lua_expr: str,
+        lua_expr: str | Sequence[str],
         legacy_args: Sequence[str],
         *,
         timeout: float = 0.8,
     ) -> subprocess.CompletedProcess[Any]:
         """Run a Hyprland dispatcher supporting both classic syntax and Omarchy Lua (`hl.dsp.*`)."""
         legacy_cmd = ["hyprctl", "dispatch", *legacy_args]
-        lua_cmd = ["hyprctl", "dispatch", lua_expr]
+        lua_exprs = (lua_expr,) if isinstance(lua_expr, str) else tuple(lua_expr)
         if self._hypr_lua_dispatch:
-            res = self._run_cmd(lua_cmd, timeout=timeout)
-            if res.returncode == 0:
-                return res
+            for expr in lua_exprs:
+                res = self._run_cmd(["hyprctl", "dispatch", expr], timeout=timeout)
+                if res.returncode == 0:
+                    return res
             return self._run_cmd(legacy_cmd, timeout=timeout)
 
         res = self._run_cmd(legacy_cmd, timeout=timeout)
         if res.returncode == 0:
             return res
-        res_lua = self._run_cmd(lua_cmd, timeout=timeout)
-        if res_lua.returncode == 0:
-            self._hypr_lua_dispatch = True
-            return res_lua
+        for expr in lua_exprs:
+            res_lua = self._run_cmd(["hyprctl", "dispatch", expr], timeout=timeout)
+            if res_lua.returncode == 0:
+                self._hypr_lua_dispatch = True
+                return res_lua
         return res
 
     def _focus_hypr_window(self, window_id: str = "", app_name: str = "") -> tuple[bool, str]:
@@ -912,16 +928,21 @@ class LinuxOmarchyDriver:
         return None
 
     def _move_cursor(self, x: int, y: int) -> None:
+        ix, iy = int(x), int(y)
         if self.backend == "hyprland":
             self._hypr_dispatch(
-                f"hl.dsp.cursor.move({int(x)}, {int(y)})",
-                ["movecursor", str(x), str(y)],
+                (
+                    f"hl.dsp.cursor.move({{{ix}, {iy}}})",
+                    f"hl.dsp.cursor.move({{ x = {ix}, y = {iy} }})",
+                    f"hl.dsp.cursor.move({ix}, {iy})",
+                ),
+                ["movecursor", str(ix), str(iy)],
                 timeout=0.5,
             )
         elif self.backend == "wayland" and self._which("ydotool"):
-            self._run_cmd(["ydotool", "mousemove", "--absolute", "-x", str(x), "-y", str(y)], timeout=0.5)
+            self._run_cmd(["ydotool", "mousemove", "--absolute", "-x", str(ix), "-y", str(iy)], timeout=0.5)
         elif self.backend == "x11" and self._which("xdotool"):
-            self._run_cmd(["xdotool", "mousemove", str(x), str(y)], timeout=0.5)
+            self._run_cmd(["xdotool", "mousemove", str(ix), str(iy)], timeout=0.5)
 
     def _click(self, double: bool = False) -> tuple[bool, str]:
         self._mouse_down = True
