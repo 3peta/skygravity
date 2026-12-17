@@ -27,6 +27,12 @@ from skygravity.core.contracts import (
 )
 from ._utils import compute_dhash, encode_jpeg
 from .cdp_bridge import CDPBrowserBridge, CDPNodeHandle
+from .proxy import (
+    LocalAuthProxyForwarder,
+    ProxyConfig,
+    resolve_proxy_config,
+    strip_proxy_env,
+)
 
 _CHROME_BINARY_CANDIDATES: tuple[str, ...] = (
     "google-chrome",
@@ -121,6 +127,11 @@ class CDPBrowserDriver:
         enable_page_events: bool = True,
         auto_handle_dialogs: bool = True,
         trusted_click: bool = True,
+        proxy_url: str | None = None,
+        proxy_username: str | None = None,
+        proxy_password: str | None = None,
+        no_proxy: str | Sequence[str] | None = None,
+        proxy_loopback: bool | None = None,
         env: Mapping[str, str] | None = None,
         cdp_bridge: CDPBrowserBridge | None = None,
     ) -> None:
@@ -138,6 +149,15 @@ class CDPBrowserDriver:
         self.enable_page_events = bool(enable_page_events)
         self.auto_handle_dialogs = bool(auto_handle_dialogs)
         self.trusted_click = bool(trusted_click)
+        self._proxy_config: ProxyConfig | None = resolve_proxy_config(
+            proxy_url=proxy_url,
+            proxy_username=proxy_username,
+            proxy_password=proxy_password,
+            no_proxy=no_proxy,
+            proxy_loopback=proxy_loopback,
+            env=self._env,
+        )
+        self._proxy_forwarder: LocalAuthProxyForwarder | None = None
 
         self._lock = threading.RLock()
         self._proc: subprocess.Popen[bytes] | None = None
@@ -188,6 +208,18 @@ class CDPBrowserDriver:
         return self._cdp.endpoint_url
 
     @property
+    def proxy_config(self) -> ProxyConfig | None:
+        return self._proxy_config
+
+    def proxy_info(self) -> dict[str, Any]:
+        """Return redacted proxy status (never includes credentials)."""
+        if self._proxy_config is None:
+            return {"configured": False}
+        info = self._proxy_config.to_public_dict()
+        info["forwarder_running"] = bool(self._proxy_forwarder is not None and self._proxy_forwarder.is_running)
+        return info
+
+    @property
     def is_running(self) -> bool:
         if self._proc is not None and self._proc.poll() is None:
             return True
@@ -196,8 +228,16 @@ class CDPBrowserDriver:
             return ok
         return False
 
-    def build_launch_args(self, executable: str, port: int, profile_dir: str) -> list[str]:
-        """Build Chromium CLI flags optimized for Linux VMs and concurrent background tabs."""
+    def build_launch_args(
+        self,
+        executable: str,
+        port: int,
+        profile_dir: str,
+        *,
+        proxy_server: str | None = None,
+        proxy_bypass_list: str | None = None,
+    ) -> list[str]:
+        """Build Chromium CLI flags optimized for Linux VMs and concurrent background tabs (no proxy secrets)."""
         args = [
             executable,
             f"--remote-debugging-port={int(port)}",
@@ -214,6 +254,10 @@ class CDPBrowserDriver:
             "--disable-features=CalculateNativeWinOcclusion,TranslateUI",
             "--mute-audio",
         ]
+        if proxy_server:
+            args.append(f"--proxy-server={proxy_server}")
+            if proxy_bypass_list:
+                args.append(f"--proxy-bypass-list={proxy_bypass_list}")
         if self.headless:
             args.append("--headless=new")
         if sys.platform.startswith("linux"):
@@ -221,6 +265,15 @@ class CDPBrowserDriver:
         args.extend(self._extra_args)
         args.append(self.initial_url)
         return args
+
+    def _stop_proxy_forwarder(self) -> None:
+        fwd = self._proxy_forwarder
+        self._proxy_forwarder = None
+        if fwd is not None:
+            try:
+                fwd.stop()
+            except Exception:
+                pass
 
     def start(self) -> tuple[bool, str]:
         """Ensure a CDP-enabled Chromium browser is reachable (launching headless Chrome if needed)."""
@@ -255,11 +308,31 @@ class CDPBrowserDriver:
                 self._temp_profile_dir = tempfile.TemporaryDirectory(prefix="skygravity_chrome_")
                 profile_dir = self._temp_profile_dir.name
 
-            cmd = self.build_launch_args(exe, port, profile_dir)
+            proxy_server_arg: str | None = None
+            proxy_bypass_arg: str | None = None
+            child_env = strip_proxy_env(self._env)
+            if self._proxy_config is not None:
+                proxy_bypass_arg = self._proxy_config.chrome_bypass_list()
+                if self._proxy_config.needs_local_forwarder:
+                    self._stop_proxy_forwarder()
+                    fwd = LocalAuthProxyForwarder(self._proxy_config)
+                    proxy_server_arg = fwd.start()
+                    self._proxy_forwarder = fwd
+                else:
+                    proxy_server_arg = self._proxy_config.safe_url()
+
+            cmd = self.build_launch_args(
+                exe,
+                port,
+                profile_dir,
+                proxy_server=proxy_server_arg,
+                proxy_bypass_list=proxy_bypass_arg,
+            )
             stderr_log_path = os.path.join(profile_dir, "skygravity_chrome_stderr.log")
             stderr_file: Any = None
             try:
                 if self._closing:
+                    self._stop_proxy_forwarder()
                     self._cleanup_temp_profile()
                     return (False, "Chromium launch aborted: driver is closing")
                 stderr_file = open(stderr_log_path, "wb")
@@ -267,7 +340,7 @@ class CDPBrowserDriver:
                     "stdin": subprocess.DEVNULL,
                     "stdout": subprocess.DEVNULL,
                     "stderr": stderr_file,
-                    "env": self._env,
+                    "env": child_env,
                     "start_new_session": (sys.platform != "win32"),
                 }
                 if sys.platform == "win32":
@@ -279,6 +352,7 @@ class CDPBrowserDriver:
                         stderr_file.close()
                     except Exception:
                         pass
+                self._stop_proxy_forwarder()
                 self._cleanup_temp_profile()
                 return (False, f"Failed to launch Chromium ({exe}): {exc}")
             finally:
@@ -430,6 +504,7 @@ class CDPBrowserDriver:
                         proc.stderr.close()
                     except Exception:
                         pass
+            self._stop_proxy_forwarder()
             self._cleanup_temp_profile()
 
     def __enter__(self) -> CDPBrowserDriver:

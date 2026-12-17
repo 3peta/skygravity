@@ -76,11 +76,14 @@ def _default_http_post(
     headers: dict[str, str],
     timeout_s: float,
 ) -> dict[str, Any]:
+    from ..drivers.proxy import build_urllib_opener
+
     data = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     req_headers = {"Content-Type": "application/json", **headers}
     req = urllib.request.Request(url, data=data, headers=req_headers, method="POST")
+    opener = build_urllib_opener(url)
     try:
-        with urllib.request.urlopen(req, timeout=max(0.1, float(timeout_s))) as resp:
+        with opener.open(req, timeout=max(0.1, float(timeout_s))) as resp:
             raw = resp.read().decode("utf-8")
             parsed = json.loads(raw) if raw else {}
             return parsed if isinstance(parsed, dict) else {}

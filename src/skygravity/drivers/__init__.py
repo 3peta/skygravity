@@ -12,6 +12,7 @@ from .linux_omarchy import LinuxOmarchyDriver
 from .macos import MacOSDriver
 from .mock import DoubleEscDetector, MockOSDriver, PhysicalTakeoverDetector
 from .overlay import OverlayAnnotation, OverlayHUD, detect_overlay_backend
+from .proxy import LocalAuthProxyForwarder, ProxyConfig, resolve_proxy_config
 from .windows import WindowsDriver
 
 
@@ -47,13 +48,16 @@ __all__ = [
     "CDPNodeHandle",
     "DoubleEscDetector",
     "LinuxOmarchyDriver",
+    "LocalAuthProxyForwarder",
     "MacOSDriver",
     "MockOSDriver",
     "OverlayAnnotation",
     "OverlayHUD",
+    "ProxyConfig",
     "detect_overlay_backend",
     "find_chromium_executable",
     "PhysicalTakeoverDetector",
     "WindowsDriver",
     "create_os_driver",
+    "resolve_proxy_config",
 ]

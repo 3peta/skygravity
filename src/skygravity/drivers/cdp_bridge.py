@@ -317,15 +317,18 @@ def _is_loopback_url(url: str) -> bool:
     return host in _LOOPBACK_HOSTS
 
 
+_LOOPBACK_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def _default_http_get_json(url: str, timeout: float = 0.25) -> Any:
     req = urllib.request.Request(url, method="GET")
-    with urllib.request.urlopen(req, timeout=max(0.05, float(timeout))) as resp:
+    with _LOOPBACK_NO_PROXY_OPENER.open(req, timeout=max(0.05, float(timeout))) as resp:
         return json.loads(resp.read().decode("utf-8", errors="replace"))
 
 
 def _default_http_request(url: str, method: str = "GET", timeout: float = 0.5) -> tuple[int, str]:
     req = urllib.request.Request(url, method=method)
-    with urllib.request.urlopen(req, timeout=max(0.05, float(timeout))) as resp:
+    with _LOOPBACK_NO_PROXY_OPENER.open(req, timeout=max(0.05, float(timeout))) as resp:
         body = resp.read().decode("utf-8", errors="replace")
         return (int(getattr(resp, "status", 200)), body)
 

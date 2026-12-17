@@ -1006,7 +1006,14 @@ class SkyGravityOrchestrator:
                 tabs_summary = [self._tab_wire_entry(t) for t in cdp.list_tabs(force=False)]
             except Exception:
                 tabs_summary = []
-        return {
+        proxy_summary: dict[str, Any] | None = None
+        proxy_info_fn = getattr(self.driver, "proxy_info", None)
+        if callable(proxy_info_fn):
+            try:
+                proxy_summary = dict(proxy_info_fn())
+            except Exception:
+                proxy_summary = None
+        res_summary: dict[str, Any] = {
             "ok": True,
             "state": self.state,
             "mode": self.mode,
@@ -1025,6 +1032,9 @@ class SkyGravityOrchestrator:
             "diagnostics": self.provider_diagnostics(),
             "config": self.config.to_public_dict(),
         }
+        if proxy_summary is not None:
+            res_summary["proxy"] = proxy_summary
+        return res_summary
 
     # --- Perception & diffs ---
 

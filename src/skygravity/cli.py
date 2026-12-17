@@ -269,6 +269,30 @@ def run_doctor(platform: str = "auto") -> dict[str, Any]:
                 ),
             }
         )
+        from skygravity.drivers.proxy import resolve_proxy_config
+
+        try:
+            proxy_cfg = resolve_proxy_config(env=os.environ)
+        except ValueError as exc:
+            checks.append(
+                {
+                    "name": "proxy",
+                    "ok": False,
+                    "detail": f"invalid proxy configuration: {exc}",
+                    "fix": "Fix SKYGRAVITY_PROXY_URL / HTTPS_PROXY / HTTP_PROXY syntax.",
+                }
+            )
+        else:
+            if proxy_cfg is not None:
+                auth_tag = "auth=local_forwarder" if proxy_cfg.needs_local_forwarder else "auth=none"
+                checks.append(
+                    {
+                        "name": "proxy",
+                        "ok": True,
+                        "detail": f"{proxy_cfg.safe_url()} ({auth_tag}, credentials redacted from Chrome CLI/env)",
+                        "fix": "",
+                    }
+                )
     elif selected == "mock":
         checks.append(
             {
