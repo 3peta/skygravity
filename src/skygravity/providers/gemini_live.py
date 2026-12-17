@@ -337,6 +337,95 @@ class WsProtoAsyncTransport:
         self._text_chunks: list[str] = []
         self._bytes_chunks: list[bytes] = []
 
+    async def _open_proxied_streams(
+        self,
+        host: str,
+        port: int,
+        *,
+        use_tls: bool,
+        ctx: ssl.SSLContext | None,
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        from ..drivers.proxy import (
+            host_matches_no_proxy,
+            is_loopback_host,
+            open_proxied_socket,
+            resolve_proxy_config,
+        )
+
+        proxy_cfg = resolve_proxy_config()
+        use_proxy = (
+            proxy_cfg is not None
+            and not (not proxy_cfg.proxy_loopback and is_loopback_host(host))
+            and not host_matches_no_proxy(host, proxy_cfg.no_proxy)
+        )
+        if not use_proxy or proxy_cfg is None:
+            return await asyncio.open_connection(host, port, ssl=ctx)
+
+        if proxy_cfg.scheme in {"socks5", "socks5h"}:
+            sock = await asyncio.to_thread(
+                open_proxied_socket,
+                host,
+                port,
+                proxy=proxy_cfg,
+                timeout_s=self._connect_timeout_s,
+            )
+            try:
+                if use_tls:
+                    return await asyncio.open_connection(sock=sock, ssl=ctx, server_hostname=host)
+                return await asyncio.open_connection(sock=sock)
+            except Exception:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                raise
+
+        # HTTP or HTTPS proxy: perform CONNECT handshake over asyncio streams, then upgrade to TLS if wss://
+        proxy_ssl = ssl.create_default_context() if proxy_cfg.scheme == "https" else None
+        reader, writer = await asyncio.open_connection(
+            proxy_cfg.host,
+            proxy_cfg.port,
+            ssl=proxy_ssl,
+            server_hostname=(proxy_cfg.host if proxy_ssl is not None else None),
+        )
+        try:
+            host_fmt = f"[{host}]" if ":" in host and not host.startswith("[") else host
+            authority = f"{host_fmt}:{int(port)}"
+            req_lines = [f"CONNECT {authority} HTTP/1.1", f"Host: {authority}"]
+            if proxy_cfg.has_auth:
+                req_lines.append(f"Proxy-Authorization: {proxy_cfg.basic_auth_header()}")
+            req_lines.append("Proxy-Connection: keep-alive")
+            writer.write(("\r\n".join(req_lines) + "\r\n\r\n").encode("latin-1"))
+            await writer.drain()
+
+            resp_head = await reader.readuntil(b"\r\n\r\n")
+            status_line = resp_head.split(b"\r\n", 1)[0].decode("latin-1", errors="replace")
+            parts = status_line.split(" ", 2)
+            code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 502
+            if code == 407:
+                raise PermissionError(f"Proxy authentication required: {status_line}")
+            if not (200 <= code < 300):
+                raise ConnectionError(f"Proxy CONNECT rejected with HTTP {code}: {status_line}")
+
+            if use_tls:
+                assert ctx is not None
+                loop = asyncio.get_running_loop()
+                new_transport = await loop.start_tls(
+                    writer.transport,
+                    writer._protocol,  # type: ignore[attr-defined]
+                    ctx,
+                    server_hostname=host,
+                )
+                writer._transport = new_transport  # type: ignore[attr-defined]
+            return (reader, writer)
+        except Exception:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+            raise
+
     async def connect(self) -> None:
         parsed = urllib.parse.urlparse(self._url)
         use_tls = parsed.scheme in {"wss", "https"}
@@ -354,7 +443,7 @@ class WsProtoAsyncTransport:
             ctx = ssl.create_default_context()
 
         self._reader, self._writer = await asyncio.wait_for(
-            asyncio.open_connection(host, port, ssl=ctx),
+            self._open_proxied_streams(host, port, use_tls=use_tls, ctx=ctx),
             timeout=self._connect_timeout_s,
         )
         self._ws = wsproto.WSConnection(wsproto.ConnectionType.CLIENT)

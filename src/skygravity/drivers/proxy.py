@@ -10,6 +10,7 @@ HTTP requests without exposing credentials to Chromium or external interfaces.
 
 from __future__ import annotations
 
+import atexit
 import base64
 import ipaddress
 import os
@@ -137,8 +138,8 @@ class ProxyConfig:
 
     @property
     def needs_local_forwarder(self) -> bool:
-        """True when Chromium cannot use this proxy directly (credentials or TLS/auth proxy)."""
-        return self.has_auth or self.scheme == "https"
+        """True when Chromium cannot use this proxy directly (credentials, HTTPS proxy, or socks5h remote DNS)."""
+        return self.has_auth or self.scheme in {"https", "socks5h"}
 
     def safe_url(self) -> str:
         host_fmt = f"[{self.host}]" if ":" in self.host and not self.host.startswith("[") else self.host
@@ -314,9 +315,12 @@ def build_urllib_opener(
         return urllib.request.build_opener()
     if host_matches_no_proxy(host, proxy_cfg.no_proxy):
         return urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    if proxy_cfg.scheme in {"http", "https"}:
+    if proxy_cfg.scheme == "http":
         p_url = proxy_cfg.urllib_url()
         return urllib.request.build_opener(urllib.request.ProxyHandler({"http": p_url, "https": p_url}))
+    if proxy_cfg.scheme in {"https", "socks5", "socks5h"}:
+        fwd = get_shared_proxy_forwarder(proxy_cfg)
+        return urllib.request.build_opener(urllib.request.ProxyHandler({"http": fwd.local_url, "https": fwd.local_url}))
     return urllib.request.build_opener()
 
 
@@ -369,7 +373,118 @@ def _relay_bidirectional(client: socket.socket, upstream: socket.socket) -> None
     t = threading.Thread(target=_relay_one_way, args=(client, upstream), daemon=True)
     t.start()
     _relay_one_way(upstream, client)
-    t.join(timeout=2.0)
+    t.join(timeout=0.5)
+
+
+def _forward_chunked_request_body(
+    client_sock: socket.socket,
+    upstream: socket.socket,
+    trailing: bytes,
+) -> None:
+    """Forward an HTTP/1.1 Transfer-Encoding: chunked request body without waiting for client EOF."""
+    buf = bytearray(trailing)
+
+    def _fill_until(marker: bytes) -> int:
+        while True:
+            idx = buf.find(marker)
+            if idx != -1:
+                return idx
+            chunk = client_sock.recv(16384)
+            if not chunk:
+                raise EOFError("Unexpected EOF inside chunked request body")
+            buf.extend(chunk)
+
+    while True:
+        crlf_idx = _fill_until(b"\r\n")
+        size_line = bytes(buf[:crlf_idx])
+        size_token = size_line.split(b";", 1)[0].strip()
+        chunk_size = int(size_token, 16)
+        upstream.sendall(bytes(buf[: crlf_idx + 2]))
+        del buf[: crlf_idx + 2]
+
+        if chunk_size == 0:
+            # Forward optional trailer headers terminated by CRLF
+            while True:
+                if len(buf) >= 2 and buf[:2] == b"\r\n":
+                    upstream.sendall(b"\r\n")
+                    del buf[:2]
+                    return
+                end_idx = buf.find(b"\r\n\r\n")
+                if end_idx != -1:
+                    upstream.sendall(bytes(buf[: end_idx + 4]))
+                    del buf[: end_idx + 4]
+                    return
+                more = client_sock.recv(4096)
+                if not more:
+                    if buf:
+                        upstream.sendall(bytes(buf))
+                    return
+                buf.extend(more)
+
+        need = chunk_size + 2  # payload + trailing CRLF
+        if buf:
+            take = min(len(buf), need)
+            upstream.sendall(bytes(buf[:take]))
+            del buf[:take]
+            need -= take
+        while need > 0:
+            part = client_sock.recv(min(16384, need))
+            if not part:
+                raise EOFError("Unexpected EOF while reading chunked payload")
+            upstream.sendall(part)
+            need -= len(part)
+
+
+def _forward_http_exchange(
+    client_sock: socket.socket,
+    upstream: socket.socket,
+    head_blob: bytes,
+    raw_headers: Sequence[str],
+    trailing: bytes,
+) -> None:
+    """Send a plain HTTP request (+ exact Content-Length/chunked body) and stream the response immediately.
+
+    Avoids the 2-second keep-alive EOF stall caused by spawning a client->upstream relay thread
+    when browsers keep the client connection open after sending a body-less GET request.
+    """
+    content_length: int | None = None
+    is_chunked = False
+    for h_line in raw_headers:
+        if not h_line or ":" not in h_line:
+            continue
+        h_name, h_val = h_line.split(":", 1)
+        h_low = h_name.strip().lower()
+        val_clean = h_val.strip()
+        if h_low == "transfer-encoding" and "chunked" in val_clean.lower():
+            is_chunked = True
+        elif h_low == "content-length":
+            try:
+                parsed_len = int(val_clean)
+                if parsed_len >= 0:
+                    content_length = parsed_len
+            except ValueError:
+                pass
+
+    upstream.sendall(head_blob)
+    if is_chunked:
+        _forward_chunked_request_body(client_sock, upstream, trailing)
+    elif content_length is not None and content_length > 0:
+        sent = 0
+        if trailing:
+            take = min(len(trailing), content_length)
+            upstream.sendall(trailing[:take])
+            sent += take
+        remaining = content_length - sent
+        while remaining > 0:
+            chunk = client_sock.recv(min(16384, remaining))
+            if not chunk:
+                break
+            upstream.sendall(chunk)
+            remaining -= len(chunk)
+
+    upstream.settimeout(None)
+    client_sock.settimeout(None)
+    _relay_one_way(upstream, client_sock)
 
 
 def _parse_host_port(authority: str, default_port: int) -> tuple[str, int]:
@@ -389,7 +504,7 @@ def _parse_host_port(authority: str, default_port: int) -> tuple[str, int]:
 
 
 def _open_socks5_tunnel(proxy: ProxyConfig, target_host: str, target_port: int, timeout_s: float = 15.0) -> socket.socket:
-    """Establish a SOCKS5 tunnel (with RFC 1929 username/password auth when configured)."""
+    """Establish a SOCKS5/SOCKS5h tunnel (local DNS for socks5, remote DNS ATYP 0x03 for socks5h)."""
     sock = socket.create_connection((proxy.host, proxy.port), timeout=timeout_s)
     try:
         if proxy.has_auth:
@@ -411,19 +526,34 @@ def _open_socks5_tunnel(proxy: ProxyConfig, target_host: str, target_port: int, 
         elif method != 0x00:
             raise OSError(f"Unsupported SOCKS5 auth method selected: {method}")
 
-        # Build CONNECT request
-        addr_payload: bytes
+        # Build CONNECT address payload:
+        # - IP literal -> ATYP 0x01 (IPv4) / 0x04 (IPv6)
+        # - socks5 -> resolve locally via DNS to IPv4/IPv6 (falling back to domain only if local DNS fails)
+        # - socks5h -> always send domain via ATYP 0x03 for remote proxy DNS resolution
+        addr_payload: bytes | None = None
         try:
             ip_obj = ipaddress.ip_address(target_host)
-            if isinstance(ip_obj, ipaddress.IPv4Address):
-                addr_payload = b"\x01" + ip_obj.packed
-            else:
-                addr_payload = b"\x04" + ip_obj.packed
+            addr_payload = (b"\x01" if isinstance(ip_obj, ipaddress.IPv4Address) else b"\x04") + ip_obj.packed
         except ValueError:
-            h_bytes = target_host.encode("idna")
-            if len(h_bytes) > 255:
-                raise ValueError("Target hostname too long for SOCKS5")
-            addr_payload = b"\x03" + bytes([len(h_bytes)]) + h_bytes
+            if proxy.scheme == "socks5":
+                try:
+                    infos = socket.getaddrinfo(target_host, target_port, type=socket.SOCK_STREAM)
+                    ipv6_fallback: bytes | None = None
+                    for family, _st, _proto, _canon, sockaddr in infos:
+                        if family == socket.AF_INET:
+                            addr_payload = b"\x01" + ipaddress.IPv4Address(sockaddr[0]).packed
+                            break
+                        if family == socket.AF_INET6 and ipv6_fallback is None:
+                            ipv6_fallback = b"\x04" + ipaddress.IPv6Address(sockaddr[0]).packed
+                    if addr_payload is None and ipv6_fallback is not None:
+                        addr_payload = ipv6_fallback
+                except OSError:
+                    addr_payload = None
+            if addr_payload is None:
+                h_bytes = target_host.encode("idna")
+                if len(h_bytes) > 255:
+                    raise ValueError("Target hostname too long for SOCKS5")
+                addr_payload = b"\x03" + bytes([len(h_bytes)]) + h_bytes
 
         sock.sendall(b"\x05\x01\x00" + addr_payload + struct.pack("!H", int(target_port)))
         rep_head = _recv_exact(sock, 4)
@@ -437,6 +567,49 @@ def _open_socks5_tunnel(proxy: ProxyConfig, target_host: str, target_port: int, 
             _recv_exact(sock, alen + 2)
         elif atyp == 4:
             _recv_exact(sock, 16 + 2)
+        return sock
+    except Exception:
+        try:
+            sock.close()
+        except OSError:
+            pass
+        raise
+
+
+def open_proxied_socket(
+    target_host: str,
+    target_port: int,
+    *,
+    proxy: ProxyConfig,
+    timeout_s: float = 15.0,
+) -> socket.socket:
+    """Open a TCP tunnel socket to (target_host, target_port) through an HTTP/HTTPS/SOCKS5/SOCKS5h proxy."""
+    if proxy.scheme in {"socks5", "socks5h"}:
+        return _open_socks5_tunnel(proxy, target_host, target_port, timeout_s=timeout_s)
+
+    raw_sock = socket.create_connection((proxy.host, proxy.port), timeout=timeout_s)
+    sock: socket.socket = raw_sock
+    try:
+        if proxy.scheme == "https":
+            ctx = ssl.create_default_context()
+            sock = ctx.wrap_socket(raw_sock, server_hostname=proxy.host)
+        host_fmt = f"[{target_host}]" if ":" in target_host and not target_host.startswith("[") else target_host
+        authority = f"{host_fmt}:{int(target_port)}"
+        lines = [f"CONNECT {authority} HTTP/1.1", f"Host: {authority}"]
+        if proxy.has_auth:
+            lines.append(f"Proxy-Authorization: {proxy.basic_auth_header()}")
+        lines.append("Proxy-Connection: keep-alive")
+        sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1"))
+        resp_head, _ = _recv_http_head(sock)
+        if not resp_head:
+            raise OSError("Empty response from upstream proxy CONNECT")
+        status_line = resp_head.split(b"\r\n", 1)[0].decode("latin-1", errors="replace")
+        parts = status_line.split(" ", 2)
+        code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 502
+        if code == 407:
+            raise PermissionError(f"Proxy authentication required: {status_line}")
+        if not (200 <= code < 300):
+            raise OSError(f"Upstream proxy CONNECT rejected with HTTP {code}: {status_line}")
         return sock
     except Exception:
         try:
@@ -678,8 +851,8 @@ class LocalAuthProxyForwarder:
                     host_hdr = f"{target_host}:{target_port}" if target_port not in {80, 443} else target_host
                     out_lines.append(f"Host: {host_hdr}")
                 out_lines.append("Connection: close")
-                upstream.sendall(("\r\n".join(out_lines) + "\r\n\r\n").encode("latin-1") + trailing)
-                _relay_bidirectional(client_sock, upstream)
+                head_blob = ("\r\n".join(out_lines) + "\r\n\r\n").encode("latin-1")
+                _forward_http_exchange(client_sock, upstream, head_blob, raw_headers, trailing)
                 return
 
             # Forward plain HTTP request to upstream HTTP/HTTPS proxy with injected Proxy-Authorization
@@ -698,8 +871,8 @@ class LocalAuthProxyForwarder:
                 out_lines.append(f"Proxy-Authorization: {self.proxy.basic_auth_header()}")
             out_lines.append("Proxy-Connection: close")
             out_lines.append("Connection: close")
-            upstream.sendall(("\r\n".join(out_lines) + "\r\n\r\n").encode("latin-1") + trailing)
-            _relay_bidirectional(client_sock, upstream)
+            head_blob = ("\r\n".join(out_lines) + "\r\n\r\n").encode("latin-1")
+            _forward_http_exchange(client_sock, upstream, head_blob, raw_headers, trailing)
         except PermissionError as exc:
             self._send_error(client_sock, "407 Proxy Authentication Required", str(exc))
         except Exception as exc:
@@ -718,12 +891,46 @@ class LocalAuthProxyForwarder:
                 pass
 
 
+_SHARED_FORWARDERS: dict[ProxyConfig, LocalAuthProxyForwarder] = {}
+_SHARED_FORWARDER_LOCK = threading.Lock()
+
+
+def get_shared_proxy_forwarder(proxy: ProxyConfig) -> LocalAuthProxyForwarder:
+    """Return a lazily-started process-shared loopback forwarder for urllib/provider SOCKS5/HTTPS calls."""
+    with _SHARED_FORWARDER_LOCK:
+        existing = _SHARED_FORWARDERS.get(proxy)
+        if existing is not None and existing.is_running:
+            return existing
+        fwd = LocalAuthProxyForwarder(proxy)
+        fwd.start()
+        _SHARED_FORWARDERS[proxy] = fwd
+        return fwd
+
+
+def stop_shared_proxy_forwarders() -> None:
+    """Stop and clear all process-shared loopback proxy forwarders."""
+    with _SHARED_FORWARDER_LOCK:
+        items = list(_SHARED_FORWARDERS.values())
+        _SHARED_FORWARDERS.clear()
+    for fwd in items:
+        try:
+            fwd.stop()
+        except Exception:
+            pass
+
+
+atexit.register(stop_shared_proxy_forwarders)
+
+
 __all__ = [
     "LocalAuthProxyForwarder",
     "ProxyConfig",
     "build_urllib_opener",
+    "get_shared_proxy_forwarder",
     "host_matches_no_proxy",
     "is_loopback_host",
+    "open_proxied_socket",
     "resolve_proxy_config",
+    "stop_shared_proxy_forwarders",
     "strip_proxy_env",
 ]

@@ -178,6 +178,7 @@ class _StrictAuthSOCKS5Proxy:
         self.port = int(self._srv.getsockname()[1])
         self._stop = threading.Event()
         self.authed_connections = 0
+        self.seen_requests: list[tuple[int, str, int]] = []
         self._thread = threading.Thread(target=self._serve, daemon=True)
         self._thread.start()
 
@@ -215,19 +216,29 @@ class _StrictAuthSOCKS5Proxy:
             cli.settimeout(5.0)
             ver, nmethods = self._recv_exact(cli, 2)
             methods = self._recv_exact(cli, nmethods)
-            if ver != 5 or 2 not in methods:
+            require_auth = bool(self.expected_user or self.expected_pass)
+            if ver != 5:
                 cli.sendall(b"\x05\xff")
                 return
-            cli.sendall(b"\x05\x02")
-            aver, ulen = self._recv_exact(cli, 2)
-            user = self._recv_exact(cli, ulen).decode("utf-8")
-            plen = self._recv_exact(cli, 1)[0]
-            pw = self._recv_exact(cli, plen).decode("utf-8")
-            if aver != 1 or user != self.expected_user or pw != self.expected_pass:
-                cli.sendall(b"\x01\x01")
-                return
-            cli.sendall(b"\x01\x00")
-            self.authed_connections += 1
+            if require_auth:
+                if 2 not in methods:
+                    cli.sendall(b"\x05\xff")
+                    return
+                cli.sendall(b"\x05\x02")
+                aver, ulen = self._recv_exact(cli, 2)
+                user = self._recv_exact(cli, ulen).decode("utf-8")
+                plen = self._recv_exact(cli, 1)[0]
+                pw = self._recv_exact(cli, plen).decode("utf-8")
+                if aver != 1 or user != self.expected_user or pw != self.expected_pass:
+                    cli.sendall(b"\x01\x01")
+                    return
+                cli.sendall(b"\x01\x00")
+                self.authed_connections += 1
+            else:
+                if 0 not in methods:
+                    cli.sendall(b"\x05\xff")
+                    return
+                cli.sendall(b"\x05\x00")
 
             req = self._recv_exact(cli, 4)
             atyp = req[3]
@@ -236,11 +247,15 @@ class _StrictAuthSOCKS5Proxy:
             elif atyp == 3:
                 alen = self._recv_exact(cli, 1)[0]
                 host = self._recv_exact(cli, alen).decode("ascii")
+            elif atyp == 4:
+                host = socket.inet_ntop(socket.AF_INET6, self._recv_exact(cli, 16))
             else:
                 cli.sendall(b"\x05\x08\x00\x01\x00\x00\x00\x00\x00\x00")
                 return
             port = struct.unpack("!H", self._recv_exact(cli, 2))[0]
-            up = socket.create_connection((host, port), timeout=5.0)
+            self.seen_requests.append((atyp, host, port))
+            dial_host = "127.0.0.1" if host == "localhost" else host
+            up = socket.create_connection((dial_host, port), timeout=5.0)
             cli.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00")
             cli.settimeout(None)
             up.settimeout(None)
@@ -275,6 +290,16 @@ class _ProxyTargetHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(html)))
         self.end_headers()
         self.wfile.write(html)
+
+    def do_POST(self) -> None:
+        length = int(self.headers.get("Content-Length") or "0")
+        body = self.rfile.read(length) if length > 0 else b""
+        resp = b"ECHO:" + body
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(resp)))
+        self.end_headers()
+        self.wfile.write(resp)
 
     def log_message(self, format: str, *args: Any) -> None:
         return
@@ -393,6 +418,197 @@ class ProxyAuthUnitTests(unittest.TestCase):
                 self.assertEqual(resp.status, 200)
                 self.assertIn("Proxied Page OK", resp.read().decode("utf-8"))
         self.assertGreaterEqual(socks_srv.authed_connections, 1)
+
+    def test_phase_b_h4_plain_http_keepalive_no_stall_and_post_body(self) -> None:
+        import time
+
+        target = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ProxyTargetHandler)
+        target_port = target.server_address[1]
+        t_thr = threading.Thread(target=target.serve_forever, daemon=True)
+        t_thr.start()
+        self.addCleanup(target.shutdown)
+        self.addCleanup(target.server_close)
+
+        upstream = _StrictAuthUpstreamHTTPProxy("u", "p")
+        self.addCleanup(upstream.close)
+
+        cfg = resolve_proxy_config(proxy_url=f"http://u:p@127.0.0.1:{upstream.port}", proxy_loopback=True)
+        assert cfg is not None
+        with LocalAuthProxyForwarder(cfg) as fwd:
+            # 1. Keep-alive GET where client does NOT close its write-half must finish in < 0.5s (no 2s stall!)
+            t0 = time.perf_counter()
+            with socket.create_connection(("127.0.0.1", fwd.port), timeout=5.0) as cli:
+                cli.sendall(
+                    f"GET http://127.0.0.1:{target_port}/fast HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{target_port}\r\n"
+                    "Proxy-Connection: keep-alive\r\n"
+                    "Connection: keep-alive\r\n\r\n".encode("ascii")
+                )
+                chunks: list[bytes] = []
+                while True:
+                    part = cli.recv(4096)
+                    if not part:
+                        break
+                    chunks.append(part)
+            elapsed = time.perf_counter() - t0
+            raw_resp = b"".join(chunks)
+            self.assertIn(b"Proxied Page OK", raw_resp)
+            self.assertLess(elapsed, 0.75, f"Plain HTTP keep-alive stalled for {elapsed:.2f}s!")
+
+            # 2. Plain HTTP POST with Content-Length forwards exact body without stalling
+            t1 = time.perf_counter()
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": fwd.local_url}))
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{target_port}/echo",
+                data=b"hello-proxy-body",
+                method="POST",
+                headers={"Content-Type": "text/plain"},
+            )
+            with opener.open(req, timeout=5.0) as resp:
+                self.assertEqual(resp.read(), b"ECHO:hello-proxy-body")
+            self.assertLess(time.perf_counter() - t1, 0.75)
+
+    def test_phase_b_h3_socks5h_remote_dns_vs_socks5_local_dns_and_urllib_socks5(self) -> None:
+        from skygravity.drivers.proxy import build_urllib_opener, stop_shared_proxy_forwarders
+
+        target = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ProxyTargetHandler)
+        target_port = target.server_address[1]
+        t_thr = threading.Thread(target=target.serve_forever, daemon=True)
+        t_thr.start()
+        self.addCleanup(target.shutdown)
+        self.addCleanup(target.server_close)
+        self.addCleanup(stop_shared_proxy_forwarders)
+
+        # 1. Unauthenticated socks5h:// MUST use LocalAuthProxyForwarder (Chrome doesn't support socks5h://)
+        unauth_socks5h = _StrictAuthSOCKS5Proxy("", "")
+        self.addCleanup(unauth_socks5h.close)
+        cfg_5h = resolve_proxy_config(
+            proxy_url=f"socks5h://127.0.0.1:{unauth_socks5h.port}",
+            proxy_loopback=True,
+        )
+        assert cfg_5h is not None
+        self.assertTrue(cfg_5h.needs_local_forwarder)
+
+        with LocalAuthProxyForwarder(cfg_5h) as fwd:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": fwd.local_url}))
+            with opener.open(f"http://localhost:{target_port}/dns-remote", timeout=5.0) as resp:
+                self.assertIn("Proxied Page OK", resp.read().decode("utf-8"))
+        # socks5h must send ATYP 0x03 (domain name 'localhost')
+        self.assertTrue(
+            any(atyp == 3 and host == "localhost" for atyp, host, _ in unauth_socks5h.seen_requests),
+            f"Expected ATYP 3 domain for socks5h, got {unauth_socks5h.seen_requests}",
+        )
+
+        # 2. socks5:// resolves 'localhost' locally and sends ATYP 0x01/0x04 IP literal
+        auth_socks5 = _StrictAuthSOCKS5Proxy("s_user", "s_pass")
+        self.addCleanup(auth_socks5.close)
+        cfg_5 = resolve_proxy_config(
+            proxy_url=f"socks5://s_user:s_pass@127.0.0.1:{auth_socks5.port}",
+            proxy_loopback=True,
+        )
+        assert cfg_5 is not None
+        with LocalAuthProxyForwarder(cfg_5) as fwd:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": fwd.local_url}))
+            with opener.open(f"http://localhost:{target_port}/dns-local", timeout=5.0) as resp:
+                self.assertIn("Proxied Page OK", resp.read().decode("utf-8"))
+        self.assertTrue(
+            any(atyp in {1, 4} for atyp, _host, _ in auth_socks5.seen_requests),
+            f"Expected ATYP 1/4 resolved IP for socks5, got {auth_socks5.seen_requests}",
+        )
+
+        # 3. build_urllib_opener honors authenticated SOCKS5 proxy via shared loopback forwarder
+        opener_socks = build_urllib_opener(
+            f"http://127.0.0.1:{target_port}/urllib-socks5",
+            env={
+                "SKYGRAVITY_PROXY_URL": f"socks5://s_user:s_pass@127.0.0.1:{auth_socks5.port}",
+                "SKYGRAVITY_PROXY_LOOPBACK": "1",
+            },
+            bypass_loopback=False,
+        )
+        before_cnt = auth_socks5.authed_connections
+        with opener_socks.open(f"http://127.0.0.1:{target_port}/urllib-socks5", timeout=5.0) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertIn("Proxied Page OK", resp.read().decode("utf-8"))
+        self.assertGreater(auth_socks5.authed_connections, before_cnt)
+
+    def test_phase_b_h3_gemini_live_websocket_over_auth_http_connect_and_socks5(self) -> None:
+        import wsproto
+        from skygravity.providers.gemini_live import WsProtoAsyncTransport
+
+        async def _run() -> None:
+            # Start a tiny local wsproto WebSocket echo server
+            async def handle_ws(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+                ws = wsproto.WSConnection(wsproto.ConnectionType.SERVER)
+                try:
+                    while True:
+                        data = await reader.read(65536)
+                        if not data:
+                            break
+                        ws.receive_data(data)
+                        for ev in ws.events():
+                            if isinstance(ev, wsproto.events.Request):
+                                writer.write(ws.send(wsproto.events.AcceptConnection()))
+                                await writer.drain()
+                            elif isinstance(ev, wsproto.events.TextMessage):
+                                msg = json.loads(ev.data)
+                                writer.write(
+                                    ws.send(wsproto.events.TextMessage(data=json.dumps({"echo": msg.get("ping")})))
+                                )
+                                await writer.drain()
+                            elif isinstance(ev, wsproto.events.CloseConnection):
+                                writer.write(ws.send(ev.response()))
+                                await writer.drain()
+                                return
+                finally:
+                    writer.close()
+
+            ws_srv = await asyncio.start_server(handle_ws, "127.0.0.1", 0)
+            ws_port = int(ws_srv.sockets[0].getsockname()[1])
+
+            http_proxy = _StrictAuthUpstreamHTTPProxy("ws_user", "ws_pass")
+            socks_proxy = _StrictAuthSOCKS5Proxy("ws_socks", "ws_spass")
+            prev_proxy = os.environ.get("SKYGRAVITY_PROXY_URL")
+            prev_lp = os.environ.get("SKYGRAVITY_PROXY_LOOPBACK")
+            try:
+                # 1. WebSocket over authenticated HTTP CONNECT proxy
+                os.environ["SKYGRAVITY_PROXY_URL"] = f"http://ws_user:ws_pass@127.0.0.1:{http_proxy.port}"
+                os.environ["SKYGRAVITY_PROXY_LOOPBACK"] = "1"
+                tr1 = WsProtoAsyncTransport(f"ws://127.0.0.1:{ws_port}/live", connect_timeout_s=5.0)
+                await tr1.connect()
+                await tr1.send_json({"ping": "via-http-connect"})
+                reply1 = await tr1.recv_json()
+                await tr1.close()
+                self.assertEqual(reply1, {"echo": "via-http-connect"})
+                self.assertTrue(
+                    any(m == "CONNECT" and authed for m, _t, authed in http_proxy.seen_requests),
+                    f"Expected authenticated CONNECT in {http_proxy.seen_requests}",
+                )
+
+                # 2. WebSocket over authenticated SOCKS5 proxy
+                os.environ["SKYGRAVITY_PROXY_URL"] = f"socks5://ws_socks:ws_spass@127.0.0.1:{socks_proxy.port}"
+                os.environ["SKYGRAVITY_PROXY_LOOPBACK"] = "1"
+                tr2 = WsProtoAsyncTransport(f"ws://127.0.0.1:{ws_port}/live", connect_timeout_s=5.0)
+                await tr2.connect()
+                await tr2.send_json({"ping": "via-socks5"})
+                reply2 = await tr2.recv_json()
+                await tr2.close()
+                self.assertEqual(reply2, {"echo": "via-socks5"})
+                self.assertGreaterEqual(socks_proxy.authed_connections, 1)
+            finally:
+                if prev_proxy is None:
+                    os.environ.pop("SKYGRAVITY_PROXY_URL", None)
+                else:
+                    os.environ["SKYGRAVITY_PROXY_URL"] = prev_proxy
+                if prev_lp is None:
+                    os.environ.pop("SKYGRAVITY_PROXY_LOOPBACK", None)
+                else:
+                    os.environ["SKYGRAVITY_PROXY_LOOPBACK"] = prev_lp
+                http_proxy.close()
+                socks_proxy.close()
+                ws_srv.close()
+                await ws_srv.wait_closed()
+
+        asyncio.run(_run())
 
 
 @unittest.skipUnless(find_chromium_executable(), "Headless Chromium/Chrome not installed in environment")
