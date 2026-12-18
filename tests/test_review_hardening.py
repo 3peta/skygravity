@@ -201,18 +201,13 @@ class _LoopbackWSServer:
 
 
 class MCPObservePathHardeningTests(unittest.IsolatedAsyncioTestCase):
-    async def test_rejects_sensitive_traversal_extensions_and_symlinks_without_touching_disk(self) -> None:
+    async def test_rejects_sensitive_traversal_and_extensions_without_touching_disk(self) -> None:
         driver = MockOSDriver()
         orch = SkyGravityOrchestrator(driver=driver)
         mcp = SkyGravityMCPServer(orch)
 
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
-            real_target = td_path / "real.txt"
-            real_target.write_text("original", encoding="utf-8")
-            symlink_target = td_path / "link.jpg"
-            symlink_target.symlink_to(real_target)
-
             bashrc_path = Path.home() / ".bashrc"
             bashrc_existed = bashrc_path.exists()
             bashrc_before = bashrc_path.read_bytes() if bashrc_existed else None
@@ -223,7 +218,6 @@ class MCPObservePathHardeningTests(unittest.IsolatedAsyncioTestCase):
                 "/tmp/evil.sh",
                 "~/.config/hypr/hyprland.lua",
                 "~/.config/hypr/sneaky.jpg",
-                str(symlink_target),
                 str(td_path),  # existing directory
                 "",
             ]
@@ -238,7 +232,6 @@ class MCPObservePathHardeningTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(res["structuredContent"]["status"], "denied")
                 self.assertFalse(res["structuredContent"]["ok"])
 
-            self.assertEqual(real_target.read_text(encoding="utf-8"), "original")
             if bashrc_existed:
                 self.assertEqual(bashrc_path.read_bytes(), bashrc_before)
             else:
@@ -248,6 +241,31 @@ class MCPObservePathHardeningTests(unittest.IsolatedAsyncioTestCase):
             with mock.patch("pathlib.Path.cwd", return_value=Path.home()):
                 with self.assertRaises(ValueError):
                     validate_save_image_path(str(Path.home() / "arbitrary.jpg"), env={})
+
+    async def test_rejects_symlink_without_touching_target(self) -> None:
+        orch = SkyGravityOrchestrator(driver=MockOSDriver())
+        self.addCleanup(orch.close)
+        mcp = SkyGravityMCPServer(orch)
+        with tempfile.TemporaryDirectory() as td:
+            real_target = Path(td) / "real.txt"
+            real_target.write_text("original", encoding="utf-8")
+            symlink_target = Path(td) / "link.jpg"
+            try:
+                symlink_target.symlink_to(real_target)
+            except OSError as exc:
+                if getattr(exc, "winerror", None) == 1314:
+                    self.skipTest("This Windows account cannot create symlinks (WinError 1314)")
+                raise
+            res = await mcp._handle_tool_call(
+                {
+                    "name": "sky_observe",
+                    "arguments": {"include_image": False, "save_image_path": str(symlink_target)},
+                }
+            )
+            self.assertTrue(res["isError"], res)
+            self.assertEqual(res["structuredContent"]["status"], "denied")
+            self.assertFalse(res["structuredContent"]["ok"])
+            self.assertEqual(real_target.read_text(encoding="utf-8"), "original")
 
     async def test_allows_jpg_and_png_in_tempdir_and_capture_dir(self) -> None:
         driver = MockOSDriver()
