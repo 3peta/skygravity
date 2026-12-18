@@ -98,6 +98,90 @@ MCP_PROTOCOL_VERSION = "2024-11-05"
 
 MCP_TOOLS: tuple[dict[str, Any], ...] = (
     {
+        "name": "sky_feed",
+        "description": (
+            "Read visible labels in URL priority order, exact deduplication, up to 40 per URL. "
+            "Use target for a requested count, limit only for an upper bound. Quotas are per-URL caps. "
+            "On needs_confirmation ask the user the question with options and actual counts. "
+            "Never auto-relax. Only after explicit selection repeat original arguments with cursor "
+            "and choice. For expand find additional URLs and start a new search without cursor or choice. "
+            "Only criterion sends labels to configured decider for ranking within each URL. "
+            "min_score is an uncalibrated relevance cutoff. audit adds selection counts and source indices. "
+            "Reuse cursor with identical options. items resets state, same keeps it, order replaces it "
+            "with old zero-based indices or new strings. polls>1 requires _meta.progressToken. "
+            "Progress JSON is incremental, final result relative to original input cursor."
+        ),
+        "inputSchema": {
+            "type": "object", "required": ["urls"], "additionalProperties": False,
+            "properties": {
+                "urls": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"type": "string"}},
+                "filter_text": {"type": "string", "minLength": 1, "maxLength": 500},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 320},
+                "target": {"type": "integer", "minimum": 1, "maximum": 320},
+                "choice": {"enum": ["keep", "similar", "lower_score", "both"]},
+                "quotas": {"type": "array", "minItems": 1, "maxItems": 8,
+                           "items": {"type": "integer", "minimum": 1, "maximum": 40}},
+                "criterion": {"type": "string", "minLength": 1, "maxLength": 500},
+                "min_score": {"type": "number", "minimum": 0, "maximum": 1},
+                "audit": {"type": "boolean"},
+                "cursor": {"type": "string"},
+                "policy": {
+                    "type": "object", "additionalProperties": False,
+                    "description": "Filter before classification. all scans supplied URLs, first stops at limit in source order. yen sorts single JPY prices ascending. criterion needs min_score. accept_any skips classification for known matches. near_titles is approximate.",
+                    "properties": {
+                        "stop": {"enum": ["all", "first"]},
+                        "sort": {"enum": ["source", "yen"]},
+                        "near_titles": {"type": "boolean"},
+                        "dispatch": {"enum": ["agents", "batch", "microbatch", "auto"], "default": "agents",
+                                     "description": "auto pools until deadline or capacity, agents decides per tab, batch pools all, microbatch uses timed groups. first stays sequential."},
+                        "window_ms": {"type": "integer", "minimum": 1, "maximum": 500,
+                                      "description": "From first arrival. Defaults to 50 ms for microbatch and 100 ms for auto."},
+                        **{name: {"type": "array", "items": {"type": "string", "maxLength": 128},
+                                  "minItems": 1, "maxItems": 32}
+                           for name in ("require_any", "reject_any", "accept_any")},
+                    },
+                },
+                "polls": {"type": "integer", "minimum": 1, "maximum": 12},
+                "interval_s": {"type": "integer", "minimum": 1, "maximum": 60}
+            },
+        },
+    },
+    {
+        "name": "sky_batch",
+        "description": (
+            "Run independent jobs in temporary background tabs on managed headless Chromium. "
+            "Tabs share cookies. URL alone reads visible labels. Optional lines run fixed DSL actions "
+            "(click, double, focus, fill, scroll, wait). Only goal invokes the configured planner. "
+            "Results follow input order. Lite returns text plus nonempty summary and true truncation. "
+            "Full or failed batches include status, index, cleanup and timing. Jobs may have side effects, avoid retrying successful jobs."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["jobs"],
+            "additionalProperties": False,
+            "properties": {
+                "jobs": {
+                    "type": "array", "minItems": 1, "maxItems": 32,
+                    "items": {
+                        "type": "object", "required": ["url"], "additionalProperties": False,
+                        "not": {"required": ["goal", "lines"]},
+                        "properties": {
+                            "url": {"type": "string", "description": "HTTP(S) page to open"},
+                            "goal": {"type": "string", "description": "Optional natural-language goal for this tab"},
+                            "lines": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 12},
+                            "until": {"type": "string", "description": "Wait for this visible substring before returning"},
+                            "filter_text": {"type": "string", "description": "Return only matching labels (up to 40)"},
+                        },
+                    },
+                },
+                "mode": {"type": "string", "enum": ["lite", "full"], "default": "lite"},
+                "parallel": {"type": "integer", "minimum": 1, "maximum": 5, "default": 4},
+                "timeout_s": {"type": "integer", "minimum": 1, "maximum": 120, "default": 45},
+                "max_steps": {"type": "integer", "minimum": 1, "maximum": 12, "default": 5},
+            },
+        },
+    },
+    {
         "name": "sky_observe",
         "description": "Capture the current Live UI Scene Graph snapshot, dHash, and optional screen/cropped frame.",
         "inputSchema": {

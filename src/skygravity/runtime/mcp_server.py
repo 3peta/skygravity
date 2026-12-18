@@ -21,6 +21,8 @@ from skygravity.core.contracts import ActionMode, BBoxPx
 from skygravity.perception.page_profiles import sanitize_page_url
 from skygravity.runtime.orchestrator import SkyGravityOrchestrator
 
+from skygravity.runtime.tab_workers import TabWorkers
+from skygravity.runtime.feed import Feed
 from skygravity.runtime.mcp_schema import (
     MCP_PROTOCOL_VERSION,
     MCP_TOOLS,
@@ -33,6 +35,8 @@ class SkyGravityMCPServer:
 
     def __init__(self, orchestrator: SkyGravityOrchestrator) -> None:
         self.orchestrator = orchestrator
+        self.workers = TabWorkers(orchestrator)
+        self.feed = Feed(self.workers)
         self._write_lock = asyncio.Lock()
         self._active_tasks: set[asyncio.Task[None]] = set()
         self._cancellable_action_tasks: set[asyncio.Task[Any]] = set()
@@ -59,10 +63,11 @@ class SkyGravityMCPServer:
         payload: dict[str, Any],
         *,
         is_error: bool = False,
+        compact: bool = False,
         extra_content: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         content: list[dict[str, Any]] = [
-            {"type": "text", "text": json.dumps(payload, ensure_ascii=False)}
+            {"type": "text", "text": json.dumps(payload, ensure_ascii=False, separators=(",", ":") if compact else None)}
         ]
         if extra_content:
             content.extend(extra_content)
@@ -88,11 +93,40 @@ class SkyGravityMCPServer:
                 },
             )
 
-    async def _handle_tool_call(self, params: dict[str, Any]) -> dict[str, Any]:
+    async def _handle_tool_call(self, params: dict[str, Any], writer=None) -> dict[str, Any]:
         name = str(params.get("name", "") or "")
         args = params.get("arguments")
         if not isinstance(args, dict):
             args = {}
+
+        if name in {"sky_batch", "sky_feed"}:
+            token = (params.get("_meta") or {}).get("progressToken")
+
+            async def emit(step, total, packet):
+                await self._send_json(writer, {
+                    "jsonrpc": "2.0", "method": "notifications/progress",
+                    "params": {"progressToken": token, "progress": step, "total": total,
+                               "message": json.dumps(packet, ensure_ascii=False, separators=(",", ":"))},
+                })
+
+            progress = emit if writer is not None and type(token) in (str, int, float) else None
+            batch = asyncio.create_task(
+                self.feed.run(args, progress) if name == "sky_feed" else self.workers.run(args)
+            )
+            self._cancellable_action_tasks.add(batch)
+            try:
+                payload = await batch
+            except asyncio.CancelledError:
+                payload = {"ok": False, "error": "Batch cancelled"}
+            except ValueError as exc:
+                payload = {"ok": False, "error": str(exc)}
+            finally:
+                self._cancellable_action_tasks.discard(batch)
+            if name == "sky_feed" and not payload["ok"]:
+                payload["status"] = "failed"
+            return self._tool_result(
+                payload, is_error=not payload["ok"], compact=args.get("mode", "lite") == "lite"
+            )
 
         if name == "sky_tabs":
             action = str(args.get("action") or "list").strip().lower()
@@ -921,7 +955,7 @@ class SkyGravityMCPServer:
 
         raise KeyError(f"Unknown tool: {name!r}")
 
-    async def _dispatch_message(self, msg: dict[str, Any]) -> dict[str, Any] | None:
+    async def _dispatch_message(self, msg: dict[str, Any], writer=None) -> dict[str, Any] | None:
         req_id = msg.get("id")
         method = msg.get("method")
         params = msg.get("params")
@@ -950,7 +984,7 @@ class SkyGravityMCPServer:
 
         if method == "tools/call":
             try:
-                result = await self._handle_tool_call(params)
+                result = await self._handle_tool_call(params, writer)
                 return {"jsonrpc": "2.0", "id": req_id, "result": result} if req_id is not None else None
             except KeyError as exc:
                 if req_id is None:
@@ -978,7 +1012,7 @@ class SkyGravityMCPServer:
         }
 
     async def _dispatch_and_reply(self, msg: dict[str, Any], writer: Any) -> None:
-        resp = await self._dispatch_message(msg)
+        resp = await self._dispatch_message(msg, writer)
         if resp is not None:
             try:
                 await self._send_json(writer, resp)

@@ -662,6 +662,8 @@ class GeminiDecisionClient:
                 res = await asyncio.wait_for(res, timeout=timeout_s)
         if not isinstance(res, dict):
             raise ValueError("Decision endpoint returned non-dict JSON")
+        usage = res.get("usageMetadata") or res.get("usage") or {}
+        self.last_usage = {k: v for k, v in usage.items() if type(v) is int and "token" in k.lower()} if isinstance(usage, dict) else {}
         return res
 
     def _parse_answers(

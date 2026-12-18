@@ -121,6 +121,113 @@ MCP サーバーモードの起動：
 skygravity mcp
 ```
 
+### 一時タブでの並列作業
+
+拡張機能を使わずに専用ブラウザを常駐させるには、MCP の起動引数に
+「mcp --platform headless」を指定し、SKYGRAVITY_CDP_URL は未設定にします。
+sky_batch は作業ごとにタブを開き、完了・失敗・中断時に回収します。
+同じブラウザ内のタブは Cookie やログイン状態を共有します。
+
+sky_batch の既定値は `"mode": "lite"` です。全件成功時は入力順に各結果の text を返し、
+summary は空でない場合、truncated は true の場合だけ含めます。
+各ジョブの ok、index、closed、elapsed_ms などが必要な場合はトップレベルに
+`"mode": "full"` を指定してください。一部でもジョブが失敗すると全件を詳細形式で返します。
+
+### sky_feed による読み取りと差分配信
+
+件数指定がなければ、各 URL の表示範囲から取得した一致ラベル（各最大40件、最大8ページ）を
+入力順に並べ、完全一致を除いて返します。ページ全体の網羅や同じ出来事の統合は保証しません。
+件数指定がある場合だけ limit を上限として指定します。quotas は URL ごとの上限です。
+例として、次の呼び出しは2ページから最大6件を選び、1ページ目を最大4件に制限します。
+
+~~~json
+{"urls":["https://example.org/","https://example.com/"],"quotas":[4,6],"limit":6,"audit":true}
+~~~
+
+- filter_text で表示文字列を絞ります。audit で件数、除外の内訳、各結果の出典番号（0始まり）、評価値を確認できます。truncated は取得上限を超えた場合に付きます。
+- criterion を指定した場合のみ、取得した候補と条件を設定先の判断モデルへ送信します。外部送信できる情報に限ってください。各 URL 内で評価順に並べます。判断は最大32候補、合計12000文字までです。min_score を指定すると基準未満は補充しません。評価値は正確性を保証する確率ではありません。モデルが使えないときは fallback を表示し、min_score があれば失敗として返します。
+- 次回は同じ条件と cursor を渡します。items は全置換、same は変更なし、order は前回配列の番号と新規文字列から作る新しい配列です。毎回ページを読み直し、候補が同一なら再評価を省きます。状態は接続内の直近32個のカーソルに限り、失効や条件変更時は全件を再送します。
+- polls（最大12回）と interval_s（取得後の待ち時間、1〜60秒）を指定すると定期取得します。複数回には tools/call の params._meta.progressToken が必要です。途中の notifications/progress の message は直前の状態に対する JSON 差分です。最終応答は呼び出し時の状態に対する差分なので、途中の通知とは別に元の配列に適用します。
+
+#### 希望件数、確認待ち、タブごとの並列判定
+
+「10件」のような希望件数には target、「最大10件」には limit を使います。併用できません。
+sky_feed の status は completed（完了）、needs_confirmation（条件変更の確認待ち）、
+exhausted（取得上限や価格解析漏れで確認が不完全）、failed（失敗）です。
+stop は取得ループの終了理由であり、依頼の達成状態とは区別します。
+
+~~~json
+{"urls":["https://example.org/a","https://example.org/b"],"target":10,"policy":{"near_titles":true,"dispatch":"agents"}}
+~~~
+
+needs_confirmation では定期取得を中断します。呼び出し側が question と options の件数を本人に提示します。
+選択を受けてから同じ条件に cursor と選択した choice を添えて呼び出します。keep は現在の件数、
+similar は類似候補を含む結果、lower_score は評価基準を緩めた結果、both は両方です。
+同一接続内で保存した候補を返すため、再取得や再判定はありません。期限切れ時は新規取得が必要です。
+expand は呼び出し側で情報源を追加して新規取得する選択肢です。choice には渡しません。
+
+policy 指定時の dispatch の既定値は agents です。各 URL に一時タブと独立した非同期タスクを割り当て、
+各タブを読み取り後に閉じて、その結果を最大4タスクで並列評価します。同一の候補は同じ取得内で一度だけ判定します。
+ブラウザの Cookie は共有されます。小さな候補群では batch でまとめて判定するとモデルへの指示の重複を減らせます。
+先着順の first は不要な取得を避けるため URL 順に進みます。
+
+#### 判定のまとめ方を選ぶ
+
+sky_feed の policy.dispatch で取得ごとに選べます。criterion がある場合にモデルで判定します。
+
+- auto は先着順または単一ページなら即時判定します。複数ページでは最初の未判定候補から
+  最長100ミリ秒（window_ms で変更可能）だけ集約します。全ページが揃えば直ちに一括判定し、
+  期限または容量に達したらその組を先に判定します。audit.dispatch で実際の方式を確認できます。
+  判定が不要なら skipped です。既定の agents は変更しません。
+- batch は全ページ取得後にまとめて判定します。少数の候補で呼び出し回数を抑える場合に向きます。
+- agents（既定）は各ページが届き次第、個別に判定します。
+- microbatch は先頭候補から window_ms（既定50ミリ秒、1〜500）以内に届いた候補をまとめます。
+  全ページの取得完了、16件到達、12000文字の上限でも送信します。最大4組を同時に判定します。
+  キューは取得ごとに独立し、別の依頼と混在しません。first は必要なページを順番に処理します。
+
+~~~json
+{"urls":["https://example.org/a","https://example.org/b"],"criterion":"返品の依頼か","min_score":0.5,"policy":{"dispatch":"microbatch","window_ms":50},"audit":true}
+~~~
+
+audit.decision_calls は判定処理を呼び出した回数です。再試行などの内部通信は含みません。判定が不要な場合は省略されます。
+
+#### 取得を終了する条件と判断モデルの併用
+
+sky_feed で policy を指定すると、指定した URL の中で探索を制御できます。指定しない場合は従来の動作です。
+ページを自動発見する機能はありません。各ページの表示範囲のみを対象とします。
+
+~~~json
+{"urls":["https://example.org/a","https://example.org/b"],"policy":{"stop":"first","require_any":["予約可"]},"limit":3,"audit":true}
+~~~
+
+- stop が first なら上から順にページを追加して limit 件で終了します。all（既定）は全 URL を確認します。最安値には all と sort の yen、limit 1 を組み合わせます。単一の整数円表記を前提にしています。通貨換算や割引、税込価格の推定には使えません。
+- 応答の stop は target（必要数到達）、exhausted（指定範囲を確認済み）、partial（取得上限または価格の解析漏れ）です。exhausted は全サイトを網羅した意味ではありません。pages は読み取ったページの数です。
+- require_any は一致が必要な語、reject_any は除外語です。部分一致のため否定表現には注意してください。criterion を指定する場合は min_score も必要です。accept_any に一致した候補はそのまま採用し、残りを設定された判断モデルに送ります。送信可能なデータだけで使ってください。候補は最大16件ずつ評価し、同じ条件の cursor があれば変化のないラベルの評価を再使用します。時間依存の再判定では cursor を省いてください。
+- near_titles は日付を除いた文字の並びが似た見出しをまとめる近似処理です。意味の一致は保証しません。policy の重複は先に現れたページへ割り当て、quotas はその後に適用します。audit に除外数と選出元を返します。
+- usage の集計ではプロバイダーによって total_tokens と totalTokenCount が異なるため、両方の合計欄を確認してください。usage_unknown があれば使用量の一部が不明です。
+
+### sky_batch の例
+
+以下は sky_batch に渡す引数の例です。
+
+~~~json
+{
+  "jobs": [
+    {"url": "https://example.org/", "filter_text": "Example"},
+    {"url": "https://example.com/", "goal": "ページの目的を日本語で一文にまとめてください"}
+  ],
+  "parallel": 2,
+  "timeout_s": 30
+}
+~~~
+
+URL だけで表示中のラベルを最大40件取得します。goal を指定すると設定済みのプランナーを呼びます。
+定型操作は goal の代わりに lines で指定できます。until は処理後に指定文字列が表示されるまで待ちます。
+1回に最大32件、同時実行は既定4件、サーバー全体で最大5件です。
+results は入力順です。失敗時は各項目の ok、error、closed を確認してください。
+タブを閉じても実行済みの変更は残ります。再実行前に対象の状態を確認してください。
+
+
 ページプロファイルキャッシュ（`PageProfileStore` — セマンティックアンカー学習・自動自己修復・実行戦略最適化・URL クエリ除外のプライバシー保護）の管理：
 ```bash
 skygravity profiles list --json

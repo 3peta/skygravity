@@ -1154,16 +1154,21 @@ class CDPBrowserBridge:
             )
         return out
 
-    def _dispatch_trusted_mouse_click(self, ws_url: str, x: float, y: float, *, double: bool = False) -> tuple[bool, str]:
+    def _dispatch_trusted_mouse_click(
+        self, ws_url: str, x: float, y: float, *, double: bool = False, hidden: bool = False
+    ) -> tuple[bool, str]:
         clicks = 2 if double else 1
         timeout = max(0.8, self.timeout_s * 3.0)
         try:
-            self._call_cdp(
-                ws_url,
-                "Input.dispatchMouseEvent",
-                {"type": "mouseMoved", "x": float(x), "y": float(y)},
-                timeout=timeout,
-            )
+            # Hidden tabs can defer mouse movement acknowledgements until the next paint.
+            # Press and release already carry the target coordinates.
+            if not hidden:
+                self._call_cdp(
+                    ws_url,
+                    "Input.dispatchMouseEvent",
+                    {"type": "mouseMoved", "x": float(x), "y": float(y)},
+                    timeout=timeout,
+                )
             for c in range(1, clicks + 1):
                 self._call_cdp(
                     ws_url,
@@ -1297,6 +1302,7 @@ class CDPBrowserBridge:
         return {{
           ok: true,
           detail: 'cdp_trusted_coords',
+          hidden: document.hidden,
           trusted_xy: [ox + r.left + r.width / 2, oy + r.top + r.height / 2]
         }};
       }}
@@ -1354,6 +1360,7 @@ class CDPBrowserBridge:
                             float(xy[0]),
                             float(xy[1]),
                             double=(verb == "double"),
+                            hidden=res.get("hidden") is True,
                         )
                 return (bool(res.get("ok")), str(res.get("detail") or ""))
             return (False, f"cdp returned unexpected payload: {res!r}")
