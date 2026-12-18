@@ -561,6 +561,415 @@ class TaskTriage:
         }
 
 
+# --- v0.3 Unified Multi-Track Realtime Leader/Worker Contracts ---
+
+TASK_SCALES: frozenset[str] = frozenset({"short_reflex", "medium_structured", "long_horizon"})
+TASK_TRACKS: frozenset[str] = frozenset({"reflex_live", "solo_worker", "leader_workers", "external_agent"})
+TRACK_ORDER: dict[str, int] = {
+    "reflex_live": 0,
+    "solo_worker": 1,
+    "leader_workers": 2,
+    "external_agent": 3,
+}
+LEADER_ACTORS: frozenset[str] = frozenset({"live", "leader_model", "external_agent"})
+WORKER_ACTORS: frozenset[str] = frozenset({"none", "worker_model", "leader_model", "external_agent"})
+REALIZATION_KINDS: frozenset[str] = frozenset(
+    {
+        "initial_route",
+        "phase_complete",
+        "heartbeat",
+        "complexity_discovered",
+        "simplification_discovered",
+        "visual_required",
+        "external_tools_required",
+        "stalled_or_failed",
+        "human_steer",
+        "human_confirm",
+        "human_abort",
+        "safety_gate",
+    }
+)
+REVIEW_ACTIONS: frozenset[str] = frozenset(
+    {
+        "continue",
+        "promote",
+        "demote",
+        "reconfigure_workers",
+        "replan_with_leader",
+        "handoff_external",
+        "ask_user",
+        "abort",
+    }
+)
+INTERRUPT_INTENTS: frozenset[str] = frozenset(
+    {"status_query", "confirm_reply", "steer", "parallel_new", "abort", "chatter"}
+)
+TASK_STATES: frozenset[str] = frozenset(
+    {"queued", "running", "awaiting_confirm", "awaiting_external", "paused", "completed", "failed", "aborted"}
+)
+
+
+@dataclass(slots=True)
+class TopologySpec:
+    """Model & track placement embedded inside each ExecutionPlan phase and TaskLedger."""
+
+    scale: str = "short_reflex"  # "short_reflex" | "medium_structured" | "long_horizon"
+    track: str = "reflex_live"  # "reflex_live" | "solo_worker" | "leader_workers" | "external_agent"
+    leader_actor: str = "live"  # "live" | "leader_model" | "external_agent"
+    worker_actor: str = "none"  # "none" | "worker_model" | "leader_model" | "external_agent"
+    leader_model: str = ""
+    worker_model: str = ""
+    worker_count: int = 0
+    needs_visual: bool = False
+    review_every_steps: int = 0
+    review_every_seconds: float = 0.0
+
+    def to_wire_dict(self) -> dict[str, Any]:
+        return {
+            "scale": self.scale,
+            "track": self.track,
+            "leader_actor": self.leader_actor,
+            "worker_actor": self.worker_actor,
+            "leader_model": self.leader_model,
+            "worker_model": self.worker_model,
+            "worker_count": int(self.worker_count),
+            "needs_visual": bool(self.needs_visual),
+            "review_every_steps": int(self.review_every_steps),
+            "review_every_seconds": round(float(self.review_every_seconds), 2),
+        }
+
+    @classmethod
+    def from_wire_dict(cls, data: dict[str, Any] | None) -> TopologySpec:
+        d = data if isinstance(data, dict) else {}
+        scale = str(d.get("scale") or "short_reflex").strip().lower()
+        if scale not in TASK_SCALES:
+            scale = "short_reflex"
+        track = str(d.get("track") or "reflex_live").strip().lower()
+        if track not in TASK_TRACKS:
+            track = "reflex_live"
+        leader_actor = str(d.get("leader_actor") or "live").strip().lower()
+        if leader_actor not in LEADER_ACTORS:
+            leader_actor = "live"
+        worker_actor = str(d.get("worker_actor") or "none").strip().lower()
+        if worker_actor not in WORKER_ACTORS:
+            worker_actor = "none"
+        return cls(
+            scale=scale,
+            track=track,
+            leader_actor=leader_actor,
+            worker_actor=worker_actor,
+            leader_model=str(d.get("leader_model") or ""),
+            worker_model=str(d.get("worker_model") or ""),
+            worker_count=max(0, int(d.get("worker_count", 0) or 0)),
+            needs_visual=bool(d.get("needs_visual", False)),
+            review_every_steps=max(0, int(d.get("review_every_steps", 0) or 0)),
+            review_every_seconds=max(0.0, float(d.get("review_every_seconds", 0.0) or 0.0)),
+        )
+
+
+@dataclass(slots=True)
+class PlanPhase:
+    """Single phase of an ExecutionPlan with its own explicit Leader/Worker TopologySpec."""
+
+    phase_id: str
+    title: str
+    goal: str
+    topology: TopologySpec
+    subtasks: list[str] = field(default_factory=list)
+    urls: list[str] = field(default_factory=list)
+    status: str = "pending"  # "pending" | "active" | "done" | "skipped" | "failed"
+    exit_criteria: str = ""
+
+    def to_wire_dict(self) -> dict[str, Any]:
+        return {
+            "phase_id": self.phase_id,
+            "title": self.title,
+            "goal": self.goal,
+            "subtasks": list(self.subtasks),
+            "urls": list(self.urls),
+            "topology": self.topology.to_wire_dict(),
+            "status": self.status,
+            "exit_criteria": self.exit_criteria,
+        }
+
+    @classmethod
+    def from_wire_dict(cls, data: dict[str, Any], index: int = 0) -> PlanPhase:
+        topo_raw = data.get("topology")
+        topo = TopologySpec.from_wire_dict(topo_raw if isinstance(topo_raw, dict) else {})
+        raw_sub = data.get("subtasks") or ()
+        raw_urls = data.get("urls") or ()
+        return cls(
+            phase_id=str(data.get("phase_id") or f"p{index + 1}"),
+            title=str(data.get("title") or f"Phase {index + 1}"),
+            goal=str(data.get("goal") or ""),
+            topology=topo,
+            subtasks=[str(s) for s in raw_sub if str(s).strip()],
+            urls=[str(u) for u in raw_urls if str(u).strip()],
+            status=str(data.get("status") or "pending"),
+            exit_criteria=str(data.get("exit_criteria") or ""),
+        )
+
+
+@dataclass(slots=True)
+class ExecutionPlan:
+    """Dynamic multi-phase plan embedding per-phase Leader/Worker model topologies."""
+
+    plan_rev: int
+    goal: str
+    phases: list[PlanPhase] = field(default_factory=list)
+    active_phase_index: int = 0
+    created_by: str = "decider"  # "decider" | "leader_model" | "external_agent" | "live"
+    rationale: str = ""
+
+    def active_phase(self) -> PlanPhase | None:
+        if 0 <= self.active_phase_index < len(self.phases):
+            return self.phases[self.active_phase_index]
+        return None
+
+    def to_wire_dict(self) -> dict[str, Any]:
+        return {
+            "plan_rev": int(self.plan_rev),
+            "goal": self.goal,
+            "active_phase_index": int(self.active_phase_index),
+            "created_by": self.created_by,
+            "rationale": self.rationale,
+            "phases": [p.to_wire_dict() for p in self.phases],
+        }
+
+
+@dataclass(slots=True)
+class RealizationSignal:
+    """Unified realization event emitted by any track/model/human to trigger mid-task review."""
+
+    kind: str  # from REALIZATION_KINDS
+    source: str  # "live" | "worker" | "leader" | "external_agent" | "safety_gate" | "heartbeat"
+    summary: str = ""
+    metrics: dict[str, Any] = field(default_factory=dict)
+    suggested_direction: str = ""  # "" | "promote" | "demote" | "replan" | "handoff_external" | "ask_user"
+    timestamp: float = field(default_factory=time.time)
+
+    def to_wire_dict(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "source": self.source,
+            "summary": self.summary,
+            "metrics": dict(self.metrics),
+            "suggested_direction": self.suggested_direction,
+            "timestamp": round(float(self.timestamp), 3),
+        }
+
+
+@dataclass(slots=True)
+class TransitionRecord:
+    """Immutable audit log entry for every promotion, demotion, worker reconfig, or replan."""
+
+    seq: int
+    timestamp: float
+    trigger: str
+    action: str
+    from_topology: dict[str, Any]
+    to_topology: dict[str, Any]
+    reason: str = ""
+    confidence: float = 0.0
+
+    def to_wire_dict(self) -> dict[str, Any]:
+        return {
+            "seq": int(self.seq),
+            "timestamp": round(float(self.timestamp), 3),
+            "trigger": self.trigger,
+            "action": self.action,
+            "from_topology": dict(self.from_topology),
+            "to_topology": dict(self.to_topology),
+            "reason": self.reason,
+            "confidence": round(float(self.confidence), 4),
+        }
+
+
+@dataclass(slots=True)
+class VoiceRouteDecision:
+    """Decider entry-point routing result selecting scale, track, and Leader/Worker topology."""
+
+    goal: str
+    scale: str = "short_reflex"
+    track: str = "reflex_live"
+    topology: TopologySpec = field(default_factory=TopologySpec)
+    has_side_effects: bool = False
+    needs_visual_check: bool = False
+    needs_external_tools: bool = False
+    confidence: float = 0.0
+    rationale: str = ""
+    via: str = ""
+    answers: list[DecisionAnswer] = field(default_factory=list)
+    latency_ms: float = 0.0
+
+    def to_wire_dict(self) -> dict[str, Any]:
+        return {
+            "goal": self.goal,
+            "scale": self.scale,
+            "track": self.track,
+            "topology": self.topology.to_wire_dict(),
+            "has_side_effects": bool(self.has_side_effects),
+            "needs_visual_check": bool(self.needs_visual_check),
+            "needs_external_tools": bool(self.needs_external_tools),
+            "confidence": round(float(self.confidence), 4),
+            "rationale": self.rationale,
+            "via": self.via,
+            "latency_ms": round(float(self.latency_ms), 3),
+        }
+
+
+@dataclass(slots=True)
+class InterruptDecision:
+    """Decider classification of a real-time human utterance arriving while task(s) are running."""
+
+    utterance: str
+    intent: str = "chatter"  # from INTERRUPT_INTENTS
+    confidence: float = 0.0
+    confirm_approved: bool | None = None
+    target_task_id: str = ""
+    rationale: str = ""
+    via: str = ""
+    latency_ms: float = 0.0
+
+    def to_wire_dict(self) -> dict[str, Any]:
+        return {
+            "utterance": self.utterance,
+            "intent": self.intent,
+            "confidence": round(float(self.confidence), 4),
+            "confirm_approved": self.confirm_approved,
+            "target_task_id": self.target_task_id,
+            "rationale": self.rationale,
+            "via": self.via,
+            "latency_ms": round(float(self.latency_ms), 3),
+        }
+
+
+@dataclass(slots=True)
+class ReviewDecision:
+    """Decider checkpoint judgment for mid-task continue/promote/demote/replan/handoff."""
+
+    action: str = "continue"  # from REVIEW_ACTIONS
+    recommended_track: str = ""
+    recommended_scale: str = ""
+    recommended_workers: int = 1
+    needs_visual: bool = False
+    confidence: float = 0.0
+    reason: str = ""
+    suppressed_by_hysteresis: bool = False
+    via: str = ""
+    latency_ms: float = 0.0
+
+    def to_wire_dict(self) -> dict[str, Any]:
+        return {
+            "action": self.action,
+            "recommended_track": self.recommended_track,
+            "recommended_scale": self.recommended_scale,
+            "recommended_workers": int(self.recommended_workers),
+            "needs_visual": bool(self.needs_visual),
+            "confidence": round(float(self.confidence), 4),
+            "reason": self.reason,
+            "suppressed_by_hysteresis": bool(self.suppressed_by_hysteresis),
+            "via": self.via,
+            "latency_ms": round(float(self.latency_ms), 3),
+        }
+
+
+@dataclass(slots=True)
+class TaskEvent:
+    """Async event emitted by TaskSupervisor for Live voice narration, MCP polling, and telemetry."""
+
+    kind: str  # "task_started" | "topology_changed" | "phase_changed" | "fact_recorded" | "confirm_requested" | "confirm_resolved" | "steer_injected" | "external_handoff" | "task_completed" | "task_failed" | "task_aborted"
+    task_id: str
+    message: str = ""
+    payload: dict[str, Any] = field(default_factory=dict)
+    timestamp: float = field(default_factory=time.time)
+
+    def to_wire_dict(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "task_id": self.task_id,
+            "message": self.message,
+            "payload": dict(self.payload),
+            "timestamp": round(float(self.timestamp), 3),
+        }
+
+
+@dataclass(slots=True)
+class TaskLedger:
+    """Single Source of Truth decoupled from Live WebSocket lifetime for lossless cross-track handoffs."""
+
+    task_id: str
+    goal: str
+    active_topology: TopologySpec
+    plan: ExecutionPlan
+    state: str = "queued"  # from TASK_STATES
+    constraints: list[str] = field(default_factory=list)
+    facts: list[str] = field(default_factory=list)
+    pending_steers: list[dict[str, Any]] = field(default_factory=list)
+    pending_confirmations: list[dict[str, Any]] = field(default_factory=list)
+    leased_tabs: dict[str, str] = field(default_factory=dict)  # tab_id -> owner_id
+    transitions: list[TransitionRecord] = field(default_factory=list)
+    realizations: list[RealizationSignal] = field(default_factory=list)
+    step_count: int = 0
+    error_streak: int = 0
+    steps_since_last_review: int = 0
+    steps_since_last_transition: int = 0
+    last_review_ts: float = 0.0
+    last_transition_ts: float = 0.0
+    external_owner: str = ""
+    result_summary: str = ""
+    created_at: float = field(default_factory=time.time)
+    updated_at: float = field(default_factory=time.time)
+
+    def compact_summary(self) -> dict[str, Any]:
+        phase = self.plan.active_phase()
+        return {
+            "task_id": self.task_id,
+            "goal": self.goal,
+            "state": self.state,
+            "topology": self.active_topology.to_wire_dict(),
+            "plan_rev": self.plan.plan_rev,
+            "phase_index": self.plan.active_phase_index,
+            "phase_count": len(self.plan.phases),
+            "active_phase": phase.title if phase else "",
+            "remaining_subtasks": len(phase.subtasks) if phase else 0,
+            "step_count": self.step_count,
+            "error_streak": self.error_streak,
+            "facts_count": len(self.facts),
+            "recent_facts": list(self.facts[-5:]),
+            "pending_steers": len(self.pending_steers),
+            "pending_confirmations": sum(
+                1 for c in self.pending_confirmations if c.get("status") == "pending"
+            ),
+            "leased_tab_count": len(self.leased_tabs),
+            "transitions_count": len(self.transitions),
+            "external_owner": self.external_owner,
+        }
+
+    def to_wire_dict(self) -> dict[str, Any]:
+        return {
+            "task_id": self.task_id,
+            "goal": self.goal,
+            "state": self.state,
+            "constraints": list(self.constraints),
+            "active_topology": self.active_topology.to_wire_dict(),
+            "plan": self.plan.to_wire_dict(),
+            "facts": list(self.facts),
+            "pending_steers": [dict(s) for s in self.pending_steers],
+            "pending_confirmations": [dict(c) for c in self.pending_confirmations],
+            "leased_tabs": dict(self.leased_tabs),
+            "transitions": [t.to_wire_dict() for t in self.transitions],
+            "realizations": [r.to_wire_dict() for r in self.realizations[-20:]],
+            "step_count": int(self.step_count),
+            "error_streak": int(self.error_streak),
+            "external_owner": self.external_owner,
+            "result_summary": self.result_summary,
+            "created_at": round(float(self.created_at), 3),
+            "updated_at": round(float(self.updated_at), 3),
+        }
+
+
+
 @runtime_checkable
 class OSDriver(Protocol):
     """Cross-platform OS perception & actuation boundary (macOS, Windows, Linux/Omarchy)."""

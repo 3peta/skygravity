@@ -60,6 +60,7 @@ class LiveSessionRunner:
             "audio_out_chunks": 0,
             "barge_ins": 0,
             "rotations": 0,
+            "supervisor_events": 0,
         }
         if stop_event is not None and stop_event.is_set():
             return telemetry
@@ -171,6 +172,39 @@ class LiveSessionRunner:
                             if internal_stop.is_set():
                                 return
 
+            async def _supervisor_pump() -> None:
+                sup = getattr(self.orch, "supervisor", None)
+                if sup is None:
+                    return
+                queue = sup.events.subscribe()
+                notify_kinds = {
+                    "topology_changed",
+                    "confirm_requested",
+                    "external_handoff",
+                    "task_completed",
+                    "task_failed",
+                    "task_aborted",
+                }
+                try:
+                    while not internal_stop.is_set() and self.orch.state != SessionState.TERMINATED:
+                        try:
+                            ev = await asyncio.wait_for(queue.get(), timeout=0.25)
+                        except asyncio.TimeoutError:
+                            continue
+                        telemetry["supervisor_events"] += 1
+                        if ev.kind not in notify_kinds or not self.client.connected:
+                            continue
+                        notice = (
+                            f"[TaskUpdate kind={ev.kind} task_id={ev.task_id}] {ev.message}"
+                        )
+                        try:
+                            await self.client.send_text_command(notice)
+                        except (RuntimeError, ConnectionError):
+                            if internal_stop.is_set():
+                                return
+                finally:
+                    sup.events.unsubscribe(queue)
+
             async def _event_pump() -> None:
                 try:
                     while not internal_stop.is_set() and self.orch.state != SessionState.TERMINATED:
@@ -218,6 +252,7 @@ class LiveSessionRunner:
             tasks: list[asyncio.Task[Any]] = [
                 asyncio.create_task(_mic_pump(), name="skygravity_mic_pump"),
                 asyncio.create_task(_scene_pump(), name="skygravity_scene_pump"),
+                asyncio.create_task(_supervisor_pump(), name="skygravity_supervisor_pump"),
                 asyncio.create_task(_event_pump(), name="skygravity_event_pump"),
             ]
             if stop_event is not None:

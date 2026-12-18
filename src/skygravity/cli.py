@@ -108,7 +108,8 @@ def run_doctor(platform: str = "auto") -> dict[str, Any]:
     )
 
     routing_summary: dict[str, dict[str, Any]] = {}
-    for role in ("live", "decider", "grounder", "planner"):
+    doctor_roles = ("live", "decider", "grounder", "leader", "worker", "planner")
+    for role in doctor_roles:
         ep = cfg.resolve_role_endpoint(role)
         routing_summary[role] = {
             "spec": f"{ep.provider}:{ep.model}",
@@ -123,7 +124,7 @@ def run_doctor(platform: str = "auto") -> dict[str, Any]:
             "ok": routing_ok,
             "detail": ", ".join(
                 f"{r}={routing_summary[r]['spec']}({'ready' if routing_summary[r]['ready'] else 'missing_key'})"
-                for r in ("live", "decider", "grounder", "planner")
+                for r in ("live", "decider", "grounder", "leader", "worker")
             ),
             "fix": (
                 ""
@@ -708,7 +709,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--live-model", default="", help="Override live voice model (e.g. openai:gpt-4o-realtime-preview)")
     p_run.add_argument("--decider", default="", help="Override decider model (e.g. openai:gpt-4o-mini, ollama:qwen2.5:7b, offline)")
     p_run.add_argument("--grounder", default="", help="Override grounder model (e.g. openai:gpt-4o-mini, ollama:qwen2.5vl:7b)")
-    p_run.add_argument("--planner", default="", help="Override --goal planner model (e.g. openrouter:anthropic/claude-sonnet-4-6)")
+    p_run.add_argument("--leader", default="", help="Override leader model (default: gemini-4-neon; e.g. anthropic:claude-sonnet-4-6)")
+    p_run.add_argument("--worker", default="", help="Override worker model (default: gemini-4-hydrogen; e.g. openai:gpt-4o-mini)")
+    p_run.add_argument("--planner", default="", help="Override legacy --goal planner/fallback model (e.g. openrouter:anthropic/claude-sonnet-4-6)")
+    p_run.add_argument(
+        "--track",
+        default="",
+        choices=["", "auto", "reflex_live", "solo_worker", "leader_workers", "external_agent"],
+        help="Execution track override for v0.3 TaskSupervisor (default: config.default_track='auto')",
+    )
     p_run.add_argument(
         "--mode",
         default=None,
@@ -898,6 +907,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             cfg.models.grounder_model = args.grounder
         if args.planner:
             cfg.models.fallback_planner_model = args.planner
+            if not args.leader:
+                cfg.models.leader_model = args.planner
+        if args.leader:
+            cfg.models.leader_model = args.leader
+        if args.worker:
+            cfg.models.worker_model = args.worker
+        if args.track:
+            cfg.default_track = args.track
         driver = create_os_driver(args.platform)
         orch = SkyGravityOrchestrator(config=cfg, driver=driver)
         try:
@@ -917,15 +934,26 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return 0 if all_ok else 1
 
             if args.goal:
-                res = asyncio.run(
-                    orch.run_goal(
-                        args.goal,
-                        max_steps=args.max_steps,
-                        mode=args.mode,
-                        preflight_triage=not bool(args.no_triage),
-                        max_workers=args.max_workers,
+                if args.track:
+                    res = asyncio.run(
+                        orch.run_task(
+                            args.goal,
+                            forced_track=args.track,
+                            max_steps=args.max_steps,
+                            max_workers=args.max_workers,
+                            mode=args.mode,
+                        )
                     )
-                )
+                else:
+                    res = asyncio.run(
+                        orch.run_goal(
+                            args.goal,
+                            max_steps=args.max_steps,
+                            mode=args.mode,
+                            preflight_triage=not bool(args.no_triage),
+                            max_workers=args.max_workers,
+                        )
+                    )
                 if args.json:
                     print(json.dumps(res, ensure_ascii=False, indent=2))
                 else:
