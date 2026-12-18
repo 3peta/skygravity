@@ -414,14 +414,18 @@ class SkyGravityOrchestrator(_OrchestratorTabMixin, _OrchestratorDecisionMixin, 
         region: BBoxPx | None = None,
         node_id: str | None = None,
         bind_active: bool = False,
+        fixed_url_read: bool = False,
+        cdp_override: Any = None,
     ) -> tuple[Observation, SceneDelta]:
         """Observe a specific CDP tab in its isolated TabSession without stealing focus."""
         t0 = time.perf_counter()
-        cdp = await self._get_cdp_async(ensure_started=True)
+        cdp = cdp_override if cdp_override is not None else await self._get_cdp_async(ensure_started=True)
         if cdp is None or not callable(getattr(cdp, "resolve_tab", None)):
             raise RuntimeError("CDP bridge unavailable for tab observation")
 
         tab = await asyncio.to_thread(cdp.resolve_tab, tab_ref)
+        if tab is None and fixed_url_read:
+            tab = await asyncio.to_thread(cdp.resolve_tab, tab_ref, force=True)
         if tab is None:
             raise KeyError(f"Tab not found: {tab_ref!r}")
 
@@ -440,17 +444,26 @@ class SkyGravityOrchestrator(_OrchestratorTabMixin, _OrchestratorDecisionMixin, 
                 "max_nodes": 250,
                 "tab_id": tab.tab_id,
             }
-            if tab.url:
+            if tab.url and not fixed_url_read:
                 tab_root, tab_excludes = self._resolve_cdp_scope(tab.url)
                 if tab_root or tab_excludes:
                     read_kwargs["root_selector"] = tab_root
                     read_kwargs["exclude_selectors"] = tab_excludes
-            raw_nodes = await asyncio.to_thread(cdp.read_dom_nodes, **read_kwargs)
+            page_info: dict[str, str] = {}
+            read_cancel = threading.Event() if fixed_url_read else None
+            if fixed_url_read:
+                read_kwargs.update(resolved_tab=tab, ready_timeout_s=8.0,
+                                   ready_cancel=read_cancel, page_info=page_info)
+            try:
+                raw_nodes = await asyncio.to_thread(cdp.read_dom_nodes, **read_kwargs)
+            finally:
+                if read_cancel is not None:
+                    read_cancel.set()
 
             frame: Frame | None = None
             changed_frac = 0.0
             diff_box: BBoxPx | None = None
-            need_shot = include_frame or (not raw_nodes)
+            need_shot = not fixed_url_read and (include_frame or not raw_nodes)
             if need_shot:
                 shot = await asyncio.to_thread(
                     cdp.capture_tab_screenshot,
@@ -465,8 +478,8 @@ class SkyGravityOrchestrator(_OrchestratorTabMixin, _OrchestratorDecisionMixin, 
                 if (diff_box is not None and changed_frac > 0.0005 and diff_box.w >= 12 and diff_box.h >= 12)
                 else None
             )
-            eff_title = (raw_nodes[0].window_title if raw_nodes else "") or tab.title
-            eff_url = (raw_nodes[0].page_url if raw_nodes else "") or tab.url
+            eff_title = (raw_nodes[0].window_title if raw_nodes else "") or page_info.get("title") or tab.title
+            eff_url = (raw_nodes[0].page_url if raw_nodes else "") or page_info.get("url") or tab.url
             frame_dhash = frame.dhash if frame is not None else 0
 
             delta = session.scene_graph.ingest_ax(
@@ -557,6 +570,14 @@ class SkyGravityOrchestrator(_OrchestratorTabMixin, _OrchestratorDecisionMixin, 
             obs.page_url = session.scene_graph.page_url
             obs.tab_id = tab.tab_id
             return (obs, delta)
+
+    async def observe_fixed_url(self, tab_id: str, *, owner_id: str, cdp: Any) -> Observation:
+        """Read initial page labels without plan, actions, or screenshot fallback."""
+        lease = self._get_active_lease(tab_id)
+        if lease is None or lease.owner_id != owner_id:
+            raise RuntimeError("A matching worker tab lease is required")
+        obs, _ = await self._observe_cdp_tab(tab_id, fixed_url_read=True, cdp_override=cdp)
+        return obs
 
     async def observe(
         self,

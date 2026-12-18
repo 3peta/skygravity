@@ -1411,6 +1411,11 @@ class ChatPlannerClient:
                     "max_tokens": 512,
                     "response_format": {"type": "json_object"},
                 }
+                if self.provider == "openai" and self.model.startswith("gpt-6"):
+                    body.pop("temperature")
+                    body.pop("max_tokens")
+                    body["max_completion_tokens"] = 2048
+                    body["reasoning_effort"] = "low"
                 try:
                     raw = await _post_json_with_headers(url, body, headers, eff_timeout, self._http_post)
                 except Exception as exc:

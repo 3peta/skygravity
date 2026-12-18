@@ -365,6 +365,8 @@ class SkyGravityIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 {
                     "sky_observe",
                     "sky_tabs",
+                    "sky_batch",
+                    "sky_feed",
                     "sky_diff",
                     "sky_act",
                     "sky_guide",

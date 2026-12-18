@@ -103,6 +103,8 @@ _DOM_EXTRACT_JS = r"""
   const seen = new Set();
   const usedRefs = new Set();
   const nodes = [];
+  const textNodes = [];
+  const textSelector = 'th, td, dt, dd, p, [role="cell"], [role="gridcell"], [role="columnheader"], [role="rowheader"], [role="status"]';
 
   const getDeepActive = (doc) => {
     let a = doc ? doc.activeElement : null;
@@ -181,7 +183,10 @@ _DOM_EXTRACT_JS = r"""
       } catch (_) {
         matched = false;
       }
-      if (!matched) continue;
+      // Reserve the original node budget for controls even on large tables.
+      const passive = !matched && textNodes.length < maxNodes && el.matches(textSelector);
+      if (!matched && !passive) continue;
+      if (passive && (el.isContentEditable || el.closest(selector) || el.querySelector(selector))) continue;
 
       const r = el.getBoundingClientRect();
       if (!r || r.width < 2 || r.height < 2) continue;
@@ -248,7 +253,8 @@ _DOM_EXTRACT_JS = r"""
         }
       }
 
-      nodes.push({
+      const target = passive ? textNodes : nodes;
+      target.push({
         ref,
         raw_role: rawRole,
         label,
@@ -272,7 +278,7 @@ _DOM_EXTRACT_JS = r"""
     url: location.href || '',
     viewport: [vw, vh],
     screen_origin: [winX + chromeLeft, winY + chromeTop],
-    nodes
+    nodes: nodes.concat(textNodes.slice(0, maxNodes - nodes.length))
   };
 })()
 """

@@ -542,18 +542,65 @@ class CDPBrowserBridge:
 
         return (False, f"wait_for_load({mode}) timed out after {timeout_s:.1f}s (last={last_state})")
 
+    def create_ephemeral_context(self) -> str:
+        """Create a fresh, non-default browser context for one managed job."""
+        if not self.enabled:
+            raise RuntimeError("CDP bridge unavailable")
+        browser_ws = self._get_browser_ws_url()
+        if not browser_ws:
+            raise RuntimeError("Browser CDP endpoint required for tab isolation")
+        result = self._call_cdp(
+            browser_ws, "Target.createBrowserContext", {"disposeOnDetach": True},
+            timeout=max(1.5, self.timeout_s * 5.0),
+        )
+        context_id = str(result.get("browserContextId") or "")
+        if not context_id:
+            raise RuntimeError("CDP returned no isolated context ID")
+        return context_id
+
+    def dispose_ephemeral_context(self, context_id: str) -> None:
+        """Acknowledge disposal or raise; never hide uncertain cleanup."""
+        if not context_id:
+            raise ValueError("Browser context ID required")
+        browser_ws = self._get_browser_ws_url()
+        if not browser_ws:
+            raise RuntimeError("Browser CDP endpoint unavailable during context disposal")
+        self._call_cdp(
+            browser_ws, "Target.disposeBrowserContext", {"browserContextId": context_id},
+            timeout=max(1.5, self.timeout_s * 5.0),
+        )
+        self.invalidate_cache()
+
     def _create_target_raw(
         self,
         clean_url: str,
         *,
         background: bool,
         new_window: bool = False,
+        browser_context_id: str | None = None,
     ) -> tuple[str, dict[str, Any] | None, str]:
         created_id = ""
         created_dict: dict[str, Any] | None = None
         target_params: dict[str, Any] = {"url": clean_url, "background": bool(background)}
         if new_window:
             target_params["newWindow"] = True
+
+        if browser_context_id:
+            # The legacy HTTP endpoint creates targets in the default context.
+            # Never fall back to it for an isolated job.
+            browser_ws = self._get_browser_ws_url()
+            if not browser_ws:
+                return ("", None, "Browser CDP endpoint required for tab isolation")
+            target_params["browserContextId"] = browser_context_id
+            try:
+                result = self._call_cdp(
+                    browser_ws, "Target.createTarget", target_params,
+                    timeout=max(1.5, self.timeout_s * 5.0),
+                )
+            except Exception:
+                return ("", None, "Failed to create isolated tab")
+            target_id = str(result.get("targetId") or "")
+            return (target_id, None, "" if target_id else "CDP returned no isolated tab ID")
 
         # Prefer browser-level Target.createTarget when available (native background/newWindow flags & fast batching)
         if not self._custom_http_request:
@@ -609,6 +656,7 @@ class CDPBrowserBridge:
         wait_until: str = "none",
         wait_timeout_s: float = 8.0,
         new_window: bool = False,
+        browser_context_id: str | None = None,
     ) -> tuple[bool, BrowserTab | None, str]:
         """Open a new browser tab via CDP (enforces `max_tabs`, supports background, `new_window`, & `wait_until`)."""
         if not self.enabled:
@@ -619,16 +667,20 @@ class CDPBrowserBridge:
 
         clean_url = (url or "about:blank").strip() or "about:blank"
         prev_active = self._active_tab_id
+        context_arg = {"browser_context_id": browser_context_id} if browser_context_id else {}
         created_id, created_dict, err = self._create_target_raw(
             clean_url,
             background=background,
             new_window=new_window,
+            **context_arg,
         )
         if not created_id:
             return (False, None, err or "cdp new_tab did not return a target ID")
 
         self.invalidate_cache()
-        if background and prev_active:
+        if browser_context_id and background:
+            self._active_tab_id = prev_active
+        elif background and prev_active:
             self._active_tab_id = prev_active
             if created_dict is not None:
                 try:
@@ -1011,6 +1063,10 @@ class CDPBrowserBridge:
         root_selector: str | None = None,
         exclude_selectors: Sequence[str] | None = None,
         tab_id: str | int | None = None,
+        resolved_tab: BrowserTab | None = None,
+        ready_timeout_s: float | None = None,
+        ready_cancel: threading.Event | None = None,
+        page_info: dict[str, str] | None = None,
     ) -> list[RawAXNode]:
         """Extract visible DOM nodes from a Chromium tab (active or background `tab_id`) as RawAXNodes."""
         if not self.enabled:
@@ -1022,13 +1078,9 @@ class CDPBrowserBridge:
         if tab_id is None and (app_name or win_title) and not is_chromium_browser(app_name, win_title):
             return []
 
-        ok, _, pages = self.probe()
-        if not ok or not pages:
-            return []
-        if tab_id is not None:
-            resolved_tab = self.resolve_tab(tab_id, active_window=active)
-            if resolved_tab is None:
-                return []
+        if resolved_tab is not None:
+            if tab_id != resolved_tab.tab_id:
+                raise ValueError("Resolved CDP tab does not match the requested tab")
             target = {
                 "id": resolved_tab.tab_id,
                 "title": resolved_tab.title,
@@ -1036,12 +1088,26 @@ class CDPBrowserBridge:
                 "webSocketDebuggerUrl": resolved_tab.ws_url,
             }
         else:
-            if not win_title and self._active_tab_id:
-                target = next((p for p in pages if str(p.get("id") or "") == self._active_tab_id), None)
-                if target is None:
-                    target = self.match_target(pages, win_title)
+            ok, _, pages = self.probe()
+            if not ok or not pages:
+                return []
+            if tab_id is not None:
+                resolved_tab = self.resolve_tab(tab_id, active_window=active)
+                if resolved_tab is None:
+                    return []
+                target = {
+                    "id": resolved_tab.tab_id,
+                    "title": resolved_tab.title,
+                    "url": resolved_tab.url,
+                    "webSocketDebuggerUrl": resolved_tab.ws_url,
+                }
             else:
-                target = self.match_target(pages, win_title)
+                if not win_title and self._active_tab_id:
+                    target = next((p for p in pages if str(p.get("id") or "") == self._active_tab_id), None)
+                    if target is None:
+                        target = self.match_target(pages, win_title)
+                else:
+                    target = self.match_target(pages, win_title)
         if target is None:
             return []
         ws_url = str(target.get("webSocketDebuggerUrl") or "")
@@ -1050,32 +1116,64 @@ class CDPBrowserBridge:
         target_id = str(target.get("id") or "")
         self.last_ws_url = ws_url
 
-        eff_root = self._root_selector if root_selector is None else str(root_selector or "").strip()
-        eff_excludes = (
-            list(self._exclude_selectors)
-            if exclude_selectors is None
-            else [str(s).strip() for s in exclude_selectors if str(s).strip()]
-        )
-        if not eff_root and not eff_excludes and self._scope_resolver is not None:
-            target_url = str(target.get("url") or "")
-            if target_url:
+        def extraction_expression(page_url: str, require_ready: bool) -> str:
+            eff_root = self._root_selector if root_selector is None else str(root_selector or "").strip()
+            eff_excludes = (
+                list(self._exclude_selectors)
+                if exclude_selectors is None
+                else [str(s).strip() for s in exclude_selectors if str(s).strip()]
+            )
+            if not eff_root and not eff_excludes and self._scope_resolver is not None and page_url:
                 try:
-                    res_root, res_excludes = self._scope_resolver(target_url)
+                    res_root, res_excludes = self._scope_resolver(page_url)
                     eff_root = str(res_root or "").strip()
                     eff_excludes = [str(s).strip() for s in res_excludes if str(s).strip()]
                 except Exception:
                     pass
+            expression = (
+                _DOM_EXTRACT_JS.replace("__MAX_NODES__", str(max(1, int(max_nodes))))
+                .replace("__ROOT_SELECTOR__", json.dumps(eff_root))
+                .replace("__EXCLUDE_SELECTORS__", json.dumps(eff_excludes))
+            ).strip().removesuffix(";")
+            if not require_ready:
+                return expression
+            return (
+                "(() => { const ready = document.readyState;"
+                "if (!/^https?:$/.test(location.protocol) || "
+                "(ready !== 'interactive' && ready !== 'complete')) return null;"
+                f"if (location.href !== {json.dumps(page_url)}) "
+                "return {scope_changed: true, url: location.href};"
+                f"return {expression}; }})()"
+            )
 
-        expr = (
-            _DOM_EXTRACT_JS.replace("__MAX_NODES__", str(max(1, int(max_nodes))))
-            .replace("__ROOT_SELECTOR__", json.dumps(eff_root))
-            .replace("__EXCLUDE_SELECTORS__", json.dumps(eff_excludes))
-        )
-        try:
-            data = self._eval_js(ws_url, expr, max(0.8, self.timeout_s * 3.0))
-        except Exception as exc:
-            self.last_error = f"{type(exc).__name__}: {exc}"
-            return []
+        target_url = str(target.get("url") or "")
+        expr = extraction_expression(target_url, ready_timeout_s is not None)
+        if ready_timeout_s is not None:
+            # An already loaded document requires one CDP evaluation, not two.
+            deadline = time.monotonic() + max(0.2, ready_timeout_s)
+            while True:
+                if ready_cancel is not None and ready_cancel.is_set():
+                    raise TimeoutError("Page read cancelled")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Page load timed out")
+                try:
+                    data = self._eval_js(ws_url, expr, min(1.5, max(0.2, remaining)))
+                except (OSError, TimeoutError, ConnectionError):
+                    data = None
+                if isinstance(data, dict):
+                    if data.get("scope_changed") is True:
+                        target_url = str(data.get("url") or "")
+                        expr = extraction_expression(target_url, True)
+                        continue
+                    break
+                time.sleep(min(0.04, max(0, deadline - time.monotonic())))
+        else:
+            try:
+                data = self._eval_js(ws_url, expr, max(0.8, self.timeout_s * 3.0))
+            except Exception as exc:
+                self.last_error = f"{type(exc).__name__}: {exc}"
+                return []
 
         if not isinstance(data, dict):
             return []
@@ -1105,6 +1203,10 @@ class CDPBrowserBridge:
         pid = int(active.get("pid") or 0)
         page_title = clean_ui_text(str(data.get("title") or target.get("title") or win_title))
         page_url = str(data.get("url") or target.get("url") or "")
+
+        if page_info is not None:
+            page_info["title"] = page_title
+            page_info["url"] = page_url
 
         out: list[RawAXNode] = []
         for idx, item in enumerate(raw_items[:max_nodes]):
@@ -1154,16 +1256,21 @@ class CDPBrowserBridge:
             )
         return out
 
-    def _dispatch_trusted_mouse_click(self, ws_url: str, x: float, y: float, *, double: bool = False) -> tuple[bool, str]:
+    def _dispatch_trusted_mouse_click(
+        self, ws_url: str, x: float, y: float, *, double: bool = False, hidden: bool = False
+    ) -> tuple[bool, str]:
         clicks = 2 if double else 1
         timeout = max(0.8, self.timeout_s * 3.0)
         try:
-            self._call_cdp(
-                ws_url,
-                "Input.dispatchMouseEvent",
-                {"type": "mouseMoved", "x": float(x), "y": float(y)},
-                timeout=timeout,
-            )
+            # Hidden tabs can defer mouse movement acknowledgements until the next paint.
+            # Press and release already carry the target coordinates.
+            if not hidden:
+                self._call_cdp(
+                    ws_url,
+                    "Input.dispatchMouseEvent",
+                    {"type": "mouseMoved", "x": float(x), "y": float(y)},
+                    timeout=timeout,
+                )
             for c in range(1, clicks + 1):
                 self._call_cdp(
                     ws_url,
@@ -1297,6 +1404,7 @@ class CDPBrowserBridge:
         return {{
           ok: true,
           detail: 'cdp_trusted_coords',
+          hidden: document.hidden,
           trusted_xy: [ox + r.left + r.width / 2, oy + r.top + r.height / 2]
         }};
       }}
@@ -1354,11 +1462,45 @@ class CDPBrowserBridge:
                             float(xy[0]),
                             float(xy[1]),
                             double=(verb == "double"),
+                            hidden=res.get("hidden") is True,
                         )
                 return (bool(res.get("ok")), str(res.get("detail") or ""))
             return (False, f"cdp returned unexpected payload: {res!r}")
         except Exception as exc:
             return (False, f"cdp error: {exc}")
+
+    def refresh_fixed_source(self, tab_id: str, url: str, cancel: threading.Event) -> bool:
+        """Observe a fresh, committed main document for a previously validated source."""
+        tab = self.resolve_tab(tab_id)
+        if tab is None or tab.tab_id != tab_id or not tab.ws_url:
+            return False
+        ws = tab.ws_url
+        try:
+            # Do not let a warm HTTP cache hide a changed source.
+            for command, params in (
+                ("Network.setCacheDisabled", {"cacheDisabled": True}),
+                ("Network.setBypassServiceWorker", {"bypass": True}),
+            ):
+                if cancel.is_set():
+                    return False
+                self._call_cdp(ws, command, params, timeout=1.0)
+            if cancel.is_set():
+                return False
+            result = self._call_cdp(ws, "Page.navigate", {"url": url}, timeout=2.0)
+            loader = result.get("loaderId")
+            if result.get("errorText") or result.get("isDownload") or not loader:
+                return False
+            deadline = time.monotonic() + 4.0
+            while not cancel.is_set() and time.monotonic() < deadline:
+                tree = self._call_cdp(ws, "Page.getFrameTree", timeout=1.0)
+                frame = tree.get("frameTree", {}).get("frame", {})
+                if frame.get("loaderId") == loader:
+                    self.invalidate_cache()
+                    return True
+                time.sleep(0.04)
+        except Exception:
+            pass
+        return False
 
     def navigate(
         self,

@@ -611,6 +611,30 @@ class OpenAIRealtimeLiveTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ChatPlannerAndRunGoalTests(unittest.IsolatedAsyncioTestCase):
+    async def test_gpt_6_terra_planner_uses_completion_tokens(self) -> None:
+        def planner_post(url: str, body: dict[str, Any], headers: dict[str, str], timeout_s: float) -> dict[str, Any]:
+            self.assertEqual(body["model"], "gpt-6.1-terra")
+            self.assertNotIn("max_tokens", body)
+            self.assertNotIn("temperature", body)
+            self.assertEqual(body["max_completion_tokens"], 2048)
+            self.assertEqual(body["reasoning_effort"], "low")
+            return {"choices": [{"message": {"content": '{"done":true,"summary":"Ready","lines":[]}'}}]}
+
+        planner = ChatPlannerClient(
+            protocol="openai_compat",
+            provider="openai",
+            model="gpt-6.1-terra",
+            http_post=planner_post,
+        )
+        orch = SkyGravityOrchestrator(
+            config=SkyGravityConfig(default_mode=ActionMode.BACKGROUND),
+            driver=MockOSDriver(),
+            decider=OfflineHeuristicDecider(),
+        )
+        result = await orch.run_goal("Report readiness", max_steps=1, planner=planner)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["done"])
+
     async def test_run_goal_e2e_zero_image_step2_and_safety_gate_publish_block(self) -> None:
         driver = MockOSDriver()
         decider_calls: list[dict[str, Any]] = []
