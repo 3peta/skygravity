@@ -511,9 +511,13 @@ class SceneGraph:
                 canvas_dirty_rect=canvas_dirty_rect,
             )
 
+        # Window title is wire metadata even when the node set is unchanged.
+        window_changed = eff_win != self._last_emitted_window
+
         # Scroll/animation storm debouncing
         if (
             not app_switched
+            and not window_changed
             and self._is_scroll_only_update(added, updated, removed)
             and (ts - self._last_emit_time) < scroll_debounce_s
         ):
@@ -536,7 +540,7 @@ class SceneGraph:
             transition = "modal_opened"
         elif had_modal and not has_modal:
             transition = "modal_closed"
-        elif added or removed:
+        elif window_changed or added or removed:
             transition = "elements_mutated"
         elif updated:
             if self._is_scroll_only_update(added, updated, removed):

@@ -144,6 +144,7 @@ class SkyGravityOrchestrator(_OrchestratorTabMixin, _OrchestratorDecisionMixin, 
         self.last_canvas_crop: Frame | None = None
 
         self._last_raw_nodes: list[RawAXNode] = []
+        self._last_ax_window: tuple[int, str, str, str] | None = None
         self._rev_node_snapshots: dict[int, dict[str, tuple[str, str, tuple[int, int]]]] = {}
         self._rev_order: deque[int] = deque(maxlen=64)
         self._pending_tool_tasks: dict[str, asyncio.Task[Any]] = {}
@@ -601,6 +602,7 @@ class SkyGravityOrchestrator(_OrchestratorTabMixin, _OrchestratorDecisionMixin, 
 
         active_app = str(active_win.get("app_name", "") or "")
         active_title = str(active_win.get("window_title", "") or "")
+        active_window = (pid, str(active_win.get("window_id") or ""), active_app, active_title)
         cdp = getattr(self.driver, "_cdp", None)
         if cdp is not None and callable(getattr(cdp, "set_page_scope", None)):
             same_win = (
@@ -637,8 +639,12 @@ class SkyGravityOrchestrator(_OrchestratorTabMixin, _OrchestratorDecisionMixin, 
                 else:
                     self.pid_limiter.record_success(pid, elapsed_ax)
             self._last_raw_nodes = list(raw_nodes)
-        else:
+            self._last_ax_window = active_window
+        elif self._last_ax_window == active_window:
             raw_nodes = self._last_raw_nodes
+        else:
+            # A throttled read must not attach the old window's AX nodes to the new frame.
+            raw_nodes = []
 
         canvas_rect = (
             diff_box

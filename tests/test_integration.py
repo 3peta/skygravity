@@ -26,6 +26,29 @@ from skygravity.runtime import SkyGravityMCPServer, SkyGravityOrchestrator
 
 
 class SkyGravityIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_throttled_ax_does_not_show_controls_from_previous_window(self) -> None:
+        driver = MockOSDriver()
+        driver.pid = 123
+        orch = SkyGravityOrchestrator(driver=driver)
+        self.addCleanup(orch.close)
+        orch.pid_limiter.max_hz = 0.01
+
+        original, _ = await orch.observe()
+        self.assertTrue(original.nodes)
+        same, _ = await orch.observe()
+        self.assertEqual(same.nodes, original.nodes)
+
+        # A second document can have the same title and process but a different window.
+        driver.window_id = "other-document"
+        driver._widgets[0].label = "Chapter Two"
+        throttled, _ = await orch.observe()
+        self.assertEqual(throttled.nodes, [])
+
+        # The next allowed AX capture repopulates the scene normally.
+        orch.pid_limiter.max_hz = 0
+        refreshed, _ = await orch.observe()
+        self.assertIn("Chapter Two", [node["label"] for node in refreshed.nodes])
+
     async def test_1_orchestrator_workflow_ax_fast_path_and_cropped_canvas_grounder(self) -> None:
         decider_calls: list[dict[str, Any]] = []
         grounder_calls: list[dict[str, Any]] = []

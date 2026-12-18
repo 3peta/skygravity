@@ -7,6 +7,7 @@ import tempfile
 import unittest
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 from skygravity.config import (
     SkyGravityConfig,
@@ -55,8 +56,14 @@ class TestSkyGravityConfig(unittest.TestCase):
         p_win = default_config_path("win32")
         self.assertTrue(str(p_win).endswith(os.path.join("SkyGravity", "config.toml")))
 
-        p_posix = default_config_path("linux")
-        self.assertTrue(str(p_posix).endswith(os.path.join(".config", "skygravity", "config.toml")))
+        with patch.dict(os.environ):
+            os.environ.pop("XDG_CONFIG_HOME", None)
+            p_posix = default_config_path("linux")
+            self.assertEqual(p_posix, Path.home() / ".config" / "skygravity" / "config.toml")
+
+            custom_dir = Path.home() / "skygravity-test-config"
+            os.environ["XDG_CONFIG_HOME"] = str(custom_dir)
+            self.assertEqual(default_config_path("linux"), custom_dir / "skygravity" / "config.toml")
 
     def test_load_config_toml_and_env_overrides(self):
         with tempfile.TemporaryDirectory() as tmpdir:

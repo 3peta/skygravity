@@ -131,6 +131,28 @@ class RoleAndRiskTests(unittest.TestCase):
 
 
 class SceneGraphTests(unittest.TestCase):
+    def test_window_title_change_emits_diff_even_without_node_changes(self) -> None:
+        sg = SceneGraph()
+        first = sg.ingest_ax([], (320, 200), app_name="Editor", window_title="Draft A", now=1.0)
+        renamed = sg.ingest_ax([], (320, 200), app_name="Editor", window_title="Draft B", now=1.05)
+        self.assertFalse(renamed.is_empty())
+        self.assertEqual((renamed.prev_rev, renamed.rev), (first.rev, first.rev + 1))
+        self.assertEqual(renamed.to_wire_dict()["window"], "Draft B")
+
+        same = sg.ingest_ax([], (320, 200), app_name="Editor", window_title="Draft B", now=1.10)
+        self.assertTrue(same.is_empty())
+        self.assertEqual(same.rev, renamed.rev)
+
+    def test_window_title_change_is_not_debounced_as_scroll(self) -> None:
+        sg = SceneGraph()
+        node = RawAXNode(role="button", raw_role="button", window_id="editor", label="Next page", bbox_px=BBoxPx(10, 10, 40, 20))
+        sg.ingest_ax([node], (320, 200), app_name="Editor", window_title="Draft A", now=1.0)
+        node.bbox_px = BBoxPx(10, 20, 40, 20)
+        renamed = sg.ingest_ax([node], (320, 200), app_name="Editor", window_title="Draft B", now=1.04)
+        self.assertFalse(renamed.is_empty())
+        self.assertEqual(renamed.to_wire_dict()["window"], "Draft B")
+        self.assertEqual(len(renamed.updated), 1)
+
     def test_stable_ids_persist_across_toast_insertion_and_disambiguate_duplicates(self) -> None:
         sg = SceneGraph()
         save_raw = RawAXNode(
