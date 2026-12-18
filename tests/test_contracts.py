@@ -76,6 +76,20 @@ class ContractsAndGrammarTests(unittest.TestCase):
         with self.assertRaises(CommandParseError):
             parse_command_line("click 420 310")
 
+    def test_invalid_circle_radius_is_a_command_parse_error(self) -> None:
+        with self.assertRaisesRegex(CommandParseError, "radius must be an integer"):
+            parse_command_line("circle #e_example broad")
+        self.assertEqual(parse_command_line("circle #e_example").radius, 28)
+        self.assertEqual(parse_command_line("circle #e_example 999").radius, 400)
+
+    def test_batch_parser_rejects_oversized_and_non_text_input(self) -> None:
+        lines = ["say update"] * 12
+        self.assertEqual(len(parse_command_batch([" ", *lines, ""])), 12)
+        with self.assertRaisesRegex(CommandParseError, "exceeds 12 commands"):
+            parse_command_batch([*lines, "say another update"])
+        with self.assertRaisesRegex(CommandParseError, "Each command line must be text"):
+            parse_command_batch(["say update", 5])
+
     def test_batch_parser_handles_markdown_bullets(self) -> None:
         cmds = parse_command_batch("- focus #e_search\n- fill #e_search \"Omarchy\"\n- press enter")
         self.assertEqual([c.verb for c in cmds], ["focus", "fill", "press"])

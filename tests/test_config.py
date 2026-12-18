@@ -7,6 +7,7 @@ import tempfile
 import unittest
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 from skygravity.config import (
     SkyGravityConfig,
@@ -51,12 +52,45 @@ class TestSkyGravityConfig(unittest.TestCase):
         r = repr(cfg)
         self.assertNotIn("secret-secret", r)
 
+    def test_endpoint_header_values_are_redacted_only_in_diagnostics(self):
+        cfg = SkyGravityConfig()
+        cfg.endpoints.decider.extra_headers = {
+            "Authorization": "synthetic-authorization",
+            "X-Custom-Key": "synthetic-custom-key",
+        }
+        public = cfg.to_public_dict(env={})
+        self.assertEqual(public["endpoints"]["decider"]["extra_headers"], {
+            "Authorization": "[redacted]",
+            "X-Custom-Key": "[redacted]",
+        })
+        endpoint = cfg.resolve_role_endpoint("decider", env={})
+        self.assertNotIn("synthetic-", repr(cfg))
+        self.assertNotIn("synthetic-", repr(cfg.endpoints.decider))
+        self.assertNotIn("synthetic-", repr(endpoint))
+        self.assertEqual(endpoint.extra_headers, cfg.endpoints.decider.extra_headers)
+        self.assertEqual(endpoint.extra_headers["X-Custom-Key"], "synthetic-custom-key")
+
     def test_default_config_path_platforms(self):
         p_win = default_config_path("win32")
         self.assertTrue(str(p_win).endswith(os.path.join("SkyGravity", "config.toml")))
 
-        p_posix = default_config_path("linux")
-        self.assertTrue(str(p_posix).endswith(os.path.join(".config", "skygravity", "config.toml")))
+        with patch.dict(os.environ):
+            os.environ.pop("XDG_CONFIG_HOME", None)
+            p_posix = default_config_path("linux")
+            self.assertEqual(p_posix, Path.home() / ".config" / "skygravity" / "config.toml")
+
+            custom_dir = Path.home() / "skygravity-test-config"
+            os.environ["XDG_CONFIG_HOME"] = str(custom_dir)
+            self.assertEqual(default_config_path("linux"), custom_dir / "skygravity" / "config.toml")
+
+    def test_injected_env_controls_default_config_location(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            conf = Path(tmpdir) / "skygravity" / "config.toml"
+            conf.parent.mkdir()
+            conf.write_text("max_fps = 2.5", encoding="utf-8")
+            with patch("skygravity.config.sys.platform", "linux"):
+                cfg = load_config(env={"XDG_CONFIG_HOME": tmpdir})
+            self.assertEqual(cfg.max_fps, 2.5)
 
     def test_load_config_toml_and_env_overrides(self):
         with tempfile.TemporaryDirectory() as tmpdir:

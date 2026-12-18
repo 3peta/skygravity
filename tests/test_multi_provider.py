@@ -10,12 +10,14 @@ import http.server
 import io
 import json
 import math
+import sys
 import tempfile
 import threading
 import unittest
 import urllib.error
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from skygravity.cli import main as cli_main, run_doctor
 from skygravity.config import SkyGravityConfig, load_config, parse_model_spec
@@ -136,47 +138,57 @@ extra_headers = { "X-Custom" = "local" }
                 encoding="utf-8",
             )
 
-            env = {"XDG_CONFIG_HOME": str(xdg_dir)}
-            cfg = load_config(toml_path, env=env)
+            appdata = Path(tmpdir) / "appdata"
+            win_dir = appdata / "SkyGravity"
+            win_dir.mkdir(parents=True)
+            (win_dir / "env").write_bytes(env_file.read_bytes())
+            env = {"XDG_CONFIG_HOME": str(xdg_dir), "APPDATA": str(appdata)}
+            for platform in ("linux", "win32"):
+                with (
+                    self.subTest(platform=platform),
+                    mock.patch("skygravity.config.sys", mock.Mock(wraps=sys, platform=platform)),
+                    mock.patch.dict("os.environ", env, clear=True),
+                ):
+                    cfg = load_config(toml_path, env=env)
 
-            live_ep = cfg.resolve_role_endpoint("live", env=env)
-            self.assertEqual(live_ep.provider, "openai")
-            self.assertEqual(live_ep.protocol, "openai_compat")
-            self.assertEqual(live_ep.model, "gpt-4o-realtime-preview")
-            self.assertEqual(live_ep.base_url, "https://api.openai.com/v1")
-            self.assertTrue(live_ep.has_api_key)
-            self.assertFalse(live_ep.keyless_allowed)
-            self.assertEqual(live_ep.api_key(env), "test_key_openai_secret")
+                    live_ep = cfg.resolve_role_endpoint("live", env=env)
+                    self.assertEqual(live_ep.provider, "openai")
+                    self.assertEqual(live_ep.protocol, "openai_compat")
+                    self.assertEqual(live_ep.model, "gpt-4o-realtime-preview")
+                    self.assertEqual(live_ep.base_url, "https://api.openai.com/v1")
+                    self.assertTrue(live_ep.has_api_key)
+                    self.assertFalse(live_ep.keyless_allowed)
+                    self.assertEqual(live_ep.api_key(env), "test_key_openai_secret")
 
-            dec_ep = cfg.resolve_role_endpoint("decider", env=env)
-            self.assertEqual(dec_ep.provider, "ollama")
-            self.assertEqual(dec_ep.protocol, "openai_compat")
-            self.assertEqual(dec_ep.model, "qwen2.5:7b")
-            self.assertEqual(dec_ep.base_url, "http://127.0.0.1:11434/v1")
-            self.assertTrue(dec_ep.keyless_allowed)
-            self.assertFalse(dec_ep.use_logprobs)
-            self.assertEqual(dec_ep.extra_headers, {"X-Custom": "local"})
+                    dec_ep = cfg.resolve_role_endpoint("decider", env=env)
+                    self.assertEqual(dec_ep.provider, "ollama")
+                    self.assertEqual(dec_ep.protocol, "openai_compat")
+                    self.assertEqual(dec_ep.model, "qwen2.5:7b")
+                    self.assertEqual(dec_ep.base_url, "http://127.0.0.1:11434/v1")
+                    self.assertTrue(dec_ep.keyless_allowed)
+                    self.assertFalse(dec_ep.use_logprobs)
+                    self.assertEqual(dec_ep.extra_headers, {"X-Custom": "local"})
 
-            grd_ep = cfg.resolve_role_endpoint("grounder", env=env)
-            self.assertEqual(grd_ep.provider, "anthropic")
-            self.assertEqual(grd_ep.protocol, "anthropic")
-            self.assertEqual(grd_ep.model, "claude-haiku-4-5")
-            self.assertEqual(grd_ep.api_key(env), "test_key_ant_secret")
+                    grd_ep = cfg.resolve_role_endpoint("grounder", env=env)
+                    self.assertEqual(grd_ep.provider, "anthropic")
+                    self.assertEqual(grd_ep.protocol, "anthropic")
+                    self.assertEqual(grd_ep.model, "claude-haiku-4-5")
+                    self.assertEqual(grd_ep.api_key(env), "test_key_ant_secret")
 
-            pln_ep = cfg.resolve_role_endpoint("planner", env=env)
-            self.assertEqual(pln_ep.provider, "openrouter")
-            self.assertEqual(pln_ep.model, "anthropic/claude-sonnet-4-6")
-            self.assertEqual(pln_ep.api_key(env), "test_key_or_secret")
+                    pln_ep = cfg.resolve_role_endpoint("planner", env=env)
+                    self.assertEqual(pln_ep.provider, "openrouter")
+                    self.assertEqual(pln_ep.model, "anthropic/claude-sonnet-4-6")
+                    self.assertEqual(pln_ep.api_key(env), "test_key_or_secret")
 
-            # Verify ZERO raw secrets leak in to_public_dict() or repr(cfg)
-            pub = cfg.to_public_dict(env=env)
-            pub_text = json.dumps(pub)
-            for secret in ("test_key_openai_secret", "test_key_ant_secret", "test_key_or_secret"):
-                self.assertNotIn(secret, pub_text)
-                self.assertNotIn(secret, repr(cfg))
-            self.assertIn("resolved_endpoints", pub)
-            self.assertTrue(pub["resolved_endpoints"]["decider"]["ready"])
-            self.assertTrue(pub["resolved_endpoints"]["planner"]["ready"])
+                    # Verify ZERO raw secrets leak in to_public_dict() or repr(cfg)
+                    pub = cfg.to_public_dict(env=env)
+                    pub_text = json.dumps(pub)
+                    for secret in ("test_key_openai_secret", "test_key_ant_secret", "test_key_or_secret"):
+                        self.assertNotIn(secret, pub_text)
+                        self.assertNotIn(secret, repr(cfg))
+                    self.assertIn("resolved_endpoints", pub)
+                    self.assertTrue(pub["resolved_endpoints"]["decider"]["ready"])
+                    self.assertTrue(pub["resolved_endpoints"]["planner"]["ready"])
 
     def test_role_env_overrides_and_factory_routing(self) -> None:
         env = {

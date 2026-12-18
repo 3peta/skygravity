@@ -212,7 +212,10 @@ def parse_command_line(line: str) -> Command:
         if len(rest) not in {1, 2}:
             raise CommandParseError("circle syntax: circle <#id|@\"query\"> [radius]")
         tid, tq = _parse_target(rest[0])
-        radius = int(rest[1]) if len(rest) == 2 else 28
+        try:
+            radius = int(rest[1]) if len(rest) == 2 else 28
+        except ValueError as exc:
+            raise CommandParseError("circle radius must be an integer") from exc
         return Command(verb="circle", target_id=tid, target_query=tq, radius=max(8, min(400, radius)), raw=cleaned)
 
     if verb == "box":
@@ -244,13 +247,17 @@ def parse_command_line(line: str) -> Command:
 
 
 def parse_command_batch(lines: Sequence[str] | str, max_commands: int = 12) -> list[Command]:
-    """Parse up to `max_commands` non-empty lines into validated Commands."""
-    raw_lines = lines.splitlines() if isinstance(lines, str) else list(lines)
+    """Validate all non-empty lines; reject a batch that exceeds `max_commands`."""
+    if not isinstance(lines, Sequence):
+        raise CommandParseError("Commands must be supplied as text or a list of text lines")
+    raw_lines = lines.splitlines() if isinstance(lines, str) else lines
     out: list[Command] = []
     for raw in raw_lines:
-        if not raw or not raw.strip():
+        if not isinstance(raw, str):
+            raise CommandParseError("Each command line must be text")
+        if not raw.strip():
             continue
-        out.append(parse_command_line(raw))
         if len(out) >= max_commands:
-            break
+            raise CommandParseError(f"Command batch exceeds {max_commands} commands; split it into smaller batches")
+        out.append(parse_command_line(raw))
     return out

@@ -61,9 +61,9 @@ class LiveSessionRunner:
             "barge_ins": 0,
             "rotations": 0,
         }
-        internal_stop = asyncio.Event()
         if stop_event is not None and stop_event.is_set():
-            internal_stop.set()
+            return telemetry
+        internal_stop = asyncio.Event()
 
         self.orch.live_client = self.client
         if self.cfg.push_to_talk:
@@ -223,6 +223,12 @@ class LiveSessionRunner:
             if stop_event is not None:
                 tasks.append(asyncio.create_task(_watch_stop(), name="skygravity_stop_watch"))
 
+            def _stop_on_pump_error(task: asyncio.Task[Any]) -> None:
+                if not task.cancelled() and task.exception() is not None:
+                    internal_stop.set()
+
+            for task in tasks:
+                task.add_done_callback(_stop_on_pump_error)
             try:
                 await internal_stop.wait()
             finally:

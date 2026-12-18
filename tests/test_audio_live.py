@@ -274,6 +274,60 @@ class AudioBackendUnitTests(unittest.IsolatedAsyncioTestCase):
 
 
 class LiveSessionRunnerE2ETests(unittest.IsolatedAsyncioTestCase):
+    async def test_pre_stopped_session_does_not_start_io(self) -> None:
+        audio = mock.Mock(start=mock.AsyncMock())
+        client = mock.Mock(connect=mock.AsyncMock())
+        orch = mock.Mock(observe=mock.AsyncMock())
+        stopped = asyncio.Event()
+        stopped.set()
+
+        result = await LiveSessionRunner(orch, client, audio).run(stopped)
+
+        self.assertEqual(result["deltas_sent"], 0)
+        audio.start.assert_not_awaited()
+        client.connect.assert_not_awaited()
+        orch.observe.assert_not_awaited()
+
+    async def test_scene_pump_error_stops_session_and_closes_resources(self) -> None:
+        async def parked():
+            await asyncio.Event().wait()
+
+        async def events():
+            await parked()
+            if False:
+                yield None
+
+        ob = types.SimpleNamespace(
+            scene_revision=0, app_name="Demo", window_title="Window",
+            focused_id=None, nodes=[], frame=None,
+        )
+        orch = mock.Mock(
+            state="running",
+            check_interrupts=mock.Mock(return_value=None),
+            observe=mock.AsyncMock(side_effect=[(ob, None), RuntimeError("capture failed")]),
+        )
+        client = mock.Mock(
+            connected=True, events=events, close=mock.AsyncMock(),
+            send_text_command=mock.AsyncMock(),
+        )
+        audio = mock.Mock(
+            start=mock.AsyncMock(), stop=mock.AsyncMock(), read_mic_chunk=parked,
+        )
+        runner = LiveSessionRunner(orch, client, audio, LiveRunnerConfig(delta_hz=100))
+        task = asyncio.create_task(runner.run())
+        try:
+            # A timeout must not cancel run() and thereby manufacture the error we expect.
+            done, _ = await asyncio.wait({task}, timeout=1.0)
+            self.assertIn(task, done)
+            with self.assertRaisesRegex(RuntimeError, "capture failed"):
+                task.result()
+            audio.stop.assert_awaited_once()
+            client.close.assert_awaited_once()
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
     async def test_full_duplex_vad_barge_in_4hz_delta_tool_call_and_go_away_rotation(self) -> None:
         driver = MockOSDriver()
         orch = SkyGravityOrchestrator(driver=driver)
