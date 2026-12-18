@@ -79,9 +79,15 @@ class SkyGravityMCPServer:
 
     async def _handle_priority_stop(self, msg: dict[str, Any], writer: Any) -> None:
         stop_summary = self.orchestrator.emergency_stop("mcp_stop")
-        for task in list(self._cancellable_action_tasks):
-            if not task.done():
+        pending = [task for task in self._cancellable_action_tasks if not task.done()]
+        for task in pending:
+            if not task.cancelling():
                 task.cancel()
+        # Signal that cancellation has been requested, not that all cleanup
+        # has already been acknowledged by Chromium.
+        if pending:
+            stop_summary["cleanup_status"] = "pending"
+            stop_summary["pending_actions"] = len(pending)
         req_id = msg.get("id")
         if req_id is not None:
             await self._send_json(
@@ -1013,7 +1019,7 @@ class SkyGravityMCPServer:
 
     async def _dispatch_and_reply(self, msg: dict[str, Any], writer: Any) -> None:
         resp = await self._dispatch_message(msg, writer)
-        if resp is not None:
+        if resp is not None and not asyncio.current_task().cancelling():
             try:
                 await self._send_json(writer, resp)
             except (BrokenPipeError, ConnectionResetError, OSError):
@@ -1045,6 +1051,7 @@ class SkyGravityMCPServer:
     ) -> None:
         """Serve line-delimited JSON-RPC 2.0 MCP requests over async `reader`/`writer` streams."""
         cancelled = False
+        request_tasks: dict[str | int, asyncio.Task[None]] = {}
         try:
             while True:
                 raw_line = await reader.readline()
@@ -1087,6 +1094,15 @@ class SkyGravityMCPServer:
                         break
                     continue
 
+                if msg.get("method") == "notifications/cancelled":
+                    params = msg.get("params")
+                    req = params.get("requestId") if isinstance(params, dict) else None
+                    if "id" not in msg and type(req) in (str, int):
+                        candidate = request_tasks.get(req)
+                        if candidate is not None and not candidate.done() and not candidate.cancelling():
+                            candidate.cancel()
+                    continue
+
                 if self._is_priority_stop(msg):
                     try:
                         await self._handle_priority_stop(msg, writer)
@@ -1094,9 +1110,25 @@ class SkyGravityMCPServer:
                         break
                     continue
 
+                req_id = msg.get("id")
+                params = msg.get("params")
+                cancellable = (msg.get("method") == "tools/call" and type(req_id) in (str, int)
+                               and isinstance(params, dict) and params.get("name") in {"sky_batch", "sky_feed"})
+                if cancellable and req_id in request_tasks:
+                    await self._send_json(writer, {"jsonrpc": "2.0", "id": req_id,
+                                                   "error": {"code": -32600, "message": "Request ID is already active"}})
+                    continue
                 task = asyncio.create_task(self._dispatch_and_reply(msg, writer))
                 self._active_tasks.add(task)
                 task.add_done_callback(self._active_tasks.discard)
+                if cancellable:
+                    request_tasks[req_id] = task
+
+                    def unregister(done, key=req_id):
+                        if request_tasks.get(key) is done:
+                            request_tasks.pop(key)
+
+                    task.add_done_callback(unregister)
         except asyncio.CancelledError:
             cancelled = True
             raise

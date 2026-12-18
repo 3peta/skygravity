@@ -174,12 +174,12 @@ class _OrchestratorTabMixin:
             return self._get_cdp(ensure_started=False)
         return await asyncio.to_thread(self._get_cdp, ensure_started=True)
 
-    def _get_or_create_tab_session(self, tab_id: str) -> TabSession:
+    def _get_or_create_tab_session(self, tab_id: str, *, isolated: bool = False) -> TabSession:
         tid = str(tab_id or "").strip()
         existing = self._tab_sessions.get(tid)
         if existing is not None:
             return existing
-        if not self._tab_sessions and self.scene_graph.rev == 0:
+        if not isolated and not self._tab_sessions and self.scene_graph.rev == 0:
             session = TabSession(
                 tab_id=tid,
                 scene_graph=self.scene_graph,
@@ -290,6 +290,7 @@ class _OrchestratorTabMixin:
         wait_until: str = "domcontentloaded",
         wait_timeout_s: float = 8.0,
         new_window: bool = False,
+        browser_context_id: str | None = None,
     ) -> dict[str, Any]:
         """Validate URL through SafetyGate and open a new CDP browser tab."""
         clean_url = (url or "about:blank").strip() or "about:blank"
@@ -327,10 +328,12 @@ class _OrchestratorTabMixin:
         }
         if new_window:
             new_tab_kwargs["new_window"] = True
+        if browser_context_id is not None:
+            new_tab_kwargs["browser_context_id"] = browser_context_id
         ok, tab, detail = await asyncio.to_thread(cdp.new_tab, clean_url, **new_tab_kwargs)
         if not ok or tab is None:
             return {"ok": False, "status": "error", "error": detail, "tab": None}
-        self._get_or_create_tab_session(tab.tab_id)
+        self._get_or_create_tab_session(tab.tab_id, isolated=browser_context_id is not None)
         if not background:
             self._bind_active_tab(tab.tab_id)
             tab.active = True
@@ -547,6 +550,7 @@ class _OrchestratorTabMixin:
         wait_until: str = "domcontentloaded",
         wait_timeout_s: float = 8.0,
         label: str = "",
+        browser_context_id: str | None = None,
     ) -> dict[str, Any]:
         """Acquire an exclusive tab lease for a worker agent (opening a new ephemeral tab if tab_id is omitted)."""
         owner = str(owner_id or "").strip()
@@ -606,8 +610,10 @@ class _OrchestratorTabMixin:
                 "active_tab_id": self.active_tab_id,
             }
 
+        context_arg = {"browser_context_id": browser_context_id} if browser_context_id is not None else {}
         opened = await self.open_tab(
             url,
+            **context_arg,
             background=background,
             wait_until=wait_until,
             wait_timeout_s=wait_timeout_s,
@@ -719,6 +725,11 @@ class _OrchestratorTabMixin:
             "lease_id": lease.lease_id,
             "active_tab_id": self.active_tab_id,
         }
+
+    def _forget_disposed_worker_tab(self, tab_id: str) -> None:
+        """Drop scene state after CDP confirms the isolated context was disposed."""
+        if self.active_tab_id != tab_id:
+            self._tab_sessions.pop(tab_id, None)
 
     async def release_owner_leases(
         self,

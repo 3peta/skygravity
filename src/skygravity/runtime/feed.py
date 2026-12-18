@@ -127,6 +127,20 @@ class Feed:
             flags = {k: prev[3][k] for k in ("truncated", "unparsed") if k in prev[3]}
             return {"ok": True, "status": "completed", "choice": choice, "items": chosen,
                     "count": len(chosen), "target": target, **flags}
+        watch = getattr(self.workers, "watch_scope", None)
+        if watch is not None and polls > 1:
+            async with watch(jobs, polls, interval) as workers:
+                result = await self._poll(args, emit, jobs, target, quotas, limit, prev, key, cursor,
+                                          polls, interval, threshold, workers)
+            cleanup = getattr(workers, "cleanup", {})
+            if cleanup and not cleanup.get("closed", False):
+                return {"ok": False, "error": "Monitor tab cleanup failed"}
+            return result
+        return await self._poll(args, emit, jobs, target, quotas, limit, prev, key, cursor,
+                                polls, interval, threshold, self.workers)
+
+    async def _poll(self, args, emit, jobs, target, quotas, limit, prev, key, cursor,
+                    polls, interval, threshold, workers):
         initial = prev[2] if prev else None
         for i in range(polls):
             if i:
@@ -134,7 +148,7 @@ class Feed:
             memo = {}
             choices = {}
             if "policy" in args:
-                result, memo = await collect(self.workers, jobs, dict(args, target=target), quotas, limit,
+                result, memo = await collect(workers, jobs, dict(args, target=target), quotas, limit,
                                              prev[4] if prev else {}, rank)
                 if not result["ok"]:
                     return result
@@ -146,7 +160,7 @@ class Feed:
                 if not prev or signature != prev[1] or memo != prev[4]:
                     cursor = secrets.token_hex(8)
             else:
-                batch = await self.workers.run({"jobs": jobs, "timeout_s": 20})
+                batch = await workers.run({"jobs": jobs, "timeout_s": 20})
                 if not batch["ok"]:
                     return batch
                 groups = [r["text"] for r in batch["results"]]
@@ -161,7 +175,7 @@ class Feed:
                 else:
                     scores = {}
                     if "criterion" in args:
-                        scores, meta = await rank(self.workers.orch.config, groups, args["criterion"])
+                        scores, meta = await rank(workers.orch.config, groups, args["criterion"])
                     if threshold is not None and "fallback" in meta:
                         return {"ok": False, "error": "Score unavailable", **meta}
                     eligible = [[x for x in g if threshold is None or scores[x] >= threshold] for g in groups]
