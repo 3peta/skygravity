@@ -2129,14 +2129,30 @@ class SkyGravityOrchestrator(_OrchestratorTabMixin, _OrchestratorDecisionMixin, 
 
             if outcomes and any(not o.ok for o in outcomes):
                 failed = next(o for o in outcomes if not o.ok)
+                recovery = {}
+                if failed.status == "stale_scene":
+                    # This status is emitted by the pre-action revision guard only.
+                    # Earlier commands may still have run; do not replay the batch.
+                    recovery = {
+                        "recovery": {
+                            "action": "refresh_and_replan",
+                            "failed_command_executed": False,
+                            "observed_scene_revision": failed.new_scene_revision,
+                        }
+                    }
                 return _with_triage(
                     {
                         "ok": False,
                         "done": False,
                         "goal": goal,
                         "status": failed.status,
-                        "summary": last_summary or failed.detail,
+                        "summary": (
+                            "Screen changed before the failed command ran. "
+                            "Observe the current screen and replan the remaining work; do not replay earlier commands."
+                            if recovery else last_summary or failed.detail
+                        ),
                         "detail": failed.detail,
+                        **recovery,
                         "steps": steps_taken,
                         "final_rev": self.scene_graph.rev,
                         "image_bytes_by_step": image_bytes_by_step,

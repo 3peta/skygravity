@@ -26,6 +26,36 @@ from skygravity.runtime import SkyGravityMCPServer, SkyGravityOrchestrator
 
 
 class SkyGravityIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_goal_reports_stale_action_without_replaying_it(self) -> None:
+        driver = MockOSDriver()
+        orch = SkyGravityOrchestrator(driver=driver)
+        self.addCleanup(orch.close)
+        orch.config.scroll_debounce_s = 0
+
+        class Planner:
+            calls = 0
+
+            async def plan_step(self, *, observation, **kwargs):
+                self.calls += 1
+                node = observation.nodes[0]
+                widget = driver._widgets[0]
+                box = widget.bbox_px
+                widget.bbox_px = BBoxPx(box.x + 46, box.y, box.w, box.h)
+                await orch.observe()
+                return {"lines": [f'click #{node["id"]}'], "summary": "Click control"}
+
+        planner = Planner()
+        result = await orch.run_goal("Read mock page", planner=planner, preflight_triage=False)
+        self.assertEqual(result["status"], "stale_scene")
+        self.assertIn("moved 46.0px (>16px)", result["detail"])
+        self.assertEqual(result["recovery"], {
+            "action": "refresh_and_replan",
+            "failed_command_executed": False,
+            "observed_scene_revision": result["final_rev"],
+        })
+        self.assertIn("do not replay earlier commands", result["summary"])
+        self.assertEqual(planner.calls, 1)
+
     async def test_throttled_ax_does_not_show_controls_from_previous_window(self) -> None:
         driver = MockOSDriver()
         driver.pid = 123
