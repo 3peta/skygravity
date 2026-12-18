@@ -255,7 +255,7 @@ class RoleEndpointConfig:
     base_url: str = ""
     api_key_env: str = ""
     use_logprobs: bool = True
-    extra_headers: dict[str, str] = field(default_factory=dict)
+    extra_headers: dict[str, str] = field(default_factory=dict, repr=False)
 
 
 @dataclass
@@ -278,7 +278,7 @@ class ResolvedEndpoint:
     has_api_key: bool
     keyless_allowed: bool
     use_logprobs: bool
-    extra_headers: dict[str, str] = field(default_factory=dict)
+    extra_headers: dict[str, str] = field(default_factory=dict, repr=False)
     _key_names: tuple[str, ...] = field(default=(), repr=False)
     _env_snapshot: Mapping[str, str] | None = field(default=None, repr=False)
 
@@ -387,6 +387,8 @@ class SkyGravityConfig:
     def to_public_dict(self, env: Mapping[str, str] | None = None) -> dict[str, Any]:
         """Returns full config dict with has_gemini_api_key boolean, resolved_endpoints, and NO raw secrets."""
         d = asdict(self)
+        for endpoint in d["endpoints"].values():
+            endpoint["extra_headers"] = dict.fromkeys(endpoint["extra_headers"], "[redacted]")
         d["exclude_apps"] = list(d.get("exclude_apps", DEFAULT_EXCLUDE_APPS))
         api_key = self.gemini_api_key(env)
         d["has_gemini_api_key"] = bool(api_key)
@@ -402,13 +404,16 @@ class SkyGravityConfig:
         return f"SkyGravityConfig({d!r})"
 
 
-def default_config_path(platform: str | None = None) -> Path:
+def default_config_path(
+    platform: str | None = None, *, env: Mapping[str, str] | None = None,
+) -> Path:
+    environ = env if env is not None else os.environ
     plat = platform if platform is not None else sys.platform
     if plat == "win32":
-        appdata = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+        appdata = environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
         return Path(appdata) / "SkyGravity" / "config.toml"
     else:
-        config_dir = os.environ.get("XDG_CONFIG_HOME")
+        config_dir = environ.get("XDG_CONFIG_HOME")
         if config_dir:
             return Path(config_dir) / "skygravity" / "config.toml"
         return Path.home() / ".config" / "skygravity" / "config.toml"
@@ -436,7 +441,7 @@ def load_config(path: str | Path | None = None, env: Mapping[str, str] | None = 
     environ = env if env is not None else os.environ
     cfg = SkyGravityConfig()
 
-    conf_path = Path(path) if path is not None else default_config_path()
+    conf_path = Path(path) if path is not None else default_config_path(env=environ)
     if conf_path.is_file():
         try:
             with open(conf_path, "rb") as f:

@@ -4,6 +4,12 @@
 #>
 $ErrorActionPreference = "Stop"
 
+$RepoRoot = Join-Path $PSScriptRoot "..\.."
+if (!(Test-Path -LiteralPath (Join-Path $RepoRoot "pyproject.toml") -PathType Leaf)) {
+    throw "SkyGravity source checkout not found: $RepoRoot"
+}
+$RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
+
 Write-Host "Installing SkyGravity on Windows..."
 $InstallDir = "$HOME\.skygravity"
 if (!(Test-Path $InstallDir)) {
@@ -13,10 +19,13 @@ if (!(Test-Path $InstallDir)) {
 $VenvPath = "$InstallDir\venv"
 if (!(Test-Path $VenvPath)) {
     python -m venv $VenvPath
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
 & "$VenvPath\Scripts\python.exe" -m pip install --upgrade pip
-if (Test-Path "pyproject.toml") {
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+Push-Location -LiteralPath $RepoRoot
+try {
     $prevPref = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     & "$VenvPath\Scripts\python.exe" -m pip install -e ".[live]"
@@ -25,7 +34,10 @@ if (Test-Path "pyproject.toml") {
     if ($pipExit -ne 0) {
         Write-Warning "Optional live extras failed; falling back to base package..."
         & "$VenvPath\Scripts\python.exe" -m pip install -e .
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
+} finally {
+    Pop-Location
 }
 
 Write-Host "Running skygravity doctor..."
