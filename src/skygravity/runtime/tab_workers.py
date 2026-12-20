@@ -1,6 +1,7 @@
 """Short-lived, tab-scoped workers for the resident MCP server."""
 
 import asyncio
+import os
 import threading
 import time
 import uuid
@@ -13,6 +14,14 @@ from skygravity.core.contracts import SessionState
 from skygravity.perception.page_profiles import sanitize_page_url
 from skygravity.providers.factory import create_planner
 from skygravity.runtime.orchestrator import SkyGravityOrchestrator
+
+
+_MANAGED_REQUIRED = "sky_batch requires managed headless Chromium without an external CDP endpoint"
+_DESKTOP_PLATFORMS = frozenset({"windows", "macos", "linux"})
+
+
+def _managed_headless(driver: Any) -> bool:
+    return bool(getattr(driver, "headless", False)) and not getattr(driver, "_explicit_endpoint", True)
 
 
 def validate_lines(lines: list[str]) -> None:
@@ -43,6 +52,27 @@ class TabWorkers:
         self.open_lock = asyncio.Lock()
         self.watch_lock = asyncio.Lock()
 
+    def _uses_desktop_driver(self) -> bool:
+        return getattr(self.orch.driver, "platform_name", "") in _DESKTOP_PLATFORMS
+
+    def _desktop_worker_driver(self, cdp):
+        # The generic tab resolver can also return a desktop browser, including
+        # a listener on the implicit default port. Do not treat that as managed.
+        fallback = getattr(self.orch, "_fallback_browser", None)
+        if (not os.environ.get("SKYGRAVITY_CDP_URL", "").strip() and cdp is not None
+                and _managed_headless(fallback) and cdp is fallback.cdp):
+            return fallback
+        raise ValueError(_MANAGED_REQUIRED)
+
+    async def _worker_driver(self):
+        driver = self.orch.driver
+        if _managed_headless(driver):
+            return driver
+        if self._uses_desktop_driver() and not os.environ.get("SKYGRAVITY_CDP_URL", "").strip():
+            cdp = await self.orch._get_cdp_async(ensure_started=True)
+            return self._desktop_worker_driver(cdp)
+        raise ValueError(_MANAGED_REQUIRED)
+
     async def run(self, args: dict[str, Any]) -> dict[str, Any]:
         if self.orch.state in {SessionState.PAUSED, SessionState.TERMINATED}:
             raise ValueError("Session is paused or stopped")
@@ -60,9 +90,19 @@ class TabWorkers:
                 raise ValueError(f"{name} must be an integer between 1 and {limit}")
         for job in jobs:
             validate_job(job)
-        driver = self.orch.driver
-        if not getattr(driver, "headless", False) or getattr(driver, "_explicit_endpoint", True):
-            raise ValueError("sky_batch requires managed headless Chromium without an external CDP endpoint")
+        timeout = args.get("timeout_s", 45)
+        started = time.monotonic()
+        try:
+            async with asyncio.timeout(timeout):
+                driver = await self._worker_driver()
+        except TimeoutError:
+            elapsed = round((time.monotonic() - started) * 1000)
+            return {"ok": False, "results": [
+                {"index": i, "ok": False, "error": "timeout", "elapsed_ms": elapsed}
+                for i in range(len(jobs))
+            ]}
+        # Count shared desktop browser startup against every job's budget.
+        startup_s = time.monotonic() - started if self._uses_desktop_driver() else 0.0
         gate = asyncio.Semaphore(min(args.get("parallel", 4), max(1, driver.max_tabs - 1)))
 
         async def worker(index, job):
@@ -70,13 +110,13 @@ class TabWorkers:
                 start = time.monotonic()
                 result = {"index": index, "ok": False}
                 try:
-                    async with asyncio.timeout(args.get("timeout_s", 45)):
+                    async with asyncio.timeout(timeout - startup_s):
                         await self._leased(job, args.get("max_steps", 5), result)
                 except TimeoutError:
                     result["error"] = "timeout"
                 except Exception as exc:
                     result["error"] = str(exc)
-                result["elapsed_ms"] = round((time.monotonic() - start) * 1000)
+                result["elapsed_ms"] = round((startup_s + time.monotonic() - start) * 1000)
                 return result
 
         results = await asyncio.gather(*(worker(i, job) for i, job in enumerate(jobs)))
@@ -92,21 +132,25 @@ class TabWorkers:
     @asynccontextmanager
     async def watch_scope(self, jobs, polls, interval):
         """Give at most one small, short-lived feed a privately held worker."""
-        driver = self.orch.driver
         if not (
             2 <= polls <= 3 and interval <= 5 and len(jobs) == 1
             and isinstance(jobs[0]["url"], str)
             and "#" not in jobs[0]["url"]
-            and getattr(driver, "headless", False) and not getattr(driver, "_explicit_endpoint", True)
-            and getattr(driver, "max_tabs", 0) >= 7
             and not self.watch_lock.locked() and not self.slots.locked()
         ):
             yield self
             return
         validate_job(jobs[0])
+        started = time.monotonic()
+        async with asyncio.timeout(20):
+            driver = await self._worker_driver()
+        startup_s = time.monotonic() - started if self._uses_desktop_driver() else 0.0
+        if driver.max_tabs < 7 or self.watch_lock.locked() or self.slots.locked():
+            yield self
+            return
         async with self.watch_lock:
             await self.slots.acquire()
-            private = _WatchReader(self, jobs[0])
+            private = _WatchReader(self, jobs[0], startup_s=startup_s)
             try:
                 yield private
             finally:
@@ -122,6 +166,8 @@ class TabWorkers:
             # Use the same managed bridge as the tab lease. If isolation is
             # unavailable, fail closed instead of using the default context.
             cdp = await self.orch._get_cdp_async(ensure_started=True)
+            if self._uses_desktop_driver():
+                self._desktop_worker_driver(cdp)
             if cdp is None or not callable(getattr(cdp, "create_ephemeral_context", None)) or not callable(
                     getattr(cdp, "dispose_ephemeral_context", None)):
                 raise RuntimeError("Managed browser context isolation unavailable")
@@ -135,7 +181,7 @@ class TabWorkers:
             async with self.open_lock:
                 opening = asyncio.create_task(self.orch.acquire_tab_lease(
                     owner, url=job["url"], background=True, auto_close=True, wait_until="none",
-                    browser_context_id=context_id,
+                    browser_context_id=context_id, expected_cdp=cdp,
                 ))
                 try:
                     lease = await asyncio.shield(opening)
@@ -252,7 +298,7 @@ class TabWorkers:
 class _WatchReader:
     """Request-local source reuse; never accepts another source or action."""
 
-    def __init__(self, pool, job):
+    def __init__(self, pool, job, *, startup_s=0.0):
         self.pool = pool
         self.orch = pool.orch
         self.job = job
@@ -261,6 +307,7 @@ class _WatchReader:
         self.cleanup = {}
         self.fallback = False
         self.slot_held = True
+        self.startup_s = startup_s
 
     async def close(self):
         scope, self.scope = self.scope, None
@@ -281,8 +328,9 @@ class _WatchReader:
         if self.fallback:
             return await self.pool.run(args)
         result = {"index": 0, "ok": False}
+        startup_s, self.startup_s = self.startup_s, 0.0
         try:
-            async with asyncio.timeout(args.get("timeout_s", 20)):
+            async with asyncio.timeout(args.get("timeout_s", 20) - startup_s):
                 if self.scope is None:
                     self.scope = self.pool._temporary_lease(self.job, self.cleanup)
                     try:

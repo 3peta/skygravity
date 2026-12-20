@@ -10,7 +10,9 @@ from unittest.mock import AsyncMock, Mock, patch
 from skygravity.core.contracts import BrowserTab, TabLease
 from skygravity.drivers.cdp_bridge import CDPBrowserBridge
 from skygravity.drivers.mock import MockOSDriver
+from skygravity.runtime.feed import Feed
 from skygravity.runtime.orchestrator import SkyGravityOrchestrator
+from skygravity.runtime.tab_manager import _OrchestratorTabMixin
 from skygravity.runtime.tab_workers import TabWorkers
 
 
@@ -50,6 +52,72 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.orch.acquire_tab_lease.await_args.kwargs["browser_context_id"], "temporary-context")
         self.cdp.dispose_ephemeral_context.assert_called_once_with("temporary-context")
         self.orch._forget_disposed_worker_tab.assert_called_once_with("temporary")
+
+    async def test_desktop_batch_and_feed_use_isolated_fallback(self):
+        browser = self.orch.driver
+        for platform in ("windows", "macos", "linux"):
+            with self.subTest(platform=platform), patch.dict("os.environ", {"SKYGRAVITY_CDP_URL": ""}):
+                self.orch.driver = SimpleNamespace(platform_name=platform, _cdp=object())
+                self.orch._fallback_browser = browser
+                result = await self.pool.run({"jobs": [self.job]})
+                self.assertEqual(result, {"ok": True, "results": [{"text": ["Ready"]}]})
+                feed = await Feed(self.pool).run({"urls": [self.job["url"]], "target": 5})
+                self.assertTrue(feed["ok"])
+                self.assertEqual(feed["items"], ["Ready"])
+        self.assertEqual(self.cdp.dispose_ephemeral_context.call_count, 6)
+        self.assertTrue(all(
+            call.kwargs["expected_cdp"] is self.cdp
+            for call in self.orch.acquire_tab_lease.await_args_list
+        ))
+
+    async def test_desktop_explicit_endpoint_blocks_without_attempting_startup(self):
+        self.orch._fallback_browser = self.orch.driver
+        self.orch.driver = SimpleNamespace(platform_name="windows", _cdp=object())
+        with patch.dict("os.environ", {"SKYGRAVITY_CDP_URL": "http://127.0.0.1:9123"}):
+            with self.assertRaisesRegex(ValueError, "without an external CDP endpoint"):
+                await self.pool.run({"jobs": [self.job]})
+        self.orch._get_cdp_async.assert_not_awaited()
+        self.orch.acquire_tab_lease.assert_not_awaited()
+
+    async def test_desktop_implicit_listener_never_used(self):
+        self.orch._fallback_browser = self.orch.driver
+        desktop_cdp = Mock()
+        self.orch.driver = SimpleNamespace(platform_name="windows", _cdp=desktop_cdp)
+        self.orch._get_cdp_async.return_value = desktop_cdp
+        with patch.dict("os.environ", {"SKYGRAVITY_CDP_URL": ""}):
+            with self.assertRaisesRegex(ValueError, "requires managed headless Chromium"):
+                await self.pool.run({"jobs": [self.job]})
+        self.cdp.create_ephemeral_context.assert_not_called()
+        desktop_cdp.create_ephemeral_context.assert_not_called()
+        self.orch.acquire_tab_lease.assert_not_awaited()
+
+    async def test_desktop_bridge_switch_during_batch_is_rejected(self):
+        self.orch._fallback_browser = self.orch.driver
+        desktop_cdp = Mock()
+        self.orch.driver = SimpleNamespace(platform_name="linux", _cdp=desktop_cdp)
+        self.orch._get_cdp_async.side_effect = [self.cdp, desktop_cdp]
+        with patch.dict("os.environ", {"SKYGRAVITY_CDP_URL": ""}):
+            result = await self.pool.run({"jobs": [self.job]})
+        self.assertFalse(result["ok"])
+        self.assertIn("requires managed headless Chromium", result["results"][0]["error"])
+        desktop_cdp.create_ephemeral_context.assert_not_called()
+        self.orch.acquire_tab_lease.assert_not_awaited()
+
+    async def test_active_bridge_is_rechecked_before_opening_worker_tab(self):
+        replacement = SimpleNamespace(new_tab=Mock())
+        orch = SimpleNamespace(
+            driver=SimpleNamespace(platform_name="macos"),
+            safety_gate=SimpleNamespace(evaluate=AsyncMock(return_value=SimpleNamespace(allowed=True))),
+            decider=None,
+            _get_cdp_async=AsyncMock(return_value=replacement),
+        )
+        result = await _OrchestratorTabMixin.open_tab(
+            orch, self.job["url"], browser_context_id="temporary-context", expected_cdp=self.cdp,
+        )
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "Managed browser changed")
+        self.assertIsNone(result["tab"])
+        replacement.new_tab.assert_not_called()
 
     async def test_response_modes(self):
         with self.assertRaises(ValueError):
