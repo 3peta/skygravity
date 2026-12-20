@@ -10,6 +10,7 @@ import threading
 import time
 import unittest
 from typing import Any
+from unittest.mock import patch
 
 from skygravity.cli import run_doctor
 from skygravity.config import SkyGravityConfig
@@ -227,6 +228,50 @@ class MultiTabDSLAndSafetyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(v_blank.decision, "allow")
         v_sw = await gate.evaluate(Command(verb="switch_tab", text="TAB_1"))
         self.assertEqual(v_sw.decision, "allow")
+
+
+class MultiTabCDPConnectionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_parallel_tab_evaluations_overlap_and_reuse_each_connection(self) -> None:
+        # Adapt #4's concurrency test without its wall-clock performance threshold.
+        tab_ids = ("alpha", "beta", "gamma", "delta")
+        ws_urls = [f"ws://127.0.0.1:9222/devtools/page/{tab_id}" for tab_id in tab_ids]
+        rendezvous = threading.Barrier(len(ws_urls), timeout=5)
+        created = []
+
+        class TestConnection:
+            def __init__(self, url, **_options):
+                self.url = url
+                self.expressions = []
+                self.closed = False
+                created.append(self)
+
+            def evaluate(self, expression, *, timeout):
+                self.expressions.append(expression)
+                if expression == "1 + 1":
+                    # If the first evaluation holds the pool lock, the other tabs cannot arrive.
+                    rendezvous.wait()
+                return self.url.rsplit("/", 1)[-1]
+
+            def close(self):
+                self.closed = True
+
+        bridge = CDPBrowserBridge(endpoint_url="http://127.0.0.1:9222")
+        self.addCleanup(bridge.close)
+        with patch("skygravity.drivers.cdp_bridge._CDPWebSocketConnection", TestConnection):
+            for expression in ("1 + 1", "2 + 2"):
+                results = await asyncio.gather(*(
+                    asyncio.to_thread(bridge._eval_js, url, expression, 5.0)
+                    for url in ws_urls
+                ))
+                self.assertEqual(results, list(tab_ids))
+                self.assertEqual(bridge.pooled_connection_count, len(ws_urls))
+        self.assertCountEqual([conn.url for conn in created], ws_urls)
+        for conn in created:
+            self.assertEqual(conn.expressions, ["1 + 1", "2 + 2"])
+            self.assertFalse(conn.closed)
+        bridge.close()
+        self.assertEqual(bridge.pooled_connection_count, 0)
+        self.assertTrue(all(conn.closed for conn in created))
 
 
 class MultiTabOrchestratorAndMCPTests(unittest.IsolatedAsyncioTestCase):
