@@ -55,6 +55,7 @@ from skygravity.safety.utterance_buffer import UtteranceSpeculativeBuffer
 
 
 from skygravity.runtime.live_session import _OrchestratorLiveMixin
+from skygravity.runtime.supervisor import TaskSupervisor
 from skygravity.runtime.tab_manager import TabSession, _OrchestratorTabMixin
 from skygravity.runtime.triage import _OrchestratorDecisionMixin
 
@@ -191,6 +192,7 @@ class SkyGravityOrchestrator(_OrchestratorTabMixin, _OrchestratorDecisionMixin, 
             "interrupts_triggered": 0,
             "last_error": "",
         }
+        self.supervisor: TaskSupervisor = TaskSupervisor(self)
 
     # --- Interrupts & session lifecycle ---
 
@@ -217,12 +219,14 @@ class SkyGravityOrchestrator(_OrchestratorTabMixin, _OrchestratorDecisionMixin, 
             if not task.done():
                 task.cancel()
         self._pending_tool_tasks.clear()
+        aborted_tasks = self.supervisor.abort_all(reason=reason)
         return {
             "ok": True,
             "state": self.state,
             "mode": self.mode,
             "reason": reason,
             "scene_revision": self.scene_graph.rev,
+            "aborted_task_ids": aborted_tasks,
         }
 
     def pause(self, reason: str = "user_pause") -> dict[str, Any]:
@@ -254,6 +258,7 @@ class SkyGravityOrchestrator(_OrchestratorTabMixin, _OrchestratorDecisionMixin, 
             if not task.done():
                 task.cancel()
         self._pending_tool_tasks.clear()
+        self.supervisor.abort_all(reason="orchestrator_closed")
         with self._lease_lock:
             self._tab_leases.clear()
         with self._fallback_browser_lock:
@@ -361,6 +366,7 @@ class SkyGravityOrchestrator(_OrchestratorTabMixin, _OrchestratorDecisionMixin, 
             "active_tab_id": self.active_tab_id,
             "tabs": tabs_summary,
             "leases": self.list_tab_leases(),
+            "tasks": self.supervisor.status_snapshot(),
             "metrics": dict(self.metrics),
             "diagnostics": self.provider_diagnostics(),
             "config": self.config.to_public_dict(),
@@ -2190,5 +2196,32 @@ class SkyGravityOrchestrator(_OrchestratorTabMixin, _OrchestratorDecisionMixin, 
                 "final_rev": self.scene_graph.rev,
                 "image_bytes_by_step": image_bytes_by_step,
             }
+        )
+
+    async def run_task(
+        self,
+        goal: str,
+        *,
+        forced_track: str = "auto",
+        max_steps: int = 16,
+        max_workers: int = 5,
+        mode: str | None = None,
+        urls: Sequence[str] = (),
+        subtasks: Sequence[str] = (),
+        constraints: Sequence[str] = (),
+        context: str = "",
+    ) -> dict[str, Any]:
+        """Execute a goal through the v0.3 unified 4-track TaskSupervisor with dynamic promote/demote."""
+        return await self.supervisor.dispatch_task(
+            goal,
+            forced_track=forced_track,
+            urls=urls,
+            subtasks=subtasks,
+            constraints=constraints,
+            max_workers=max_workers,
+            context=context,
+            mode=mode,
+            run_immediately=True,
+            max_steps=max_steps,
         )
 

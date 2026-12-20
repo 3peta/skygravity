@@ -126,7 +126,10 @@ _PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
     },
 }
 
-_ROLES: tuple[str, ...] = ("live", "decider", "grounder", "planner")
+_ROLES: tuple[str, ...] = ("live", "decider", "grounder", "leader", "worker", "planner")
+_VALID_DEFAULT_TRACKS: frozenset[str] = frozenset(
+    {"auto", "reflex_live", "solo_worker", "leader_workers", "external_agent"}
+)
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
@@ -246,6 +249,8 @@ class ModelRoutingConfig:
     live_model: str = "gemini-4-live"
     decider_model: str = "gemini-decision-2"
     grounder_model: str = "gemini-3.5-flash-lite"
+    leader_model: str = "gemini-4-neon"
+    worker_model: str = "gemini-4-hydrogen"
     fallback_planner_model: str = "gemini-4-hydrogen"
 
 
@@ -263,6 +268,8 @@ class EndpointsConfig:
     live: RoleEndpointConfig = field(default_factory=RoleEndpointConfig)
     decider: RoleEndpointConfig = field(default_factory=RoleEndpointConfig)
     grounder: RoleEndpointConfig = field(default_factory=RoleEndpointConfig)
+    leader: RoleEndpointConfig = field(default_factory=RoleEndpointConfig)
+    worker: RoleEndpointConfig = field(default_factory=RoleEndpointConfig)
     planner: RoleEndpointConfig = field(default_factory=RoleEndpointConfig)
 
 
@@ -299,6 +306,7 @@ class ResolvedEndpoint:
 @dataclass
 class SkyGravityConfig:
     default_mode: str = "background"
+    default_track: str = "auto"
     max_fps: float = 1.0
     scroll_debounce_s: float = 0.10
     clause_pause_s: float = 0.32
@@ -322,6 +330,10 @@ class SkyGravityConfig:
             env=env,
         )
 
+    @staticmethod
+    def _is_empty_endpoint(ep: RoleEndpointConfig) -> bool:
+        return not (ep.provider.strip() or ep.base_url.strip() or ep.api_key_env.strip() or ep.extra_headers)
+
     def resolve_role_endpoint(
         self,
         role: str,
@@ -333,11 +345,17 @@ class SkyGravityConfig:
 
         environ = env if env is not None else os.environ
         role_cfg: RoleEndpointConfig = getattr(self.endpoints, role_norm)
+        if role_norm == "leader" and self._is_empty_endpoint(role_cfg) and not self._is_empty_endpoint(self.endpoints.planner):
+            role_cfg = self.endpoints.planner
+        elif role_norm == "planner" and self._is_empty_endpoint(role_cfg) and not self._is_empty_endpoint(self.endpoints.leader):
+            role_cfg = self.endpoints.leader
 
         raw_model_map = {
             "live": self.models.live_model,
             "decider": self.models.decider_model,
             "grounder": self.models.grounder_model,
+            "leader": self.models.leader_model,
+            "worker": self.models.worker_model,
             "planner": self.models.fallback_planner_model,
         }
         raw_model = raw_model_map[role_norm]
@@ -362,6 +380,10 @@ class SkyGravityConfig:
             keyless_allowed = bool(preset["keyless_allowed"])
 
         key_names: list[str] = [f"SKYGRAVITY_{role_norm.upper()}_API_KEY"]
+        if role_norm == "leader":
+            key_names.append("SKYGRAVITY_PLANNER_API_KEY")
+        elif role_norm == "planner":
+            key_names.append("SKYGRAVITY_LEADER_API_KEY")
         if role_cfg.api_key_env.strip():
             key_names.append(role_cfg.api_key_env.strip())
         for k in preset["keys"]:
@@ -450,6 +472,10 @@ def load_config(path: str | Path | None = None, env: Mapping[str, str] | None = 
                 mode = str(data["default_mode"])
                 if mode in ActionMode.ALL:
                     cfg.default_mode = mode
+            if "default_track" in data:
+                tr = str(data["default_track"]).strip().lower()
+                if tr in _VALID_DEFAULT_TRACKS:
+                    cfg.default_track = tr
             if "max_fps" in data:
                 cfg.max_fps = float(data["max_fps"])
             if "scroll_debounce_s" in data:
@@ -479,13 +505,25 @@ def load_config(path: str | Path | None = None, env: Mapping[str, str] | None = 
 
             if "models" in data and isinstance(data["models"], dict):
                 m = data["models"]
+                explicit_planner = m.get("fallback_planner_model", m.get("planner_model"))
+                fallback_val = str(
+                    explicit_planner if explicit_planner is not None else cfg.models.fallback_planner_model
+                )
+                leader_raw = m.get("leader_model")
+                if leader_raw is not None:
+                    leader_val = str(leader_raw)
+                elif explicit_planner is not None:
+                    leader_val = fallback_val
+                else:
+                    leader_val = cfg.models.leader_model
+                worker_val = str(m.get("worker_model", cfg.models.worker_model))
                 cfg.models = ModelRoutingConfig(
                     live_model=str(m.get("live_model", cfg.models.live_model)),
                     decider_model=str(m.get("decider_model", cfg.models.decider_model)),
                     grounder_model=str(m.get("grounder_model", cfg.models.grounder_model)),
-                    fallback_planner_model=str(
-                        m.get("fallback_planner_model", m.get("planner_model", cfg.models.fallback_planner_model))
-                    ),
+                    leader_model=leader_val,
+                    worker_model=worker_val,
+                    fallback_planner_model=fallback_val,
                 )
 
             if "endpoints" in data and isinstance(data["endpoints"], dict):
@@ -494,6 +532,8 @@ def load_config(path: str | Path | None = None, env: Mapping[str, str] | None = 
                     live=_parse_role_endpoint(ep_map.get("live")),
                     decider=_parse_role_endpoint(ep_map.get("decider")),
                     grounder=_parse_role_endpoint(ep_map.get("grounder")),
+                    leader=_parse_role_endpoint(ep_map.get("leader")),
+                    worker=_parse_role_endpoint(ep_map.get("worker")),
                     planner=_parse_role_endpoint(ep_map.get("planner")),
                 )
                 for role in _ROLES:
@@ -506,8 +546,14 @@ def load_config(path: str | Path | None = None, env: Mapping[str, str] | None = 
                             cfg.models.decider_model = m_val
                         elif role == "grounder":
                             cfg.models.grounder_model = m_val
+                        elif role == "leader":
+                            cfg.models.leader_model = m_val
+                        elif role == "worker":
+                            cfg.models.worker_model = m_val
                         elif role == "planner":
                             cfg.models.fallback_planner_model = m_val
+                            if not (isinstance(ep_map.get("leader"), dict) and ep_map["leader"].get("model")):
+                                cfg.models.leader_model = m_val
         except Exception:
             pass
 
@@ -515,6 +561,10 @@ def load_config(path: str | Path | None = None, env: Mapping[str, str] | None = 
     env_mode = environ.get("SKYGRAVITY_MODE")
     if env_mode and env_mode in ActionMode.ALL:
         cfg.default_mode = env_mode
+
+    env_track = environ.get("SKYGRAVITY_TRACK")
+    if env_track and env_track.strip().lower() in _VALID_DEFAULT_TRACKS:
+        cfg.default_track = env_track.strip().lower()
 
     env_live = environ.get("SKYGRAVITY_LIVE_MODEL")
     if env_live:
@@ -531,6 +581,16 @@ def load_config(path: str | Path | None = None, env: Mapping[str, str] | None = 
     env_planner = environ.get("SKYGRAVITY_PLANNER_MODEL") or environ.get("SKYGRAVITY_FALLBACK_PLANNER_MODEL")
     if env_planner:
         cfg.models.fallback_planner_model = env_planner
+
+    env_leader = environ.get("SKYGRAVITY_LEADER_MODEL")
+    if env_leader:
+        cfg.models.leader_model = env_leader
+    elif env_planner:
+        cfg.models.leader_model = env_planner
+
+    env_worker = environ.get("SKYGRAVITY_WORKER_MODEL")
+    if env_worker:
+        cfg.models.worker_model = env_worker
 
     for role in _ROLES:
         role_upper = role.upper()
@@ -580,6 +640,8 @@ def load_config(path: str | Path | None = None, env: Mapping[str, str] | None = 
 
     if cfg.default_mode not in ActionMode.ALL:
         cfg.default_mode = "background"
+    if cfg.default_track not in _VALID_DEFAULT_TRACKS:
+        cfg.default_track = "auto"
 
     return cfg
 

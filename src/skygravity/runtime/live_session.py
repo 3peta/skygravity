@@ -55,11 +55,26 @@ class _OrchestratorLiveMixin:
             if not keep_going:
                 self.overlay.clear()
                 return []
+            outcomes: list[ExecOutcome] = []
             if ev.final:
                 ready = self.utterance_buffer.flush_ready()
                 if ready:
-                    return await self._run_buffered_commands(ready)
-            return []
+                    outcomes = await self._run_buffered_commands(ready)
+                # Real-time interrupt routing when supervised background tasks are active
+                sup = getattr(self, "supervisor", None)
+                if sup is not None and sup.active_ledgers() and str(ev.text or "").strip():
+                    int_res = await sup.handle_voice_utterance(str(ev.text), background=True)
+                    outcomes.append(
+                        ExecOutcome(
+                            ok=bool(int_res.get("ok", True)),
+                            command_id=f"voice_{uuid.uuid4().hex[:8]}",
+                            status="ok",
+                            detail=f"voice_interrupt:{int_res.get('handled_as', 'chatter')}",
+                            tier_used="tier0_bypass",
+                            new_scene_revision=self.scene_graph.rev,
+                        )
+                    )
+            return outcomes
 
         if kind == "interrupted":
             self.utterance_buffer.reset()
@@ -184,7 +199,44 @@ class _OrchestratorLiveMixin:
                 return [outcome]
 
             if name == "delegate":
-                task_desc = str(args.get("task", "") or "")
+                task_desc = str(args.get("task", "") or "").strip()
+                forced_track = str(args.get("track") or "auto").strip().lower()
+                raw_urls = args.get("urls")
+                urls = [str(u) for u in raw_urls] if isinstance(raw_urls, list) else []
+                raw_subtasks = args.get("subtasks")
+                subtasks = [str(s) for s in raw_subtasks] if isinstance(raw_subtasks, list) else []
+                sup = getattr(self, "supervisor", None)
+                if sup is not None and task_desc:
+                    dispatched = await sup.dispatch_task(
+                        task_desc,
+                        forced_track=forced_track,
+                        urls=urls,
+                        subtasks=subtasks,
+                        background=bool(args.get("background", True)),
+                        run_immediately=bool(args.get("run_immediately", False)),
+                    )
+                    tid = str(dispatched.get("task_id") or "")
+                    route_info = dispatched.get("route") if isinstance(dispatched.get("route"), dict) else {}
+                    outcome = ExecOutcome(
+                        ok=bool(dispatched.get("ok", True)),
+                        command_id=call_id or f"del_{uuid.uuid4().hex[:8]}",
+                        status="ok" if dispatched.get("ok", True) else "error",
+                        detail=f"delegated:{task_desc} (task_id={tid}, track={route_info.get('track', '')})",
+                        tier_used="tier0_bypass",
+                        new_scene_revision=self.scene_graph.rev,
+                    )
+                    await self._send_live_tool_response(
+                        call_id,
+                        name,
+                        {
+                            "accepted": bool(dispatched.get("ok", True)),
+                            "task_id": tid,
+                            "state": dispatched.get("state", ""),
+                            "route": route_info,
+                        },
+                    )
+                    return [outcome]
+
                 outcome = ExecOutcome(
                     ok=True,
                     command_id=call_id or f"del_{uuid.uuid4().hex[:8]}",

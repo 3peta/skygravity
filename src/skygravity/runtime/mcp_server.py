@@ -952,6 +952,194 @@ class SkyGravityMCPServer:
             triage_payload["ok"] = True
             return self._tool_result(triage_payload)
 
+        if name == "sky_task":
+            from skygravity.core.contracts import RealizationSignal
+
+            sup = self.orchestrator.supervisor
+            action = str(args.get("action") or "list").strip().lower()
+            try:
+                if action == "list":
+                    active_only = bool(args.get("active_only", False))
+                    items = sup.list_tasks(active_only=active_only)
+                    return self._tool_result(
+                        {
+                            "ok": True,
+                            "action": "list",
+                            "count": len(items),
+                            "tasks": items,
+                            "recent_events": sup.events.recent_events(limit=10),
+                        }
+                    )
+
+                if action == "inspect":
+                    tid = str(args.get("task_id") or "").strip()
+                    ledger = sup.get_ledger(tid)
+                    return self._tool_result({"ok": True, "action": "inspect", "ledger": ledger.to_wire_dict()})
+
+                if action == "dispatch":
+                    goal_arg = str(args.get("goal") or "").strip()
+                    if not goal_arg:
+                        return self._tool_result(
+                            {"ok": False, "action": "dispatch", "error": "`goal` is required for action='dispatch'"},
+                            is_error=True,
+                        )
+                    raw_urls = args.get("urls")
+                    urls_arg = [str(u) for u in raw_urls] if isinstance(raw_urls, list) else []
+                    raw_sub = args.get("subtasks")
+                    sub_arg = [str(s) for s in raw_sub] if isinstance(raw_sub, list) else []
+                    raw_con = args.get("constraints")
+                    con_arg = [str(c) for c in raw_con] if isinstance(raw_con, list) else []
+                    res = await sup.dispatch_task(
+                        goal_arg,
+                        forced_track=str(args.get("track") or "auto"),
+                        urls=urls_arg,
+                        subtasks=sub_arg,
+                        constraints=con_arg,
+                        max_workers=int(args.get("max_workers", 5) or 5),
+                        context=str(args.get("context") or ""),
+                        run_immediately=bool(args.get("run_immediately", False)),
+                        background=bool(args.get("background", False)),
+                        max_steps=int(args.get("max_steps", 16) or 16),
+                    )
+                    res["action"] = "dispatch"
+                    return self._tool_result(res, is_error=not bool(res.get("ok")))
+
+                if action == "voice_utterance":
+                    utt = str(args.get("utterance") or args.get("text") or "").strip()
+                    res = await sup.handle_voice_utterance(
+                        utt,
+                        forced_track=str(args.get("track") or "auto"),
+                        background=bool(args.get("background", True)),
+                        max_steps=int(args.get("max_steps", 16) or 16),
+                    )
+                    res["action"] = "voice_utterance"
+                    return self._tool_result(res, is_error=not bool(res.get("ok")))
+
+                if action == "claim":
+                    tid = str(args.get("task_id") or "").strip()
+                    owner = str(args.get("owner_id") or "").strip()
+                    res = sup.claim_external_task(tid, owner)
+                    res["action"] = "claim"
+                    return self._tool_result(res, is_error=not bool(res.get("ok")))
+
+                if action == "report_realization":
+                    tid = str(args.get("task_id") or "").strip()
+                    sig = RealizationSignal(
+                        kind=str(args.get("kind") or "heartbeat").strip().lower(),
+                        source=str(args.get("source") or "external_agent").strip(),
+                        summary=str(args.get("summary") or "").strip(),
+                        metrics=dict(args.get("metrics") or {}) if isinstance(args.get("metrics"), dict) else {},
+                        suggested_direction=str(args.get("suggested_direction") or "").strip().lower(),
+                    )
+                    review = await sup.handle_realization(
+                        tid,
+                        sig,
+                        max_workers=int(args.get("max_workers", 5) or 5),
+                    )
+                    ledger = sup.get_ledger(tid)
+                    return self._tool_result(
+                        {
+                            "ok": True,
+                            "action": "report_realization",
+                            "task_id": tid,
+                            "review": review.to_wire_dict(),
+                            "topology": ledger.active_topology.to_wire_dict(),
+                            "state": ledger.state,
+                        }
+                    )
+
+                if action == "update_plan":
+                    tid = str(args.get("task_id") or "").strip()
+                    raw_phases = args.get("phases")
+                    if not isinstance(raw_phases, list) or not raw_phases:
+                        return self._tool_result(
+                            {"ok": False, "action": "update_plan", "error": "`phases` list is required"},
+                            is_error=True,
+                        )
+                    res = sup.update_plan(
+                        tid,
+                        raw_phases,
+                        created_by=str(args.get("source") or "external_agent"),
+                        rationale=str(args.get("rationale") or ""),
+                    )
+                    res["action"] = "update_plan"
+                    return self._tool_result(res)
+
+                if action == "steer":
+                    tid = str(args.get("task_id") or "").strip()
+                    res = sup.inject_steer(
+                        tid,
+                        str(args.get("text") or ""),
+                        source=str(args.get("source") or "human"),
+                    )
+                    res["action"] = "steer"
+                    return self._tool_result(res)
+
+                if action == "request_confirm":
+                    tid = str(args.get("task_id") or "").strip()
+                    res = sup.request_confirmation(
+                        tid,
+                        action=str(args.get("confirm_action") or args.get("summary") or "confirm"),
+                        reason=str(args.get("reason") or "External agent confirmation requested"),
+                        tab_id=str(args.get("tab_id") or ""),
+                    )
+                    res["action"] = "request_confirm"
+                    return self._tool_result(res)
+
+                if action == "resolve_confirm":
+                    tid = str(args.get("task_id") or "").strip()
+                    res = sup.resolve_confirmation(
+                        tid,
+                        confirm_id=str(args.get("confirm_id") or ""),
+                        approved=bool(args.get("approved", False)),
+                        note=str(args.get("reason") or args.get("summary") or ""),
+                    )
+                    res["action"] = "resolve_confirm"
+                    return self._tool_result(res)
+
+                if action == "handoff":
+                    tid = str(args.get("task_id") or "").strip()
+                    raw_facts = args.get("facts")
+                    facts_arg = [str(f) for f in raw_facts] if isinstance(raw_facts, list) else []
+                    raw_sub = args.get("subtasks")
+                    sub_arg = [str(s) for s in raw_sub] if isinstance(raw_sub, list) else []
+                    wc = int(args["worker_count"]) if args.get("worker_count") is not None else None
+                    res = sup.handoff_task(
+                        tid,
+                        str(args.get("track") or ""),
+                        reason=str(args.get("reason") or args.get("summary") or ""),
+                        facts=facts_arg,
+                        remaining_subtasks=sub_arg,
+                        worker_count=wc,
+                    )
+                    res["action"] = "handoff"
+                    return self._tool_result(res)
+
+                if action == "complete":
+                    tid = str(args.get("task_id") or "").strip()
+                    raw_facts = args.get("facts")
+                    facts_arg = [str(f) for f in raw_facts] if isinstance(raw_facts, list) else []
+                    res = sup.complete_task(
+                        tid,
+                        summary=str(args.get("summary") or ""),
+                        facts=facts_arg,
+                    )
+                    res["action"] = "complete"
+                    return self._tool_result(res)
+
+                if action == "abort":
+                    tid = str(args.get("task_id") or "").strip()
+                    res = sup.abort_task(tid, reason=str(args.get("reason") or "mcp_abort"))
+                    res["action"] = "abort"
+                    return self._tool_result(res)
+
+                return self._tool_result(
+                    {"ok": False, "error": f"Unsupported sky_task action: {action!r}"},
+                    is_error=True,
+                )
+            except (KeyError, ValueError) as exc:
+                return self._tool_result({"ok": False, "action": action, "error": str(exc)}, is_error=True)
+
         if name == "sky_stop":
             return self._tool_result(self.orchestrator.emergency_stop("mcp_stop"))
 

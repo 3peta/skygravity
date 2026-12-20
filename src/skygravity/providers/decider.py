@@ -156,6 +156,62 @@ _TRIAGE_READONLY_ONLY_RE = re.compile(
     re.IGNORECASE,
 )
 
+_V03_EXTERNAL_TOOLS_RE = re.compile(
+    r"((?<![a-zA-Z0-9_])(git|github|pull\s+request|pr|commit|branch|repo|repository|terminal|shell|bash|pytest|codebase|"
+    r"refactor|edit\s+file|source\s+code|mcp|google\s+drive|gdrive|gdocs|gsheets|gmail|calendar|antigravity)(?![a-zA-Z0-9_])|"
+    r"(コード編集|ソースコード|コードレビュー|リポジトリ|コミット|ブランチ|プルリク|ターミナル|シェル|ファイル編集|"
+    r"ローカルファイル|テスト実行|デプロイ|google\s*ドライブ|カレンダー|メール送信|外部エージェント|外部ツール))",
+    re.IGNORECASE,
+)
+_V03_REFLEX_SHORT_RE = re.compile(
+    r"(\b(click|tap|press|scroll|focus|hover|highlight|circle|box|arrow|stop|close\s+tab|go\s+back|read\s+this)\b|"
+    r"(クリック|押して|スクロール|フォーカス|ハイライト|丸をつけ|囲んで|止めて|戻って|タブを閉じて|そこを読んで))",
+    re.IGNORECASE,
+)
+_V03_MULTI_STEP_WORK_RE = re.compile(
+    r"(\b(workflow|multi[- ]?step|fill\s+out|form|register|login|draft|summarize|extract|collect|audit|"
+    r"verify|prepare|report|research|investigate|check\s+all|update\s+all)\b|"
+    r"(入力して|下書き|保存して|登録|手順|一連|まとめ|抽出|収集|確認して|調査|準備|レポート|更新して|転記))",
+    re.IGNORECASE,
+)
+_V03_INTERRUPT_ABORT_RE = re.compile(
+    r"(\b(stop|abort|cancel\s+all|halt|never\s+mind|forget\s+it|quit)\b|"
+    r"(止めて|ストップ|中止|全部やめて|取り消|やっぱりやめ|キャンセルして))",
+    re.IGNORECASE,
+)
+_V03_INTERRUPT_STATUS_RE = re.compile(
+    r"(\b(status|progress|where\s+are\s+we|how\s+is\s+it\s+going|are\s+you\s+done|what\s+step)\b|"
+    r"(今どこ|進捗|どうなった|状況|終わった|まだ|どこまで))",
+    re.IGNORECASE,
+)
+_V03_INTERRUPT_PARALLEL_RE = re.compile(
+    r"(\b(keep\s+that\s+running|in\s+parallel|meanwhile|at\s+the\s+same\s+time|also\s+open|in\s+another\s+tab)\b|"
+    r"(それはそのまま|裏で続け|並行して|同時にもう|別タブで|そのまま進めて))",
+    re.IGNORECASE,
+)
+_V03_INTERRUPT_STEER_RE = re.compile(
+    r"(\b(instead|actually|only|skip|sort\s+by|filter|change\s+to|narrow\s+down|focus\s+on|"
+    r"also\s+include|add|make\s+it|switch\s+to|use\s+bullet|keep\s+the\s+english|prioritize)\b|"
+    r"(やっぱ|やっぱり|変更|変えて|にして|だけにして|の方[,、\s]|スキップ|飛ばして|安い順|高い順|"
+    r"絞り込|条件を|代わりに|追加で|そっちじゃなくて|併記|含めて|優先して|箇条書き|ですます|敬語|常体|短めに|詳しめに))",
+    re.IGNORECASE,
+)
+_V03_CONFIRM_APPROVE_RE = re.compile(
+    r"(\b(yes|yeah|yep|ok|okay|approve|approved|confirm|confirmed|go\s+ahead|proceed|do\s+it|sure)\b|"
+    r"(はい|いいよ|オーケー|オッケー|承認|許可|お願い|進めて|実行して|保存して|公開して|大丈夫))",
+    re.IGNORECASE,
+)
+_V03_CONFIRM_DENY_RE = re.compile(
+    r"(\b(no|nope|deny|denied|reject|don't|do\s+not|cancel|stop|wait)\b|"
+    r"(いいえ|だめ|ダメ|やめて|拒否|キャンセル|しないで|待って|却下|いや))",
+    re.IGNORECASE,
+)
+_V03_SIMPLIFY_CUE_RE = re.compile(
+    r"(\b(only\s+one|just\s+the\s+first|single\s+item|skip\s+the\s+rest|just\s+click|almost\s+done|one\s+step\s+left)\b|"
+    r"(1つだけ|一つだけ|最初だけ|それだけ|残りはスキップ|あと1手|1件だけ|単純|シンプル|クリックだけ))",
+    re.IGNORECASE,
+)
+
 
 def assess_plan_intuition(
     goal: str,
@@ -426,6 +482,420 @@ class OfflineHeuristicDecider:
 
         return None
 
+    @staticmethod
+    def _parse_kv_context(context_text: str) -> dict[str, str]:
+        kv: dict[str, str] = {}
+        for raw_line in context_text.splitlines():
+            line = raw_line.strip()
+            if ":" in line:
+                k, v = line.split(":", 1)
+                key = k.strip().lower()
+                if key:
+                    kv[key] = v.strip()
+        return kv
+
+    def _decide_v03_route(self, question: DecisionQuestion, context_text: str) -> DecisionAnswer | None:
+        if not question.name.startswith("route_"):
+            return None
+        sig = self._extract_triage_signals(context_text)
+        opts = list(question.options)
+        goal_text = f"{sig['goal']}\n{context_text}"
+        needs_external = bool(_V03_EXTERNAL_TOOLS_RE.search(sig["goal"] or context_text))
+        is_multi = bool(sig["has_multi_cue"] or sig["inferred_targets"] >= 2)
+        is_multi_step = bool(sig["interactive"] or _V03_MULTI_STEP_WORK_RE.search(sig["goal"] or ""))
+        is_reflex_short = bool(
+            _V03_REFLEX_SHORT_RE.search(sig["goal"] or "")
+            and not is_multi
+            and not is_multi_step
+            and not needs_external
+            and not sig["visual"]
+            and len((sig["goal"] or "").strip()) <= 64
+        )
+
+        if question.name == "route_needs_external_tools":
+            return DecisionAnswer(
+                name=question.name,
+                probability=0.90 if needs_external else 0.10,
+                choice="yes" if needs_external else "no",
+                reason="Matched local code/file/terminal/external MCP cue" if needs_external else "Browser/UI runtime tools sufficient",
+                via="offline_heuristic",
+            )
+
+        if question.name == "route_has_side_effects":
+            yes = bool(sig["side_effect"])
+            return DecisionAnswer(
+                name=question.name,
+                probability=0.90 if yes else 0.12,
+                choice="yes" if yes else "no",
+                reason="Matched side-effect cue in goal" if yes else "No irreversible side-effect cue",
+                via="offline_heuristic",
+            )
+
+        if question.name == "route_needs_visual_check":
+            yes = bool(sig["visual"])
+            return DecisionAnswer(
+                name=question.name,
+                probability=0.88 if yes else 0.14,
+                choice="yes" if yes else "no",
+                reason="Matched visual/canvas/PDF cue" if yes else "Structured DOM/AX appears sufficient",
+                via="offline_heuristic",
+            )
+
+        if question.name == "route_scale":
+            if needs_external or is_multi:
+                scale, prob, reason = ("long_horizon", 0.86, "Multi-target or external cross-tool workflow requires long_horizon planning")
+            elif is_reflex_short:
+                scale, prob, reason = ("short_reflex", 0.88, "Single immediate UI command fits short_reflex (<300ms)")
+            elif is_multi_step or sig["visual"] or sig["sequential"] or sig["side_effect"]:
+                scale, prob, reason = ("medium_structured", 0.82, "Single-surface multi-step task fits medium_structured")
+            else:
+                scale, prob, reason = ("short_reflex", 0.72, "Short focused request defaults to short_reflex")
+            return DecisionAnswer(
+                name=question.name,
+                probability=prob,
+                choice=_normalize_choice_value(scale, opts),
+                reason=reason,
+                via="offline_heuristic",
+            )
+
+        if question.name == "route_track":
+            if needs_external:
+                track, prob, reason = ("external_agent", 0.90, "External code/file/MCP tools required -> external_agent")
+            elif is_multi:
+                track, prob, reason = ("leader_workers", 0.85, "Multiple targets/subtasks -> leader_workers topology")
+            elif is_reflex_short:
+                track, prob, reason = ("reflex_live", 0.88, "Immediate single-step UI command -> reflex_live")
+            elif is_multi_step or sig["visual"] or sig["sequential"] or sig["side_effect"]:
+                track, prob, reason = ("solo_worker", 0.82, "Structured single-target workflow -> solo_worker")
+            else:
+                track, prob, reason = ("reflex_live", 0.72, "Short single-step request -> reflex_live")
+            return DecisionAnswer(
+                name=question.name,
+                probability=prob,
+                choice=_normalize_choice_value(track, opts),
+                reason=reason,
+                via="offline_heuristic",
+            )
+
+        if question.name == "route_recommended_workers":
+            numeric_opts = [int(o) for o in opts if str(o).isdigit()]
+            max_opt = max(numeric_opts) if numeric_opts else 1
+            if needs_external:
+                rec = 1
+            elif is_multi:
+                rec = max(2, min(max_opt, int(sig["inferred_targets"] or 2)))
+            elif is_reflex_short:
+                rec = 0 if 0 in numeric_opts else 1
+            elif is_multi_step or sig["visual"] or sig["sequential"] or sig["side_effect"]:
+                rec = 1
+            else:
+                rec = 0 if 0 in numeric_opts else 1
+            return DecisionAnswer(
+                name=question.name,
+                probability=0.82,
+                choice=_normalize_choice_value(str(rec), opts),
+                reason=f"Recommended worker_count={rec} for inferred targets={sig['inferred_targets']}",
+                via="offline_heuristic",
+            )
+
+        _ = goal_text
+        return None
+
+    def _decide_v03_interrupt(self, question: DecisionQuestion, context_text: str) -> DecisionAnswer | None:
+        if not question.name.startswith("interrupt_"):
+            return None
+        kv = self._parse_kv_context(context_text)
+        utterance = kv.get("utterance", context_text)
+        has_pending_confirm = kv.get("pendingconfirmations", "0").strip().lower() not in {"", "0", "false", "no"}
+        opts = list(question.options)
+
+        if question.name == "interrupt_target_task":
+            # Detect explicit "all" cue vs specific active task match by goal/track token overlap
+            all_cue = bool(
+                re.search(
+                    r"(\b(all|everything|every\s+task)\b|(全部|すべて|全て|みんな|全員))",
+                    utterance,
+                    re.IGNORECASE,
+                )
+            )
+            if all_cue and "all" in opts:
+                return DecisionAnswer(
+                    name=question.name,
+                    probability=0.92,
+                    choice="all",
+                    reason="Utterance explicitly targets all active tasks",
+                    via="offline_heuristic",
+                )
+
+            raw_tasks = kv.get("activetasks", "")
+            tasks_list: list[dict[str, Any]] = []
+            if raw_tasks:
+                try:
+                    parsed = json.loads(raw_tasks)
+                    if isinstance(parsed, list):
+                        tasks_list = [t for t in parsed if isinstance(t, dict)]
+                except Exception:
+                    tasks_list = []
+
+            utt_tokens = _tokenize_for_choice(utterance)
+            utt_low = utterance.lower()
+            best_tid = ""
+            best_score = -1.0
+            for item in tasks_list:
+                tid = str(item.get("task_id") or "")
+                if not tid or (opts and tid not in opts):
+                    continue
+                goal_s = str(item.get("goal") or "")
+                track_s = str(item.get("track") or "")
+                state_s = str(item.get("state") or "")
+                score = 0.0
+                if tid.lower() in utt_low:
+                    score += 10.0
+                g_tokens = _tokenize_for_choice(goal_s)
+                if g_tokens and utt_tokens:
+                    overlap = utt_tokens & g_tokens
+                    score += len(overlap) * 1.5
+                # Domain-specific JA/EN keyword boosts for mixed doc/search/summary/translation workloads
+                domain_groups = (
+                    ("ドキュメント", "文書", "資料作成", "レポート", "下書き", "document", "doc", "draft", "report"),
+                    ("検索", "調査", "リサーチ", "比較", "要約", "まとめ", "search", "research", "summar", "compare"),
+                    ("翻訳", "英訳", "和訳", "日本語訳", "translate", "translation"),
+                )
+                goal_low = goal_s.lower()
+                for grp in domain_groups:
+                    if any(w in utt_low for w in grp) and any(w in goal_low for w in grp):
+                        score += 6.0
+                if has_pending_confirm and state_s == "awaiting_confirm" and (
+                    _V03_CONFIRM_APPROVE_RE.search(utterance) or _V03_CONFIRM_DENY_RE.search(utterance)
+                ):
+                    score += 8.0
+                if track_s and track_s.lower() in utt_low:
+                    score += 2.0
+                if score > best_score:
+                    best_score = score
+                    best_tid = tid
+
+            if best_tid and best_score > 0.0:
+                return DecisionAnswer(
+                    name=question.name,
+                    probability=0.90 if best_score >= 4.0 else 0.72,
+                    choice=best_tid,
+                    reason=f"Matched utterance to task {best_tid} (score={best_score:.1f})",
+                    via="offline_heuristic",
+                )
+            fallback = opts[0] if opts else ""
+            return DecisionAnswer(
+                name=question.name,
+                probability=0.55,
+                choice=fallback,
+                reason="Defaulting to primary active task",
+                via="offline_heuristic",
+            )
+
+        if question.name == "interrupt_confirm_approved":
+            denied = bool(_V03_CONFIRM_DENY_RE.search(utterance))
+            approved = bool(_V03_CONFIRM_APPROVE_RE.search(utterance)) and not denied
+            return DecisionAnswer(
+                name=question.name,
+                probability=0.90 if approved else (0.10 if denied else 0.50),
+                choice="yes" if approved else "no",
+                reason="Explicit confirmation approval" if approved else ("Explicit denial" if denied else "Ambiguous confirmation"),
+                via="offline_heuristic",
+            )
+
+        if question.name == "interrupt_intent":
+            if has_pending_confirm and (
+                _V03_CONFIRM_APPROVE_RE.search(utterance) or _V03_CONFIRM_DENY_RE.search(utterance)
+            ) and not _V03_INTERRUPT_STEER_RE.search(utterance) and not _V03_INTERRUPT_PARALLEL_RE.search(utterance):
+                intent, prob, reason = ("confirm_reply", 0.92, "Pending confirmation matched approval/denial reply")
+            elif _V03_INTERRUPT_ABORT_RE.search(utterance):
+                intent, prob, reason = ("abort", 0.92, "Matched explicit abort/stop utterance")
+            elif _V03_INTERRUPT_STATUS_RE.search(utterance):
+                intent, prob, reason = ("status_query", 0.88, "Matched status/progress inquiry")
+            elif _V03_INTERRUPT_PARALLEL_RE.search(utterance):
+                intent, prob, reason = ("parallel_new", 0.86, "Matched parallel background task request")
+            elif _V03_INTERRUPT_STEER_RE.search(utterance) or _V03_SIMPLIFY_CUE_RE.search(utterance):
+                intent, prob, reason = ("steer", 0.86, "Matched mid-task steering/refinement cue")
+            else:
+                intent, prob, reason = ("chatter", 0.68, "No control/steering cue; treating as chatter")
+            return DecisionAnswer(
+                name=question.name,
+                probability=prob,
+                choice=_normalize_choice_value(intent, opts),
+                reason=reason,
+                via="offline_heuristic",
+            )
+        return None
+
+    def _decide_v03_review(self, question: DecisionQuestion, context_text: str) -> DecisionAnswer | None:
+        if not question.name.startswith("review_"):
+            return None
+        kv = self._parse_kv_context(context_text)
+        opts = list(question.options)
+
+        current_track = kv.get("currenttrack", "solo_worker").strip().lower()
+        signal_kind = kv.get("signalkind", "heartbeat").strip().lower()
+        signal_summary = kv.get("signalsummary", "")
+        suggested = kv.get("suggesteddirection", "").strip().lower()
+        try:
+            error_streak = int(kv.get("errorstreak", "0") or 0)
+        except ValueError:
+            error_streak = 0
+        try:
+            discovered = int(kv.get("discovereditems", "0") or 0)
+        except ValueError:
+            discovered = 0
+        try:
+            remaining = int(kv.get("remainingsubtasks", "1") or 1)
+        except ValueError:
+            remaining = 1
+        needs_visual = kv.get("needsvisual", "false").strip().lower() in {"true", "1", "yes"} or bool(
+            _V03_EXTERNAL_TOOLS_RE.search("")
+        )
+        if signal_kind == "visual_required" or _TRIAGE_VISUAL_CHECK_RE.search(signal_summary):
+            needs_visual = True
+        needs_external = kv.get("needsexternaltools", "false").strip().lower() in {"true", "1", "yes"} or (
+            signal_kind == "external_tools_required" or bool(_V03_EXTERNAL_TOOLS_RE.search(signal_summary))
+        )
+        simplify_cue = (
+            signal_kind == "simplification_discovered"
+            or suggested == "demote"
+            or bool(_V03_SIMPLIFY_CUE_RE.search(signal_summary))
+        )
+        expand_cue = (
+            signal_kind == "complexity_discovered"
+            or suggested == "promote"
+            or discovered >= 4
+            or bool(_TRIAGE_MULTI_CUE_RE.search(signal_summary))
+        )
+
+        # Compute canonical target decision
+        action = "continue"
+        target_track = current_track if current_track in {"reflex_live", "solo_worker", "leader_workers", "external_agent"} else "solo_worker"
+        target_workers = 1 if target_track == "solo_worker" else (max(2, min(5, discovered or 2)) if target_track == "leader_workers" else (0 if target_track == "reflex_live" else 1))
+        prob = 0.84
+        reason = "Current topology remains appropriate"
+
+        if signal_kind == "human_abort":
+            action, prob, reason = ("abort", 0.98, "Human requested abort")
+        elif needs_external or suggested == "handoff_external":
+            action, target_track, target_workers, prob, reason = (
+                "handoff_external",
+                "external_agent",
+                1,
+                0.92,
+                "External code/file/MCP tools required -> handoff to external_agent",
+            )
+        elif signal_kind == "safety_gate" or suggested == "ask_user":
+            action, prob, reason = ("ask_user", 0.92, "Confirmation or user clarification needed")
+        elif simplify_cue and current_track != "reflex_live":
+            action = "demote"
+            if current_track == "external_agent":
+                target_track, target_workers = ("solo_worker", 1)
+            elif current_track == "leader_workers":
+                target_track, target_workers = ("solo_worker", 1)
+            else:
+                target_track, target_workers = ("reflex_live", 0)
+            prob, reason = (0.86, f"Task simplified -> demote from {current_track} to {target_track}")
+        elif expand_cue and current_track in {"reflex_live", "solo_worker"}:
+            action = "promote"
+            if current_track == "reflex_live" and discovered < 2 and not _TRIAGE_MULTI_CUE_RE.search(signal_summary):
+                target_track, target_workers = ("solo_worker", 1)
+            else:
+                target_track = "leader_workers"
+                target_workers = max(2, min(5, discovered if discovered >= 2 else 3))
+            prob, reason = (0.86, f"Discovered complexity/fan-out -> promote to {target_track}")
+        elif signal_kind == "stalled_or_failed" or error_streak >= 2:
+            if current_track == "reflex_live":
+                action, target_track, target_workers, prob, reason = (
+                    "promote",
+                    "solo_worker",
+                    1,
+                    0.88,
+                    "Consecutive errors on reflex_live -> promote to solo_worker",
+                )
+            elif current_track == "solo_worker":
+                action, target_track, target_workers, prob, reason = (
+                    "promote",
+                    "leader_workers",
+                    2,
+                    0.88,
+                    "Stalled/errored on solo_worker -> promote to leader_workers (Neon Leader)",
+                )
+            elif current_track == "leader_workers":
+                action, target_track, prob, reason = (
+                    "replan_with_leader",
+                    "leader_workers",
+                    0.86,
+                    "Errors on leader_workers -> trigger Leader replan",
+                )
+            else:
+                action, prob, reason = ("ask_user", 0.85, "External track stalled -> ask user")
+        elif signal_kind == "visual_required":
+            if current_track == "reflex_live":
+                action, target_track, target_workers, prob, reason = (
+                    "promote",
+                    "solo_worker",
+                    1,
+                    0.86,
+                    "Visual/canvas verification required -> promote to solo_worker with visual enabled",
+                )
+            else:
+                action, prob, reason = ("reconfigure_workers", 0.85, "Enable visual grounding on active workers")
+        elif signal_kind == "human_steer":
+            if suggested == "replan" or current_track in {"leader_workers", "solo_worker"}:
+                action, prob, reason = ("replan_with_leader", 0.85, "Human steering requires Leader plan revision")
+            else:
+                action, prob, reason = ("continue", 0.78, "Apply minor human steer in place")
+        elif signal_kind == "phase_complete":
+            if current_track == "leader_workers" and remaining <= 1:
+                action, target_track, target_workers, prob, reason = (
+                    "demote",
+                    "solo_worker",
+                    1,
+                    0.82,
+                    "Parallel phase completed with <=1 remaining subtask -> demote to solo_worker",
+                )
+            else:
+                action, prob, reason = ("continue", 0.84, "Proceed to next planned phase")
+
+        if question.name == "review_action":
+            return DecisionAnswer(
+                name=question.name,
+                probability=prob,
+                choice=_normalize_choice_value(action, opts),
+                reason=reason,
+                via="offline_heuristic",
+            )
+        if question.name == "review_target_track":
+            return DecisionAnswer(
+                name=question.name,
+                probability=prob,
+                choice=_normalize_choice_value(target_track, opts),
+                reason=reason,
+                via="offline_heuristic",
+            )
+        if question.name == "review_target_workers":
+            numeric_opts = [int(o) for o in opts if str(o).isdigit()]
+            max_opt = max(numeric_opts) if numeric_opts else max(1, target_workers)
+            clamped = max(0 if 0 in numeric_opts else 1, min(max_opt, target_workers))
+            return DecisionAnswer(
+                name=question.name,
+                probability=prob,
+                choice=_normalize_choice_value(str(clamped), opts),
+                reason=f"Target workers={clamped}",
+                via="offline_heuristic",
+            )
+        if question.name == "review_needs_visual":
+            return DecisionAnswer(
+                name=question.name,
+                probability=0.88 if needs_visual else 0.14,
+                choice="yes" if needs_visual else "no",
+                reason="Visual check needed" if needs_visual else "DOM/AX sufficient",
+                via="offline_heuristic",
+            )
+        return None
+
     def _pick_choice(self, question: DecisionQuestion, context_text: str) -> tuple[str, float, str]:
         options = list(question.options)
         if not options:
@@ -462,6 +932,10 @@ class OfflineHeuristicDecider:
         triage_ans = self._decide_triage(question, context_text)
         if triage_ans is not None:
             return triage_ans
+        for handler in (self._decide_v03_route, self._decide_v03_interrupt, self._decide_v03_review):
+            v03_ans = handler(question, context_text)
+            if v03_ans is not None:
+                return v03_ans
         combined = f"{question.prompt}\n{context_text}".strip()
         if question.kind == "choice":
             choice, prob, reason = self._pick_choice(question, context_text)
