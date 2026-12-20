@@ -61,6 +61,18 @@ class WatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(nf["items"], ["new-request", "constant"])
         self.assertEqual(self.cdp.create_ephemeral_context.call_count, 2)
 
+    async def test_desktop_fallback_watch_reuses_only_its_worker(self):
+        self.orch._fallback_browser = SimpleNamespace(
+            headless=True, _explicit_endpoint=False, max_tabs=10, cdp=self.cdp
+        )
+        self.orch.driver = SimpleNamespace(platform_name="linux", _cdp=object())
+        with patch.dict("os.environ", {"SKYGRAVITY_CDP_URL": ""}):
+            result = await self.feed.run({"urls": [self.url], "polls": 2, "interval_s": 1}, AsyncMock())
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["items"], ["second", "constant"])
+        self.cdp.create_ephemeral_context.assert_called_once()
+        self.cdp.dispose_ephemeral_context.assert_called_once_with("one")
+
     async def test_uncertain_refresh_closes_then_creates_a_new_tab(self):
         self.cdp.refresh_fixed_source.return_value = False
         res = await self.feed.run({"urls": [self.url], "polls": 2, "interval_s": 1}, AsyncMock())

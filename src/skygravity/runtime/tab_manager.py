@@ -291,6 +291,7 @@ class _OrchestratorTabMixin:
         wait_timeout_s: float = 8.0,
         new_window: bool = False,
         browser_context_id: str | None = None,
+        expected_cdp: Any = None,
     ) -> dict[str, Any]:
         """Validate URL through SafetyGate and open a new CDP browser tab."""
         clean_url = (url or "about:blank").strip() or "about:blank"
@@ -313,6 +314,8 @@ class _OrchestratorTabMixin:
                 "tab": None,
             }
         cdp = await self._get_cdp_async(ensure_started=True)
+        if expected_cdp is not None and cdp is not expected_cdp:
+            return {"ok": False, "status": "error", "error": "Managed browser changed", "tab": None}
         if cdp is None or not callable(getattr(cdp, "new_tab", None)):
             return {
                 "ok": False,
@@ -551,6 +554,7 @@ class _OrchestratorTabMixin:
         wait_timeout_s: float = 8.0,
         label: str = "",
         browser_context_id: str | None = None,
+        expected_cdp: Any = None,
     ) -> dict[str, Any]:
         """Acquire an exclusive tab lease for a worker agent (opening a new ephemeral tab if tab_id is omitted)."""
         owner = str(owner_id or "").strip()
@@ -611,6 +615,8 @@ class _OrchestratorTabMixin:
             }
 
         context_arg = {"browser_context_id": browser_context_id} if browser_context_id is not None else {}
+        if expected_cdp is not None:
+            context_arg["expected_cdp"] = expected_cdp
         opened = await self.open_tab(
             url,
             **context_arg,

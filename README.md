@@ -125,6 +125,9 @@ skygravity mcp
 
 拡張機能を使わずに専用ブラウザを常駐させるには、MCP の起動引数に
 「mcp --platform headless」を指定し、SKYGRAVITY_CDP_URL は未設定にします。
+Windows、macOS、Linuxの既定起動でも、同じセッションでSkyGravity管理下の
+ヘッドレスChromiumを利用できれば、sky_batchとsky_feedを実行できます。
+外部CDPに接続したブラウザでは実行できません。
 sky_batch と sky_feed はジョブごとに新しいブラウザコンテキストにタブを開き、完了・失敗・中断時に回収します。
 既存の Cookie、サイトの保存データ、ログイン状態は引き継ぎません。分離が使えない場合は、既定コンテキストへ切り替えず失敗を返します。
 認証済みタブの操作や外部モデルへの情報送信を許可する機能ではありません。
