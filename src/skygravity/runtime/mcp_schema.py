@@ -607,6 +607,115 @@ MCP_TOOLS: tuple[dict[str, Any], ...] = (
             "properties": {},
         },
     },
+    {
+        "name": "sky_board",
+        "description": (
+            "Control the v0.3 6-Pane Live Research Board (fixed 6 slots: unused slots stay blue STANDBY, "
+            "Slots 1-5 stream live headless Chromium pages with AI cursors and grounded <=28-char thought_line "
+            "bubbles, Slot 6 hosts Lead synthesis cards/table/confirmation). Use batched slots[] on start/browse/"
+            "focus/say and cards[] on report to minimize round-trips and tokens. Default layout 'auto' switches "
+            "between 3x2 (landscape) and 2x3 (portrait/half-screen). Does not start a server for status/stop."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["start", "browse", "focus", "say", "report", "standby", "status", "stop"],
+                    "default": "status",
+                },
+                "port": {"type": "integer", "minimum": 0, "maximum": 65535},
+                "query": {"type": "string"},
+                "layout": {"type": "string", "enum": ["auto", "2x3", "3x2"], "default": "auto"},
+                "phase": {"type": "string", "enum": ["standby", "running", "confirm", "done"]},
+                "phase_label": {"type": "string"},
+                "reset": {"type": "boolean", "default": True},
+                "slot": {"type": "integer", "minimum": 1, "maximum": 6},
+                "url": {"type": "string"},
+                "focus_text": {"type": "string"},
+                "thought_line": {"type": "string"},
+                "loading_thought": {"type": "string"},
+                "label": {"type": "string"},
+                "site_label": {"type": "string"},
+                "status": {"type": "string"},
+                "scroll_y": {"type": "integer"},
+                "wait_s": {"type": "number", "minimum": 0, "maximum": 5},
+                "x": {"type": "number", "minimum": 0, "maximum": 1},
+                "y": {"type": "number", "minimum": 0, "maximum": 1},
+                "click": {"type": "boolean"},
+                "slots": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 6,
+                    "items": {
+                        "type": "object",
+                        "required": ["slot"],
+                        "additionalProperties": False,
+                        "properties": {
+                            "slot": {"type": "integer", "minimum": 1, "maximum": 6},
+                            "url": {"type": "string"},
+                            "focus_text": {"type": "string"},
+                            "scroll_y": {"type": "integer"},
+                            "thought_line": {"type": "string"},
+                            "loading_thought": {"type": "string"},
+                            "label": {"type": "string"},
+                            "site_label": {"type": "string"},
+                            "status": {"type": "string"},
+                            "wait_s": {"type": "number", "minimum": 0, "maximum": 5},
+                            "x": {"type": "number", "minimum": 0, "maximum": 1},
+                            "y": {"type": "number", "minimum": 0, "maximum": 1},
+                            "click": {"type": "boolean"},
+                        },
+                    },
+                },
+                "heading": {"type": "string"},
+                "hint": {"type": "string"},
+                "confirm_label": {"type": "string"},
+                "confirm_state": {"type": "string", "enum": ["idle", "awaiting_confirm", "done"]},
+                "clear_cards": {"type": "boolean"},
+                "card": {
+                    "type": "object",
+                    "required": ["tag", "text"],
+                    "additionalProperties": False,
+                    "properties": {
+                        "tag": {"type": "string"},
+                        "text": {"type": "string"},
+                        "color": {"type": "string"},
+                    },
+                },
+                "cards": {
+                    "type": "array",
+                    "maxItems": 6,
+                    "items": {
+                        "type": "object",
+                        "required": ["tag", "text"],
+                        "additionalProperties": False,
+                        "properties": {
+                            "tag": {"type": "string"},
+                            "text": {"type": "string"},
+                            "color": {"type": "string"},
+                        },
+                    },
+                },
+                "table_headers": {
+                    "type": "array",
+                    "maxItems": 4,
+                    "items": {"type": "string"},
+                },
+                "table_rows": {
+                    "type": "array",
+                    "maxItems": 5,
+                    "items": {
+                        "type": "array",
+                        "maxItems": 4,
+                        "items": {"type": "string"},
+                    },
+                },
+                "compact": {"type": "boolean", "default": True},
+            },
+        },
+    },
 )
 
 
