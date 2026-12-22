@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import subprocess
 import sys
@@ -14,6 +15,7 @@ import urllib.error
 import urllib.request
 
 from skygravity.config import SkyGravityConfig
+from skygravity.core.contracts import SessionState
 from skygravity.core.ja_instant import normalize_ja_utterance, parse_ja_instant
 from skygravity.drivers.mock import MockOSDriver
 from skygravity.drivers.overlay import AppKitOverlayBackend
@@ -40,6 +42,7 @@ class _DummyBoardBackend:
 
     def __init__(self) -> None:
         self.closed = False
+        self.close_all_calls = 0
 
     def browse(self, slot_id: int, url: str, *, focus_text: str | None = None, scroll_y: int | None = None, wait_s: float = 0.0) -> BrowseCapture:
         return BrowseCapture(
@@ -65,7 +68,7 @@ class _DummyBoardBackend:
         pass
 
     def close_all(self) -> None:
-        pass
+        self.close_all_calls += 1
 
     def shutdown(self) -> None:
         self.closed = True
@@ -178,13 +181,43 @@ class TestJaInstantGrammar(unittest.TestCase):
         self.assertIsNone(parse_ja_instant("Apple Watch Ultraについて調べて"))
         self.assertIsNone(parse_ja_instant("最新のMacBookとAirを比較して教えて"))
 
+    def test_quoted_payload_not_captured_by_tile_matcher(self) -> None:
+        m_type = parse_ja_instant("「右半分に6画面並べて」と入力")
+        self.assertIsNotNone(m_type)
+        self.assertEqual(m_type.kind, "dsl")
+        self.assertEqual(m_type.intent, "type")
+        self.assertEqual(m_type.commands, ('type "右半分に6画面並べて"',))
+
+        m_click = parse_ja_instant("「右半分に6画面並べて」ボタンをクリック")
+        self.assertIsNotNone(m_click)
+        self.assertEqual(m_click.kind, "dsl")
+        self.assertEqual(m_click.intent, "click")
+        self.assertEqual(m_click.commands, ('click @"右半分に6画面並べて"',))
+
+        m_quoted_sep = parse_ja_instant("「保存してから閉じて」と入力")
+        self.assertIsNotNone(m_quoted_sep)
+        self.assertEqual(m_quoted_sep.intent, "type")
+        self.assertEqual(m_quoted_sep.commands, ('type "保存してから閉じて"',))
+
     def test_compound_fail_closed(self) -> None:
         m_ok = parse_ja_instant("下にスクロールしてからコピー")
         self.assertIsNotNone(m_ok)
         self.assertEqual(m_ok.intent, "compound")
         self.assertEqual(m_ok.commands, ("scroll 0 -5", "press cmd+c"))
 
+        m_url_copy = parse_ja_instant("https://example.com を表示してからコピー")
+        self.assertIsNotNone(m_url_copy)
+        self.assertEqual(m_url_copy.intent, "compound")
+        self.assertEqual(m_url_copy.commands, ('navigate "https://example.com"', "press cmd+c"))
+
+        m_quoted_then_copy = parse_ja_instant("「保存してから閉じて」と入力してからコピー")
+        self.assertIsNotNone(m_quoted_then_copy)
+        self.assertEqual(m_quoted_then_copy.intent, "compound")
+        self.assertEqual(m_quoted_then_copy.commands, ('type "保存してから閉じて"', "press cmd+c"))
+
         self.assertIsNone(parse_ja_instant("下にスクロールしてから要約を調べて"))
+        self.assertIsNone(parse_ja_instant("https://example.com を表示してから要約を調べて"))
+        self.assertIsNone(parse_ja_instant("コピーしてから"))
 
     def test_latency_100_parses(self) -> None:
         samples = [
@@ -255,11 +288,14 @@ class TestTiledOverlayGeometry(unittest.TestCase):
 class TestLiveBoardOverlayEndpointsAndTools(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.stop_calls = 0
+        self.stop_reasons: list[str] = []
 
-        def _on_stop() -> None:
+        def _on_stop(reason: str) -> None:
             self.stop_calls += 1
+            self.stop_reasons.append(reason)
 
-        self.hub = BoardHub(backend=_DummyBoardBackend(), on_stop=_on_stop)
+        self.backend = _DummyBoardBackend()
+        self.hub = BoardHub(backend=self.backend, on_stop=_on_stop)
         self.server = LiveBoardServer(hub=self.hub, host="127.0.0.1", port=0)
         self.base_url = self.server.start_background()
 
@@ -383,7 +419,10 @@ class TestLiveBoardOverlayEndpointsAndTools(unittest.IsolatedAsyncioTestCase):
 
         r_stop = run_board_ctl(self.base_url, "stop", reason="cli_test")
         self.assertTrue(r_stop["stopped"])
+        self.assertEqual(r_stop["backend_cleanup"], "completed")
         self.assertEqual(self.stop_calls, 1)
+        self.assertEqual(self.stop_reasons, ["cli_test"])
+        self.assertGreaterEqual(self.backend.close_all_calls, 1)
 
     async def test_mcp_sky_board_overlay_actions(self) -> None:
         orch = SkyGravityOrchestrator(config=SkyGravityConfig(), driver=MockOSDriver())
@@ -424,6 +463,50 @@ class TestLiveBoardOverlayEndpointsAndTools(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(payload_prompts["count"], 1)
         finally:
             mcp._board_server = None
+
+    async def test_mcp_ensure_board_server_stop_cancels_running_action(self) -> None:
+        dummy_backend = _DummyBoardBackend()
+        orch = SkyGravityOrchestrator(config=SkyGravityConfig(), driver=MockOSDriver())
+        mcp = SkyGravityMCPServer(orchestrator=orch, board_backend_factory=lambda: dummy_backend)
+        srv = mcp._ensure_board_server(port=0)
+        try:
+            # 1) POST /api/stop cancels a pending cancellable MCP task and halts orchestrator.
+            pending_task = asyncio.create_task(asyncio.sleep(30))
+            mcp._cancellable_action_tasks.add(pending_task)
+            await asyncio.sleep(0)
+
+            stop_res = await asyncio.to_thread(board_http_request, srv.url, "/api/stop", {"reason": "esc_double"})
+            self.assertTrue(stop_res["stopped"])
+            self.assertEqual(stop_res["orchestrator_state"], SessionState.TERMINATED)
+            self.assertEqual(stop_res["cleanup_status"], "pending")
+            self.assertEqual(stop_res["pending_actions"], 1)
+            self.assertEqual(stop_res["backend_cleanup"], "completed")
+            self.assertEqual(orch.state, SessionState.TERMINATED)
+            self.assertGreaterEqual(dummy_backend.close_all_calls, 1)
+            with self.assertRaises(asyncio.CancelledError):
+                await pending_task
+            mcp._cancellable_action_tasks.discard(pending_task)
+
+            # 2) Japanese stop prompt ("停止") also invokes emergency cancellation path.
+            orch.state = SessionState.ACTING
+            pending_task_2 = asyncio.create_task(asyncio.sleep(30))
+            mcp._cancellable_action_tasks.add(pending_task_2)
+            await asyncio.sleep(0)
+
+            prompt_res = await asyncio.to_thread(
+                board_http_request,
+                srv.url,
+                "/api/prompt",
+                {"text": "停止", "source": "shigaraki", "platform": "macos"},
+            )
+            self.assertTrue(prompt_res["matched_instant"])
+            self.assertEqual(prompt_res["kind"], "stop")
+            self.assertEqual(orch.state, SessionState.TERMINATED)
+            with self.assertRaises(asyncio.CancelledError):
+                await pending_task_2
+            mcp._cancellable_action_tasks.discard(pending_task_2)
+        finally:
+            mcp._shutdown_board_server()
 
 
 class TestAppKitOverlaySharingType(unittest.TestCase):

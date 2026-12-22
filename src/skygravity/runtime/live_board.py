@@ -666,7 +666,7 @@ class BoardHub:
         self,
         backend: BoardBrowserBackend | None = None,
         *,
-        on_stop: Callable[[], None] | None = None,
+        on_stop: Callable[[str], Any] | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self._backend: BoardBrowserBackend = backend if backend is not None else CDPBoardBackend()
@@ -1060,20 +1060,64 @@ class BoardHub:
         return self.snapshot()
 
     def trigger_stop(self, reason: str = "overlay_stop") -> dict[str, Any]:
-        """Trigger emergency stop state on the board and invoke optional stop callback."""
-        cb: Callable[[], None] | None
+        """Trigger emergency stop state on the board, invoke stop callback, and close active backend slots."""
+        stop_reason = str(reason or "overlay_stop")
+        cb: Callable[[str], Any] | None
         with self._lock:
             self.session["phase"] = "standby"
-            self.session["phase_label"] = "緊急停止 (Esc×2)"
+            self.session["phase_label"] = "緊急停止 (Esc×2)" if stop_reason == "esc_double" else f"緊急停止 ({stop_reason})"
             self.session["finished_at"] = time.time()
+            for slot in self.slots.values():
+                if slot.get("mode") != "standby":
+                    slot["status"] = "停止"
+                    slot["updated_at"] = time.time()
             cb = self._on_stop_callback
+
+        stop_detail: dict[str, Any] | None = None
         if cb is not None:
             try:
-                cb()
+                raw_detail = cb(stop_reason)
+                if isinstance(raw_detail, dict):
+                    stop_detail = raw_detail
             except Exception:
                 pass
+
+        # Close open browser slot tabs off the lock so standalone board servers also halt active pages.
+        backend_close_error = ""
+
+        def _close_backend_slots() -> None:
+            nonlocal backend_close_error
+            try:
+                self._backend.close_all()
+            except Exception as exc:
+                backend_close_error = str(exc)
+
+        close_thread = threading.Thread(
+            target=_close_backend_slots,
+            name="sg-board-stop-close",
+            daemon=True,
+        )
+        close_thread.start()
+        close_thread.join(timeout=0.5)
+        backend_cleanup = "pending" if close_thread.is_alive() else ("error" if backend_close_error else "completed")
+
         self._broadcast()
-        return {"ok": True, "stopped": True, "reason": str(reason or "overlay_stop")}
+        out: dict[str, Any] = {
+            "ok": True,
+            "stopped": True,
+            "reason": stop_reason,
+            "backend_cleanup": backend_cleanup,
+        }
+        if backend_close_error:
+            out["backend_error"] = backend_close_error
+        if stop_detail is not None:
+            if "state" in stop_detail:
+                out["orchestrator_state"] = stop_detail["state"]
+            if "cleanup_status" in stop_detail:
+                out["cleanup_status"] = stop_detail["cleanup_status"]
+            if "pending_actions" in stop_detail:
+                out["pending_actions"] = stop_detail["pending_actions"]
+        return out
 
     def ingest_prompt(self, body: dict[str, Any]) -> dict[str, Any]:
         """Ingest a Japanese prompt from popup/Shigaraki, running 0ms instant grammar first."""
@@ -1551,6 +1595,7 @@ class LiveBoardServer:
         port: int = 8787,
         backend: str = "cdp",
         allow_non_loopback: bool = False,
+        on_stop: Callable[[str], Any] | None = None,
     ) -> None:
         if not allow_non_loopback and not _is_loopback_host(host):
             raise ValueError(
@@ -1558,7 +1603,12 @@ class LiveBoardServer:
             )
         self.host = host
         self.requested_port = int(port)
-        self.hub = hub if hub is not None else BoardHub(backend=_create_backend(backend))
+        if hub is not None:
+            self.hub = hub
+            if on_stop is not None:
+                self.hub._on_stop_callback = on_stop
+        else:
+            self.hub = BoardHub(backend=_create_backend(backend), on_stop=on_stop)
         self._server = _ReuseThreadingHTTPServer((self.host, self.requested_port), make_board_handler(self.hub))
         self.port = int(self._server.server_address[1])
         self._thread: threading.Thread | None = None

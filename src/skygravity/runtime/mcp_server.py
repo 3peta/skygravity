@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import concurrent.futures
 import dataclasses
 import errno
 import io
@@ -55,14 +56,65 @@ class SkyGravityMCPServer:
         self._board_server: LiveBoardServer | None = None
         self._board_backend_factory = board_backend_factory
 
+    def _cancel_orchestrator_and_tasks(self, reason: str) -> dict[str, Any]:
+        stop_summary = self.orchestrator.emergency_stop(reason)
+        pending = [task for task in self._cancellable_action_tasks if not task.done()]
+        for task in pending:
+            if not task.cancelling():
+                task.cancel()
+        # Signal that cancellation has been requested, not that all cleanup
+        # has already been acknowledged by Chromium.
+        if pending:
+            stop_summary["cleanup_status"] = "pending"
+            stop_summary["pending_actions"] = len(pending)
+        return stop_summary
+
+    def _stop_from_board_thread(
+        self,
+        reason: str,
+        loop: asyncio.AbstractEventLoop | None,
+    ) -> dict[str, Any]:
+        stop_reason = str(reason or "overlay_stop")
+        if loop is not None and not loop.is_closed() and loop.is_running():
+            try:
+                running_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                running_loop = None
+            if running_loop is loop:
+                return self._cancel_orchestrator_and_tasks(stop_reason)
+            fut: concurrent.futures.Future[dict[str, Any]] = concurrent.futures.Future()
+
+            def _run_on_loop() -> None:
+                if fut.cancelled():
+                    return
+                try:
+                    fut.set_result(self._cancel_orchestrator_and_tasks(stop_reason))
+                except Exception as exc:
+                    fut.set_exception(exc)
+
+            try:
+                loop.call_soon_threadsafe(_run_on_loop)
+                return fut.result(timeout=2.0)
+            except (RuntimeError, concurrent.futures.TimeoutError):
+                pass
+        return self._cancel_orchestrator_and_tasks(stop_reason)
+
     def _ensure_board_server(self, port: int | None = None) -> LiveBoardServer:
         if self._board_server is not None and self._board_server.is_running:
             return self._board_server
         target_port = 8787 if port is None else int(port)
+        try:
+            loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+
+        def _on_overlay_stop(reason: str) -> dict[str, Any]:
+            return self._stop_from_board_thread(reason, loop)
+
         hub = (
-            BoardHub(backend=self._board_backend_factory())
+            BoardHub(backend=self._board_backend_factory(), on_stop=_on_overlay_stop)
             if self._board_backend_factory is not None
-            else BoardHub()
+            else BoardHub(on_stop=_on_overlay_stop)
         )
         try:
             srv = LiveBoardServer(hub=hub, port=target_port)
@@ -122,16 +174,7 @@ class SkyGravityMCPServer:
         }
 
     async def _handle_priority_stop(self, msg: dict[str, Any], writer: Any) -> None:
-        stop_summary = self.orchestrator.emergency_stop("mcp_stop")
-        pending = [task for task in self._cancellable_action_tasks if not task.done()]
-        for task in pending:
-            if not task.cancelling():
-                task.cancel()
-        # Signal that cancellation has been requested, not that all cleanup
-        # has already been acknowledged by Chromium.
-        if pending:
-            stop_summary["cleanup_status"] = "pending"
-            stop_summary["pending_actions"] = len(pending)
+        stop_summary = self._cancel_orchestrator_and_tasks("mcp_stop")
         req_id = msg.get("id")
         if req_id is not None:
             await self._send_json(

@@ -228,6 +228,34 @@ def _parse_single_ja(
             thought_line="全スロット待機に戻すよ",
         )
 
+    # 2.5. Explicit quoted type / click must precede keyword substring matchers (e.g. tile).
+    m_type = _QUOTED_TYPE_RE.match(norm) or _EN_TYPE_RE.match(norm)
+    if m_type:
+        payload = next((g for g in m_type.groups() if g is not None), "")
+        if payload:
+            try:
+                cmds = _validated_dsl(f'type "{_escape_dsl_quoted(payload)}"')
+                return InstantMatch("dsl", "type", cmds, False, "文字を入力するね")
+            except CommandParseError:
+                return None
+
+    m_qclick = _QUOTED_CLICK_RE.match(norm)
+    if m_qclick:
+        target = next((g for g in m_qclick.groups() if g is not None), "").strip()
+        if target:
+            needs_conf = _has_confirm_keyword(target, raw_text)
+            try:
+                cmds = _validated_dsl(f'click @"{_escape_dsl_quoted(target)}"')
+                return InstantMatch(
+                    "dsl",
+                    "click",
+                    cmds,
+                    needs_conf,
+                    "確認してから押すね" if needs_conf else f"「{target[:12]}」押すよ",
+                )
+            except CommandParseError:
+                return None
+
     # 3. Tiled window arrangement
     if _TILE_CUE_RE.search(norm) and any(
         tok in norm for tok in ("右半分", "左半分", "画面半分", "全画面", "フルスクリーン", "タイル", "画面", "枚並べ", "3分の2")
@@ -347,18 +375,7 @@ def _parse_single_ja(
         intent, cmd, thought = edit_map[norm]
         return InstantMatch("dsl", intent, _validated_dsl(cmd), False, thought)
 
-    # 7. Quoted or explicit type
-    m_type = _QUOTED_TYPE_RE.match(norm) or _EN_TYPE_RE.match(norm)
-    if m_type:
-        payload = next((g for g in m_type.groups() if g is not None), "")
-        if payload:
-            try:
-                cmds = _validated_dsl(f'type "{_escape_dsl_quoted(payload)}"')
-                return InstantMatch("dsl", "type", cmds, False, "文字を入力するね")
-            except CommandParseError:
-                return None
-
-    # 8. URL navigation (reject non-HTTP(S) schemes outright)
+    # 7. URL navigation (reject non-HTTP(S) schemes outright)
     if _FORBIDDEN_SCHEME_RE.search(norm):
         return None
     m_url = _URL_RE.search(norm)
@@ -381,24 +398,7 @@ def _parse_single_ja(
             except CommandParseError:
                 return None
 
-    # 9. Explicit click
-    m_qclick = _QUOTED_CLICK_RE.match(norm)
-    if m_qclick:
-        target = next((g for g in m_qclick.groups() if g is not None), "").strip()
-        if target:
-            needs_conf = _has_confirm_keyword(target, raw_text)
-            try:
-                cmds = _validated_dsl(f'click @"{_escape_dsl_quoted(target)}"')
-                return InstantMatch(
-                    "dsl",
-                    "click",
-                    cmds,
-                    needs_conf,
-                    "確認してから押すね" if needs_conf else f"「{target[:12]}」押すよ",
-                )
-            except CommandParseError:
-                return None
-
+    # 8. Unquoted label click (quoted clicks are handled earlier in step 2.5)
     m_lclick = _LABEL_CLICK_RE.match(norm)
     if m_lclick:
         target = m_lclick.group(1).strip()
@@ -416,7 +416,7 @@ def _parse_single_ja(
             except CommandParseError:
                 return None
 
-    # 10. Open app
+    # 9. Open app
     m_open = _OPEN_APP_RE.match(norm)
     if m_open:
         raw_target = m_open.group(1).strip().strip("「」『』\"")
@@ -433,6 +433,26 @@ def _parse_single_ja(
     return None
 
 
+def _split_compound_outside_quotes(raw: str) -> list[str] | None:
+    """Split on compound separators outside quoted literals; return None if none exist."""
+    placeholders: list[str] = []
+
+    def _stash(match: re.Match[str]) -> str:
+        placeholders.append(match.group(0))
+        return f"\x00Q{len(placeholders) - 1}\x00"
+
+    protected = _QUOTE_BLOCK_RE.sub(_stash, raw)
+    if not _COMPOUND_SPLIT_RE.search(protected):
+        return None
+    segments: list[str] = []
+    for part in _COMPOUND_SPLIT_RE.split(protected):
+        restored = part
+        for idx, original in enumerate(placeholders):
+            restored = restored.replace(f"\x00Q{idx}\x00", original)
+        segments.append(restored.strip())
+    return segments
+
+
 def parse_ja_instant(
     text: str,
     *,
@@ -444,32 +464,28 @@ def parse_ja_instant(
     if not raw:
         return None
 
-    # Check direct single match first
-    single = _parse_single_ja(raw, platform=platform, last_scroll=last_scroll)
-    if single is not None:
-        return single
+    # Validate compound segments outside quotes BEFORE any permissive single-command match.
+    compound_parts = _split_compound_outside_quotes(raw)
+    if compound_parts is not None:
+        if any(not p for p in compound_parts) or not (2 <= len(compound_parts) <= 3):
+            return None
+        matched: list[InstantMatch] = []
+        for part in compound_parts:
+            sub = _parse_single_ja(part, platform=platform, last_scroll=last_scroll)
+            if sub is None or sub.kind != "dsl":
+                return None
+            matched.append(sub)
+        all_cmds = tuple(cmd for m in matched for cmd in m.commands)
+        needs_conf = any(m.needs_confirmation for m in matched)
+        return InstantMatch(
+            kind="dsl",
+            intent="compound",
+            commands=all_cmds,
+            needs_confirmation=needs_conf,
+            thought_line="順番にまとめてやるね！",
+        )
 
-    # Fail-closed compound split (max 3 segments)
-    if _COMPOUND_SPLIT_RE.search(raw):
-        parts = [p.strip() for p in _COMPOUND_SPLIT_RE.split(raw) if p.strip()]
-        if 2 <= len(parts) <= 3:
-            matched: list[InstantMatch] = []
-            for part in parts:
-                sub = _parse_single_ja(part, platform=platform, last_scroll=last_scroll)
-                if sub is None or sub.kind != "dsl":
-                    return None
-                matched.append(sub)
-            all_cmds = tuple(cmd for m in matched for cmd in m.commands)
-            needs_conf = any(m.needs_confirmation for m in matched)
-            return InstantMatch(
-                kind="dsl",
-                intent="compound",
-                commands=all_cmds,
-                needs_confirmation=needs_conf,
-                thought_line="順番にまとめてやるね！",
-            )
-
-    return None
+    return _parse_single_ja(raw, platform=platform, last_scroll=last_scroll)
 
 
 __all__ = [
