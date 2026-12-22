@@ -1,4 +1,4 @@
-"""SkyGravity CLI (`doctor`, `mcp`, `demo`, `bench`, `run`)."""
+"""SkyGravity CLI (`doctor`, `mcp`, `demo`, `bench`, `run`, `board`)."""
 
 from __future__ import annotations
 
@@ -35,6 +35,7 @@ from skygravity.perception.scene_graph import SceneGraph
 from skygravity.providers.factory import create_live_client
 from skygravity.providers.gemini_live import LiveSessionConfig
 from skygravity.runtime.audio_io import create_audio_backend, detect_audio_backend
+from skygravity.runtime.live_board import LiveBoardServer, run_board_ctl
 from skygravity.runtime.live_runner import LiveRunnerConfig, LiveSessionRunner
 from skygravity.runtime.mcp_server import SkyGravityMCPServer
 from skygravity.runtime.orchestrator import SkyGravityOrchestrator
@@ -767,6 +768,84 @@ def _build_parser() -> argparse.ArgumentParser:
     p_prof.add_argument("--key", default="", help="Target page_key for clear or inspect")
     p_prof.add_argument("--cache-path", default="", help="Optional path to page_profiles.json")
     p_prof.add_argument("--json", action="store_true", help="Output JSON")
+
+    p_board = sub.add_parser("board", help="Serve or control the v0.3 6-Pane Live Research Board")
+    board_sub = p_board.add_subparsers(dest="board_cmd", required=True)
+
+    p_b_serve = board_sub.add_parser("serve", help="Run the 6-Pane Live Research Board HTTP/SSE server")
+    p_b_serve.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    p_b_serve.add_argument("--port", type=int, default=8787, help="Bind port (default: 8787)")
+    p_b_serve.add_argument(
+        "--backend",
+        default="cdp",
+        choices=["cdp", "playwright"],
+        help="Browser backend (default: cdp; playwright is optional)",
+    )
+    p_b_serve.add_argument(
+        "--allow-non-loopback",
+        action="store_true",
+        help="Explicitly allow binding outside 127.0.0.1/localhost/::1",
+    )
+
+    p_b_ctl = board_sub.add_parser("ctl", help="Send control commands to a running Live Research Board server")
+    p_b_ctl.add_argument("--base-url", default="http://127.0.0.1:8787", help="Board server base URL")
+    ctl_sub = p_b_ctl.add_subparsers(dest="ctl_cmd", required=True)
+
+    p_ctl_start = ctl_sub.add_parser("start", help="Start or reset a research session")
+    p_ctl_start.add_argument("--query", required=True)
+    p_ctl_start.add_argument("--layout", choices=["auto", "2x3", "3x2"], default="auto")
+    p_ctl_start.add_argument("--no-reset", action="store_true")
+
+    p_ctl_phase = ctl_sub.add_parser("phase", help="Update top HUD phase")
+    p_ctl_phase.add_argument("phase", choices=["standby", "running", "confirm", "done"])
+    p_ctl_phase.add_argument("--label", default="")
+
+    p_ctl_browse = ctl_sub.add_parser("browse", help="Open a real website in a slot (1..6)")
+    p_ctl_browse.add_argument("slot", type=int, choices=range(1, 7))
+    p_ctl_browse.add_argument("--url", required=True)
+    p_ctl_browse.add_argument("--focus", default="", help="Substring to scroll to and highlight")
+    p_ctl_browse.add_argument("--say", default="", help="Tachikoma thought_line (<=28 chars)")
+    p_ctl_browse.add_argument("--loading-say", default="")
+    p_ctl_browse.add_argument("--label", default="")
+    p_ctl_browse.add_argument("--site-label", default="")
+    p_ctl_browse.add_argument("--status", default="調査中")
+    p_ctl_browse.add_argument("--wait", type=float, default=0.8)
+
+    p_ctl_focus = ctl_sub.add_parser("focus", help="Scroll & highlight text on an open slot page")
+    p_ctl_focus.add_argument("slot", type=int, choices=range(1, 7))
+    p_ctl_focus.add_argument("--text", default="")
+    p_ctl_focus.add_argument("--scroll-y", type=int, default=None)
+    p_ctl_focus.add_argument("--say", default="")
+    p_ctl_focus.add_argument("--status", default="")
+    p_ctl_focus.add_argument("--label", default="")
+
+    p_ctl_say = ctl_sub.add_parser("say", help="Update slot thought_line, status, or cursor")
+    p_ctl_say.add_argument("slot", type=int, choices=range(1, 7))
+    p_ctl_say.add_argument("--say", default="")
+    p_ctl_say.add_argument("--status", default=None)
+    p_ctl_say.add_argument("--label", default="")
+    p_ctl_say.add_argument("--x", type=float, default=None)
+    p_ctl_say.add_argument("--y", type=float, default=None)
+    p_ctl_say.add_argument("--click", action="store_true")
+
+    p_ctl_rep = ctl_sub.add_parser("report", help="Update Lead synthesis report slot")
+    p_ctl_rep.add_argument("slot", type=int, choices=range(1, 7), default=6, nargs="?")
+    p_ctl_rep.add_argument("--heading", default="")
+    p_ctl_rep.add_argument("--label", default="")
+    p_ctl_rep.add_argument("--card-tag", default="")
+    p_ctl_rep.add_argument("--card-color", default="")
+    p_ctl_rep.add_argument("--card-text", default="")
+    p_ctl_rep.add_argument("--table-json", default="", help='JSON {"headers":[...],"rows":[[...]]}')
+    p_ctl_rep.add_argument("--hint", default=None)
+    p_ctl_rep.add_argument("--confirm-label", default="")
+    p_ctl_rep.add_argument("--confirm-state", choices=["", "idle", "awaiting_confirm", "done"], default="")
+    p_ctl_rep.add_argument("--say", default="")
+    p_ctl_rep.add_argument("--clear", action="store_true")
+
+    p_ctl_sb = ctl_sub.add_parser("standby", help="Reset a slot to blue standby screen")
+    p_ctl_sb.add_argument("slot", type=int, choices=range(1, 7))
+
+    ctl_sub.add_parser("state", help="Print current board JSON state")
     return parser
 
 
@@ -1084,6 +1163,70 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             else:
                 print(f"Cleared {cleared} cached page profile(s).")
+            return 0
+
+    if args.subcommand == "board":
+        if args.board_cmd == "serve":
+            srv = LiveBoardServer(
+                host=args.host,
+                port=args.port,
+                backend=args.backend,
+                allow_non_loopback=bool(args.allow_non_loopback),
+            )
+            def _handle_sig(_signum: int, _frame: Any) -> None:
+                import threading
+
+                threading.Thread(target=srv.shutdown, daemon=True).start()
+
+            for sig_name in ("SIGTERM", "SIGINT"):
+                sig_val = getattr(signal, sig_name, None)
+                if sig_val is not None:
+                    try:
+                        signal.signal(sig_val, _handle_sig)
+                    except (OSError, ValueError):
+                        pass
+            print(f"SkyGravity 6-Pane Live Board listening on {srv.url}", flush=True)
+            srv.serve_forever()
+            return 0
+
+        if args.board_cmd == "ctl":
+            ctl = args.ctl_cmd
+            try:
+                res = run_board_ctl(
+                    args.base_url,
+                    ctl,
+                    query=getattr(args, "query", ""),
+                    layout=getattr(args, "layout", "auto"),
+                    no_reset=bool(getattr(args, "no_reset", False)),
+                    phase=getattr(args, "phase", ""),
+                    phase_label=getattr(args, "label", "") if ctl == "phase" else "",
+                    slot=getattr(args, "slot", None),
+                    url=getattr(args, "url", ""),
+                    focus_text=(getattr(args, "focus", "") if ctl == "browse" else getattr(args, "text", "")),
+                    scroll_y=getattr(args, "scroll_y", None),
+                    thought_line=getattr(args, "say", ""),
+                    loading_thought=getattr(args, "loading_say", ""),
+                    label=getattr(args, "label", "") if ctl != "phase" else "",
+                    site_label=getattr(args, "site_label", ""),
+                    status=getattr(args, "status", None),
+                    wait_s=float(getattr(args, "wait", 0.8)),
+                    x=getattr(args, "x", None),
+                    y=getattr(args, "y", None),
+                    click=bool(getattr(args, "click", False)),
+                    heading=getattr(args, "heading", ""),
+                    card_tag=getattr(args, "card_tag", ""),
+                    card_color=getattr(args, "card_color", ""),
+                    card_text=getattr(args, "card_text", ""),
+                    table_json=getattr(args, "table_json", ""),
+                    hint=getattr(args, "hint", None),
+                    confirm_label=getattr(args, "confirm_label", ""),
+                    confirm_state=getattr(args, "confirm_state", ""),
+                    clear_cards=bool(getattr(args, "clear", False)),
+                )
+            except Exception as exc:
+                print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+                return 1
+            print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0
 
     return 2

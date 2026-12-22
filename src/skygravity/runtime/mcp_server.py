@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import dataclasses
+import errno
 import io
 import json
 import os
@@ -12,13 +13,19 @@ import signal
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from PIL import Image
 
 from skygravity import __version__
 from skygravity.core.contracts import ActionMode, BBoxPx
 from skygravity.perception.page_profiles import sanitize_page_url
+from skygravity.runtime.live_board import (
+    BoardBrowserBackend,
+    BoardHub,
+    LiveBoardServer,
+    validate_slot_id,
+)
 from skygravity.runtime.orchestrator import SkyGravityOrchestrator
 
 from skygravity.runtime.tab_workers import TabWorkers
@@ -33,13 +40,50 @@ from skygravity.runtime.mcp_schema import (
 class SkyGravityMCPServer:
     """Async line-delimited JSON-RPC 2.0 MCP server with out-of-band `sky_stop` preemption."""
 
-    def __init__(self, orchestrator: SkyGravityOrchestrator) -> None:
+    def __init__(
+        self,
+        orchestrator: SkyGravityOrchestrator,
+        *,
+        board_backend_factory: Callable[[], BoardBrowserBackend] | None = None,
+    ) -> None:
         self.orchestrator = orchestrator
         self.workers = TabWorkers(orchestrator)
         self.feed = Feed(self.workers)
         self._write_lock = asyncio.Lock()
         self._active_tasks: set[asyncio.Task[None]] = set()
         self._cancellable_action_tasks: set[asyncio.Task[Any]] = set()
+        self._board_server: LiveBoardServer | None = None
+        self._board_backend_factory = board_backend_factory
+
+    def _ensure_board_server(self, port: int | None = None) -> LiveBoardServer:
+        if self._board_server is not None and self._board_server.is_running:
+            return self._board_server
+        target_port = 8787 if port is None else int(port)
+        hub = (
+            BoardHub(backend=self._board_backend_factory())
+            if self._board_backend_factory is not None
+            else BoardHub()
+        )
+        try:
+            srv = LiveBoardServer(hub=hub, port=target_port)
+        except OSError as exc:
+            if port is None and exc.errno == errno.EADDRINUSE:
+                srv = LiveBoardServer(hub=hub, port=0)
+            else:
+                hub.shutdown()
+                raise
+        srv.start_background()
+        self._board_server = srv
+        return srv
+
+    def _shutdown_board_server(self) -> None:
+        srv = self._board_server
+        self._board_server = None
+        if srv is not None:
+            try:
+                srv.shutdown()
+            except Exception:
+                pass
 
     @staticmethod
     def _is_priority_stop(msg: dict[str, Any]) -> bool:
@@ -959,6 +1003,171 @@ class SkyGravityMCPServer:
             summary = await asyncio.to_thread(self.orchestrator.status_summary)
             return self._tool_result(summary)
 
+        if name == "sky_board":
+            action = str(args.get("action") or "status").strip().lower()
+            compact = bool(args.get("compact", True))
+            raw_port = args.get("port")
+            port_arg: int | None = None
+            if raw_port is not None:
+                if isinstance(raw_port, bool):
+                    return self._tool_result({"ok": False, "error": "port must be an integer"}, is_error=True)
+                try:
+                    port_arg = int(raw_port)
+                    if not (0 <= port_arg <= 65535):
+                        raise ValueError
+                except (TypeError, ValueError):
+                    return self._tool_result({"ok": False, "error": "port must be between 0 and 65535"}, is_error=True)
+
+            async def _run_cancellable_board(coro: Any) -> Any:
+                task = asyncio.create_task(coro)
+                self._cancellable_action_tasks.add(task)
+                try:
+                    return await task
+                finally:
+                    self._cancellable_action_tasks.discard(task)
+
+            def _board_state_payload(srv: LiveBoardServer) -> dict[str, Any]:
+                snap = srv.hub.compact_snapshot() if compact else srv.hub.snapshot()
+                return {
+                    "ok": True,
+                    "running": srv.is_running,
+                    "board_url": srv.url,
+                    **snap,
+                }
+
+            try:
+                if action == "status":
+                    srv = self._board_server
+                    if srv is not None and srv.is_running:
+                        return self._tool_result(_board_state_payload(srv), compact=compact)
+                    return self._tool_result({"ok": True, "running": False, "board_url": ""}, compact=compact)
+
+                if action == "stop":
+                    self._shutdown_board_server()
+                    return self._tool_result({"ok": True, "running": False, "stopped": True}, compact=compact)
+
+                srv = self._ensure_board_server(port=port_arg)
+
+                if action == "start":
+                    session_body: dict[str, Any] = {
+                        "reset": bool(args.get("reset", True)),
+                        "phase": str(args.get("phase") or "running"),
+                    }
+                    if args.get("query") is not None:
+                        session_body["query"] = str(args["query"])
+                    if args.get("layout") is not None:
+                        session_body["layout"] = str(args["layout"])
+                    if args.get("phase_label") is not None:
+                        session_body["phase_label"] = str(args["phase_label"])
+                    srv.hub.update_session(session_body)
+
+                    report_keys = ("heading", "cards", "card", "table_headers", "table_rows", "hint", "confirm_label", "confirm_state", "clear_cards")
+                    if any(k in args for k in report_keys):
+                        rep_sid = validate_slot_id(6 if args.get("slot") is None else args.get("slot"))
+                        rep_body = {k: args[k] for k in report_keys if k in args}
+                        if "label" in args and "slots" not in args:
+                            rep_body["label"] = args["label"]
+                        if "thought_line" in args and "slots" not in args:
+                            rep_body["thought_line"] = args["thought_line"]
+                        srv.hub.update_slot_report(rep_sid, rep_body)
+
+                    results: list[dict[str, Any]] | None = None
+                    if isinstance(args.get("slots"), list):
+                        results = await _run_cancellable_board(
+                            asyncio.to_thread(srv.hub.run_slots_parallel, "browse", args["slots"])
+                        )
+                    payload_out = _board_state_payload(srv)
+                    payload_out["phase"] = payload_out["session"]["phase"]
+                    if results is not None:
+                        all_ok = all(bool(r.get("ok")) for r in results)
+                        payload_out["ok"] = all_ok
+                        payload_out["results"] = results
+                        return self._tool_result(payload_out, is_error=not all_ok, compact=compact)
+                    return self._tool_result(payload_out, compact=compact)
+
+                if action in {"browse", "focus", "say"}:
+                    if isinstance(args.get("slots"), list):
+                        if action == "say":
+                            results = await asyncio.to_thread(srv.hub.run_slots_parallel, action, args["slots"])
+                        else:
+                            results = await _run_cancellable_board(
+                                asyncio.to_thread(srv.hub.run_slots_parallel, action, args["slots"])
+                            )
+                        all_ok = all(bool(r.get("ok")) for r in results)
+                        payload_out = _board_state_payload(srv)
+                        payload_out["ok"] = all_ok
+                        payload_out["results"] = results
+                        return self._tool_result(payload_out, is_error=not all_ok, compact=compact)
+
+                    sid = validate_slot_id(args.get("slot"))
+                    item_keys = (
+                        "url",
+                        "focus_text",
+                        "scroll_y",
+                        "thought_line",
+                        "loading_thought",
+                        "label",
+                        "site_label",
+                        "status",
+                        "wait_s",
+                        "x",
+                        "y",
+                        "click",
+                    )
+                    slot_body = {k: args[k] for k in item_keys if k in args}
+                    if action == "browse":
+                        slot_res = await _run_cancellable_board(
+                            asyncio.to_thread(srv.hub.browse_slot, sid, slot_body)
+                        )
+                    elif action == "focus":
+                        slot_res = await _run_cancellable_board(
+                            asyncio.to_thread(srv.hub.focus_slot, sid, slot_body)
+                        )
+                    else:
+                        slot_res = srv.hub.set_slot_say(sid, slot_body)
+                    payload_out = _board_state_payload(srv)
+                    payload_out["slot"] = sid
+                    if slot_res.get("matched_text"):
+                        payload_out["matched_text"] = slot_res["matched_text"]
+                    return self._tool_result(payload_out, compact=compact)
+
+                if action == "report":
+                    rep_sid = validate_slot_id(6 if args.get("slot") is None else args.get("slot"))
+                    report_keys = (
+                        "heading",
+                        "label",
+                        "status",
+                        "clear_cards",
+                        "card",
+                        "cards",
+                        "table_headers",
+                        "table_rows",
+                        "hint",
+                        "confirm_label",
+                        "confirm_state",
+                        "thought_line",
+                    )
+                    rep_body = {k: args[k] for k in report_keys if k in args}
+                    srv.hub.update_slot_report(rep_sid, rep_body)
+                    return self._tool_result(_board_state_payload(srv), compact=compact)
+
+                if action == "standby":
+                    if args.get("slot") is not None:
+                        srv.hub.set_slot_standby(validate_slot_id(args["slot"]))
+                    else:
+                        srv.hub.set_all_standby()
+                    return self._tool_result(_board_state_payload(srv), compact=compact)
+
+                return self._tool_result({"ok": False, "error": f"Unknown sky_board action: {action!r}"}, is_error=True)
+            except asyncio.CancelledError:
+                return self._tool_result(
+                    {"ok": False, "status": "cancelled", "error": "Board operation cancelled"},
+                    is_error=True,
+                    compact=compact,
+                )
+            except (ValueError, KeyError, RuntimeError, OSError) as exc:
+                return self._tool_result({"ok": False, "error": str(exc)}, is_error=True, compact=compact)
+
         raise KeyError(f"Unknown tool: {name!r}")
 
     async def _dispatch_message(self, msg: dict[str, Any], writer=None) -> dict[str, Any] | None:
@@ -1026,6 +1235,7 @@ class SkyGravityMCPServer:
                 return
 
     def _close_orchestrator_sync(self) -> None:
+        self._shutdown_board_server()
         close_orch = getattr(self.orchestrator, "close", None)
         if callable(close_orch):
             try:
@@ -1113,7 +1323,7 @@ class SkyGravityMCPServer:
                 req_id = msg.get("id")
                 params = msg.get("params")
                 cancellable = (msg.get("method") == "tools/call" and type(req_id) in (str, int)
-                               and isinstance(params, dict) and params.get("name") in {"sky_batch", "sky_feed"})
+                               and isinstance(params, dict) and params.get("name") in {"sky_batch", "sky_feed", "sky_board"})
                 if cancellable and req_id in request_tasks:
                     await self._send_json(writer, {"jsonrpc": "2.0", "id": req_id,
                                                    "error": {"code": -32600, "message": "Request ID is already active"}})

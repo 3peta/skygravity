@@ -247,6 +247,23 @@ skygravity profiles inspect "web:example.com/portal/course/*/top"
 skygravity profiles clear --key "web:example.com/portal/course/*/top"
 ```
 
+### 6画面ライブ並列調査ボード（v0.3 `sky_board` / `skygravity board`）
+
+追加依存なし（標準ライブラリ HTTP/SSE + 内蔵 `CDPBrowserDriver`）で、固定 6 スロットのライブ並列調査ボードを駆動できます。未使用スロットは落ち着いた青画面（`STANDBY`）、稼働スロット（1〜5）は実サイト JPEG ストリーム＋DOM ハイライト枠＋色分け AI カーソル＋`thought_line` 吹き出し、Slot 6 は Lead のカードまとめ・比較表・確認ゲートを表示します。既定レイアウト `auto` は横長画面で `3×2`、縦長・右半分（8:9）では `2×3` に自動切替します。
+
+```bash
+# サーバー起動（既定は内蔵 cdp バックエンド、--backend playwright は任意）
+skygravity board serve --host 127.0.0.1 --port 8787
+
+# CLI からの操作
+skygravity board ctl start --query "調べたいテーマ" --layout auto
+skygravity board ctl browse 1 --url "https://example.com" --focus "注目語" --say "主要な数字を発見！"
+skygravity board ctl report 6 --heading "並列調査まとめ" --card-tag W1 --card-text "要点" --confirm-state done
+skygravity board ctl standby 1
+```
+
+MCP サーバー経由では `sky_board` ツール（`start` / `browse` / `focus` / `say` / `report` / `standby` / `status` / `stop`）を使い、`slots[]` と `cards[]` のバッチ指定で往復回数とトークン消費を抑えられます。
+
 ---
 
 ## 📊 再現ベンチマークスイート (`skygravity bench --suite all --live-x11`)

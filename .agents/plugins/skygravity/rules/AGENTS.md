@@ -9,3 +9,5 @@
 - Act via stable `SceneGraph` `#e_...` IDs obtained from `sky_observe` or `sky_diff`.
 - Never attempt to bypass human confirmation gates or safety checks.
 - Verify actions using closed-loop checks (`sky_check`) before declaring success.
+- Choose web research mode deliberately: use batched `sky_board` (`slots[]` / `cards[]`) for visual parallel multi-source research (keeping unused slots blue `STANDBY`), and silent `sky_batch` / `sky_feed` for quick headless lookups.
+- Keep `thought_line` bubbles concise (<=28 chars) and strictly grounded in facts/numbers actually read from the page—never fabricate findings.
