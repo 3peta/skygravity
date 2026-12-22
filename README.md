@@ -262,7 +262,18 @@ skygravity board ctl report 6 --heading "並列調査まとめ" --card-tag W1 --
 skygravity board ctl standby 1
 ```
 
-MCP サーバー経由では `sky_board` ツール（`start` / `browse` / `focus` / `say` / `report` / `standby` / `status` / `stop`）を使い、`slots[]` と `cards[]` のバッチ指定で往復回数とトークン消費を抑えられます。
+MCP サーバー経由では `sky_board` ツール（`start` / `browse` / `focus` / `say` / `report` / `standby` / `tiles` / `prompt` / `prompts` / `status` / `stop`）を使い、`slots[]` と `cards[]` のバッチ指定で往復回数とトークン消費を抑えられます。
+
+### 日本語 0ms 即応文法・macOS 透明オーバーレイ・信楽連携（v0.3）
+
+- **日本語 0ms 即応文法**（[`src/skygravity/core/ja_instant.py`](src/skygravity/core/ja_instant.py)）: 「停止」「もう少し下に」「右半分に並べて」「メモ開いて」「タブを閉じて」など定型日本語コマンドを LLM 往復なしで判定します（`file://` / `javascript:` URL 拒否・破壊的操作の確認フラグ付き）。
+- **タイル配置ウィンドウ座標マッピング**（[`src/skygravity/runtime/tiled_overlay.py`](src/skygravity/runtime/tiled_overlay.py)）: `POST /api/tiles` で実ウィンドウ（Chrome 等）の左上原点矩形・ツールバー高さ（`content_inset_top`）を登録すると、各スロットの正規化カーソル／ハイライト座標をスクリーン座標へ自動変換します。
+- **macOS 14+ 透明クリックスルー・オーバーレイアプリ**（[`macos/README.md`](macos/README.md)）: 外部依存ゼロの SwiftPM アプリ。タイル表示した実ウィンドウの上に複数 AI カーソル＋吹き出しを描画し（`sharingType = .none`）、`⌃Space` 入力ポップアップと `Esc×2` 緊急停止を備えます。
+  ```bash
+  bash packaging/macos/build-overlay-macos.sh
+  open macos/build/SkyGravityOverlay.app
+  ```
+- **信楽（Shigaraki）音声入力との疎結合連携**: 音声認識側から `POST http://127.0.0.1:8787/api/prompt` へ送るだけで即応判定とボード/オーバーレイ反映を行えます（API キー不要のデモ: `skygravity board ctl demo`）。
 
 ---
 

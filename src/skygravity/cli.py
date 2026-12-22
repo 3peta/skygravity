@@ -845,6 +845,33 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ctl_sb = ctl_sub.add_parser("standby", help="Reset a slot to blue standby screen")
     p_ctl_sb.add_argument("slot", type=int, choices=range(1, 7))
 
+    p_ctl_tiles = ctl_sub.add_parser("tiles", help="Configure tiled OS window rects for transparent overlay")
+    p_ctl_tiles.add_argument("--display", default="", help='Display rect JSON e.g. \'{"x":0,"y":0,"w":1440,"h":900}\'')
+    p_ctl_tiles.add_argument(
+        "--region",
+        default="right_half",
+        choices=["right_half", "left_half", "right_two_thirds", "full"],
+    )
+    p_ctl_tiles.add_argument("--layout", default="auto", choices=["auto", "2x3", "3x2", "2x2"])
+    p_ctl_tiles.add_argument("--count", type=int, default=6)
+    p_ctl_tiles.add_argument("--content-inset-top", type=float, default=0.0)
+    p_ctl_tiles.add_argument("--rects-json", default="", help="Explicit slot-to-rect JSON object")
+    p_ctl_tiles.add_argument("--clear", action="store_true", help="Clear window bindings and return to board mode")
+
+    p_ctl_prompt = ctl_sub.add_parser("prompt", help="Send a Japanese prompt (from popup or Shigaraki) to the board")
+    p_ctl_prompt.add_argument("text")
+    p_ctl_prompt.add_argument("--source", default="cli")
+    p_ctl_prompt.add_argument("--platform", default="macos")
+
+    p_ctl_prompts = ctl_sub.add_parser("prompts", help="List recent ingested prompts")
+    p_ctl_prompts.add_argument("--since-seq", type=int, default=0)
+
+    p_ctl_stop = ctl_sub.add_parser("stop", help="Trigger emergency stop on the board overlay")
+    p_ctl_stop.add_argument("--reason", default="cli_stop")
+
+    p_ctl_demo = ctl_sub.add_parser("demo", help="Run the 6-cursor Japanese overlay demo (no API keys required)")
+    p_ctl_demo.add_argument("--step-delay", type=float, default=0.35)
+
     ctl_sub.add_parser("state", help="Print current board JSON state")
     return parser
 
@@ -1222,6 +1249,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                     confirm_label=getattr(args, "confirm_label", ""),
                     confirm_state=getattr(args, "confirm_state", ""),
                     clear_cards=bool(getattr(args, "clear", False)),
+                    display_json=getattr(args, "display", ""),
+                    region=getattr(args, "region", "right_half"),
+                    count=int(getattr(args, "count", 6)),
+                    content_inset_top=float(getattr(args, "content_inset_top", 0.0)),
+                    rects_json=getattr(args, "rects_json", ""),
+                    clear_tiles=bool(getattr(args, "clear", False)) if ctl == "tiles" else False,
+                    text=getattr(args, "text", "") if ctl == "prompt" else "",
+                    source=getattr(args, "source", "cli"),
+                    platform=getattr(args, "platform", "macos"),
+                    since_seq=int(getattr(args, "since_seq", 0)),
+                    reason=getattr(args, "reason", "cli_stop"),
+                    step_delay_s=float(getattr(args, "step_delay", 0.35)),
                 )
             except Exception as exc:
                 print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)

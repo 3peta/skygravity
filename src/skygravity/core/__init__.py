@@ -34,6 +34,13 @@ from .contracts import (
     VerifyVerdict,
     clean_ui_text,
 )
+from .ja_instant import (
+    InstantMatch,
+    JA_APP_ALIASES,
+    JA_CONFIRM_KEYWORDS,
+    normalize_ja_utterance,
+    parse_ja_instant,
+)
 
 __all__ = [
     "ActionEnvelope",
@@ -49,7 +56,10 @@ __all__ = [
     "ExecOutcome",
     "Frame",
     "GRID_MAX",
+    "InstantMatch",
     "IntuitionAssessment",
+    "JA_APP_ALIASES",
+    "JA_CONFIRM_KEYWORDS",
     "LiveEvent",
     "MUTATING_VERBS",
     "OSDriver",
@@ -69,6 +79,8 @@ __all__ = [
     "VERB_ALIASES",
     "VerifyVerdict",
     "clean_ui_text",
+    "normalize_ja_utterance",
     "parse_command_batch",
     "parse_command_line",
+    "parse_ja_instant",
 ]

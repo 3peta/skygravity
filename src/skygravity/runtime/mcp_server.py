@@ -1158,6 +1158,30 @@ class SkyGravityMCPServer:
                         srv.hub.set_all_standby()
                     return self._tool_result(_board_state_payload(srv), compact=compact)
 
+                if action == "tiles":
+                    tile_keys = ("display", "region", "layout", "count", "rects", "content_inset_top", "clear")
+                    tile_body = {k: args[k] for k in tile_keys if k in args}
+                    srv.hub.configure_tiles(tile_body)
+                    return self._tool_result(_board_state_payload(srv), compact=compact)
+
+                if action == "prompt":
+                    prompt_body: dict[str, Any] = {
+                        "text": str(args.get("text") or ""),
+                        "source": str(args.get("source") or "mcp"),
+                        "platform": str(args.get("platform") or "macos"),
+                    }
+                    res = srv.hub.ingest_prompt(prompt_body)
+                    res["board_url"] = srv.url
+                    return self._tool_result(res, compact=compact)
+
+                if action == "prompts":
+                    since = int(args.get("since_seq") or 0)
+                    prompts = srv.hub.list_prompts(since_seq=since)
+                    return self._tool_result(
+                        {"ok": True, "board_url": srv.url, "count": len(prompts), "prompts": prompts},
+                        compact=compact,
+                    )
+
                 return self._tool_result({"ok": False, "error": f"Unknown sky_board action: {action!r}"}, is_error=True)
             except asyncio.CancelledError:
                 return self._tool_result(

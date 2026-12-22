@@ -66,6 +66,9 @@ description: SkyGravity v0.3 の「6画面ライブ並列調査ボード（固�
 - `focus`: 同じスロットで別箇所にスクロール＆ハイライト（`slots[]` バッチ可）
 - `say`: `thought_line`・`status`・カーソル座標のみ更新（`slots[]` バッチ可）
 - `standby`: `slot` 指定で単枠、省略で全枠を青画面待機へリセット
+- `tiles`: タイル配置した実ウィンドウの座標・`region`（`right_half` / `left_half` / `right_two_thirds` / `full`）・`content_inset_top` を設定（`clear: true` で解除）
+- `prompt`: 日本語コマンドを `ja_instant`（0ms 即応文法）で判定して投入（`text`, `source`, `platform`）
+- `prompts`: 受信済みプロンプト履歴を取得（`since_seq` で差分取得）
 - `status`: 稼働中ボードの軽量サマリー取得（未起動なら `running: false`）
 - `stop`: 内蔵 HTTP/SSE サーバーとヘッドレス Chromium を停止
 
@@ -79,6 +82,11 @@ skygravity board serve --host 127.0.0.1 --port 8787
 skygravity board ctl start --query "調べたいテーマ" --layout auto
 skygravity board ctl browse 1 --url "https://example.com" --focus "注目語" --say "見つけたよ！"
 skygravity board ctl report 6 --heading "まとめ" --card-tag W1 --card-text "要点" --confirm-state done
+skygravity board ctl tiles --display '{"x":0,"y":0,"w":1440,"h":900}' --region right_half --content-inset-top 78
+skygravity board ctl prompt "もう少し下に" --source shigaraki --platform macos
+skygravity board ctl prompts --since-seq 0
+skygravity board ctl demo --step-delay 0.35
+skygravity board ctl stop --reason manual
 skygravity board ctl standby 1
 skygravity board ctl state
 ```
