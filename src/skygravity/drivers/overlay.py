@@ -370,6 +370,8 @@ class AppKitOverlayBackend:  # pragma: no cover - requires macOS AppKit
         panel.setHasShadow_(False)
         panel.setIgnoresMouseEvents_(True)
         panel.setLevel_(int(getattr(AppKit, "NSFloatingWindowLevel", 3)))
+        if hasattr(panel, "setSharingType_"):
+            panel.setSharingType_(int(getattr(AppKit, "NSWindowSharingNone", 0)))
         behavior = int(getattr(AppKit, "NSWindowCollectionBehaviorCanJoinAllSpaces", 1)) | int(
             getattr(AppKit, "NSWindowCollectionBehaviorFullScreenAuxiliary", 1 << 8)
         )

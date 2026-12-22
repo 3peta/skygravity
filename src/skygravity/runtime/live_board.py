@@ -19,18 +19,25 @@ import urllib.request
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
+from skygravity.core.ja_instant import parse_ja_instant
 from skygravity.drivers.browser import CDPBrowserDriver
 from skygravity.perception.page_profiles import sanitize_page_url
 from skygravity.runtime.live_board_ui import BOARD_HTML
+from skygravity.runtime.tiled_overlay import (
+    ScreenRect,
+    SlotWindowBinding,
+    VALID_TILE_REGIONS,
+    compute_tile_rects,
+)
 
 SLOT_COUNT = 6
 VIEWPORT_W = 960
 VIEWPORT_H = 540
 MAX_BODY_BYTES = 262144
 
-VALID_LAYOUTS: tuple[str, ...] = ("auto", "2x3", "3x2")
+VALID_LAYOUTS: tuple[str, ...] = ("auto", "2x3", "3x2", "2x2")
 VALID_PHASES: tuple[str, ...] = ("standby", "running", "confirm", "done")
 VALID_CONFIRM_STATES: tuple[str, ...] = ("idle", "awaiting_confirm", "done")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -655,14 +662,22 @@ def _create_backend(backend_name: str = "cdp") -> BoardBrowserBackend:
 class BoardHub:
     """Thread-safe 6-pane Live Board state store, JPEG frame cache, and SSE broadcaster."""
 
-    def __init__(self, backend: BoardBrowserBackend | None = None) -> None:
+    def __init__(
+        self,
+        backend: BoardBrowserBackend | None = None,
+        *,
+        on_stop: Callable[[str], Any] | None = None,
+    ) -> None:
         self._lock = threading.RLock()
         self._backend: BoardBrowserBackend = backend if backend is not None else CDPBoardBackend()
+        self._on_stop_callback = on_stop
         self.session: dict[str, Any] = {
             "query": "待機中 — 調査・検索リクエストが来ると自動で並列稼働します",
             "phase": "standby",
             "phase_label": "待機中 · 6スロット準備完了",
             "layout": "auto",
+            "overlay_mode": "board",
+            "tile_region": "right_half",
             "started_at": None,
             "finished_at": None,
         }
@@ -671,9 +686,28 @@ class BoardHub:
         }
         self._frames: dict[int, bytes] = {}
         self._last_matched_text: dict[int, str] = {}
+        self._window_bindings: dict[int, SlotWindowBinding] = {}
+        self._last_tile_display: ScreenRect | None = None
+        self._last_tile_params: dict[str, Any] = {}
+        self._prompts: list[dict[str, Any]] = []
+        self._prompt_seq: int = 0
+        self._last_scroll: tuple[int, int] | None = None
         self._frame_counter: int = 0
         self._subscribers: set[queue.Queue[str]] = set()
         self._closed = False
+
+    def _sync_slot_screen_coords(self, sid: int) -> None:
+        """Project normalized cursor/highlight coords into global screen space when bound (lock held)."""
+        slot = self.slots[sid]
+        binding = self._window_bindings.get(sid)
+        if binding is None:
+            slot["window_rect"] = None
+            slot["screen_cursor"] = None
+            slot["screen_highlight"] = None
+            return
+        slot["window_rect"] = binding.to_dict()
+        slot["screen_cursor"] = binding.map_cursor(slot["cursor"]["x"], slot["cursor"]["y"])
+        slot["screen_highlight"] = binding.map_highlight(slot["highlight"])
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -711,6 +745,10 @@ class BoardHub:
                         item["thought_line"] = s["thought_line"]
                     item["cards_count"] = len(s["report"]["cards"])
                     item["table_rows_count"] = len(s["report"]["table_rows"])
+                if s.get("window_rect"):
+                    item["window_rect"] = s["window_rect"]
+                    if s.get("screen_cursor"):
+                        item["screen_cursor"] = s["screen_cursor"]
                 compact_slots.append(item)
             return {
                 "session": {
@@ -718,6 +756,8 @@ class BoardHub:
                     "phase": self.session["phase"],
                     "phase_label": self.session["phase_label"],
                     "layout": self.session["layout"],
+                    "overlay_mode": self.session["overlay_mode"],
+                    "tile_region": self.session["tile_region"],
                 },
                 "active_count": active_count,
                 "slots": compact_slots,
@@ -763,13 +803,19 @@ class BoardHub:
                 self._frames.clear()
                 self._last_matched_text.clear()
                 for spec in SLOT_SPECS:
-                    self.slots[int(spec["id"])] = _default_slot(spec)
+                    sid = int(spec["id"])
+                    self.slots[sid] = _default_slot(spec)
+                    self._sync_slot_screen_coords(sid)
                 self.session["started_at"] = time.time()
                 self.session["finished_at"] = None
             if "query" in body and body["query"] is not None:
                 self.session["query"] = str(body["query"])
             if "layout" in body and body["layout"] in VALID_LAYOUTS:
                 self.session["layout"] = body["layout"]
+            if "overlay_mode" in body and body["overlay_mode"] in ("board", "tiled_windows"):
+                self.session["overlay_mode"] = body["overlay_mode"]
+            if "tile_region" in body and body["tile_region"] in VALID_TILE_REGIONS:
+                self.session["tile_region"] = body["tile_region"]
             if "phase" in body and body["phase"] in VALID_PHASES:
                 self.session["phase"] = body["phase"]
                 if body["phase"] == "running" and self.session["started_at"] is None:
@@ -798,6 +844,7 @@ class BoardHub:
             self.slots[sid] = _default_slot(spec)
             self._frames.pop(sid, None)
             self._last_matched_text.pop(sid, None)
+            self._sync_slot_screen_coords(sid)
             out = json.loads(json.dumps(self.slots[sid]))
         self._broadcast()
         return out
@@ -808,7 +855,9 @@ class BoardHub:
             self._frames.clear()
             self._last_matched_text.clear()
             for spec in SLOT_SPECS:
-                self.slots[int(spec["id"])] = _default_slot(spec)
+                sid = int(spec["id"])
+                self.slots[sid] = _default_slot(spec)
+                self._sync_slot_screen_coords(sid)
             self.session["phase"] = "standby"
             self.session["phase_label"] = "待機中 · 6スロット準備完了"
         self._broadcast()
@@ -833,7 +882,18 @@ class BoardHub:
                 slot["cursor"]["click_seq"] += 1
             if "cursor_state" in body and body["cursor_state"] is not None:
                 slot["cursor"]["state"] = str(body["cursor_state"])
+            if "highlight" in body:
+                slot["highlight"] = _normalize_highlight(body["highlight"]) if isinstance(body["highlight"], dict) else None
+            if body.get("mode") in ("standby", "web", "report"):
+                slot["mode"] = body["mode"]
+            if body.get("site_label"):
+                slot["site_label"] = str(body["site_label"])
+            if self.session["phase"] == "standby" and slot["mode"] != "standby":
+                self.session["phase"] = "running"
+                self.session["phase_label"] = "並列調査中"
+                self.session["started_at"] = self.session["started_at"] or time.time()
             slot["updated_at"] = time.time()
+            self._sync_slot_screen_coords(sid)
             out = json.loads(json.dumps(slot))
         self._broadcast()
         return out
@@ -919,9 +979,247 @@ class BoardHub:
                 slot["thought_line"] = _sanitize_thought(body["thought_line"])
                 slot["thought_seq"] += 1
             slot["updated_at"] = time.time()
+            self._sync_slot_screen_coords(sid)
             out = json.loads(json.dumps(slot))
         self._broadcast()
         return out
+
+    def configure_tiles(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Bind logical slots 1..6 to real tiled OS window rectangles for transparent overlays."""
+        with self._lock:
+            if body.get("clear"):
+                self._window_bindings.clear()
+                self._last_tile_display = None
+                self._last_tile_params.clear()
+                self.session["overlay_mode"] = "board"
+                for sid in range(1, SLOT_COUNT + 1):
+                    self._sync_slot_screen_coords(sid)
+            elif isinstance(body.get("rects"), dict):
+                new_bindings: dict[int, SlotWindowBinding] = {}
+                for raw_sid, raw_rect in body["rects"].items():
+                    sid = validate_slot_id(raw_sid)
+                    if not isinstance(raw_rect, dict):
+                        raise ValueError(f"rect for slot {sid} must be an object")
+                    rect = ScreenRect.from_dict(raw_rect)
+                    new_bindings[sid] = SlotWindowBinding(
+                        slot_id=sid,
+                        rect=rect,
+                        content_inset_top=float(raw_rect.get("content_inset_top", body.get("content_inset_top", 0.0))),
+                        window_id=(int(raw_rect["window_id"]) if raw_rect.get("window_id") is not None else None),
+                        pid=(int(raw_rect["pid"]) if raw_rect.get("pid") is not None else None),
+                        app_name=str(raw_rect.get("app_name") or ""),
+                        title=str(raw_rect.get("title") or ""),
+                    )
+                self._window_bindings = new_bindings
+                self.session["overlay_mode"] = "tiled_windows"
+                if body.get("region") in VALID_TILE_REGIONS:
+                    self.session["tile_region"] = body["region"]
+                if body.get("layout") in VALID_LAYOUTS:
+                    self.session["layout"] = body["layout"]
+                for sid in range(1, SLOT_COUNT + 1):
+                    self._sync_slot_screen_coords(sid)
+            elif isinstance(body.get("display"), dict):
+                display = ScreenRect.from_dict(body["display"])
+                region = str(body.get("region") or self.session["tile_region"] or "right_half").strip().lower()
+                if region not in VALID_TILE_REGIONS:
+                    raise ValueError(f"Invalid tile region: {region!r}")
+                layout = str(body.get("layout") or self.session["layout"] or "auto").strip().lower()
+                if layout not in VALID_LAYOUTS:
+                    raise ValueError(f"Invalid tile layout: {layout!r}")
+                count = max(1, min(SLOT_COUNT, int(body.get("count", SLOT_COUNT))))
+                gap = float(body.get("gap", 8.0))
+                padding = float(body.get("padding", 8.0))
+                inset_top = float(body.get("content_inset_top", 0.0))
+                tile_rects = compute_tile_rects(
+                    display,
+                    count=count,
+                    region=region,
+                    layout=layout,
+                    gap=gap,
+                    padding=padding,
+                )
+                self._last_tile_display = display
+                self._last_tile_params = {
+                    "count": count,
+                    "gap": gap,
+                    "padding": padding,
+                    "content_inset_top": inset_top,
+                }
+                self._window_bindings = {
+                    sid: SlotWindowBinding(slot_id=sid, rect=rect, content_inset_top=inset_top)
+                    for sid, rect in tile_rects.items()
+                }
+                self.session["overlay_mode"] = "tiled_windows"
+                self.session["tile_region"] = region
+                self.session["layout"] = layout
+                for sid in range(1, SLOT_COUNT + 1):
+                    self._sync_slot_screen_coords(sid)
+            else:
+                raise ValueError("configure_tiles requires 'display', 'rects', or 'clear'")
+        self._broadcast()
+        return self.snapshot()
+
+    def trigger_stop(self, reason: str = "overlay_stop") -> dict[str, Any]:
+        """Trigger emergency stop state on the board, invoke stop callback, and close active backend slots."""
+        stop_reason = str(reason or "overlay_stop")
+        cb: Callable[[str], Any] | None
+        with self._lock:
+            self.session["phase"] = "standby"
+            self.session["phase_label"] = "緊急停止 (Esc×2)" if stop_reason == "esc_double" else f"緊急停止 ({stop_reason})"
+            self.session["finished_at"] = time.time()
+            for slot in self.slots.values():
+                if slot.get("mode") != "standby":
+                    slot["status"] = "停止"
+                    slot["updated_at"] = time.time()
+            cb = self._on_stop_callback
+
+        stop_detail: dict[str, Any] | None = None
+        if cb is not None:
+            try:
+                raw_detail = cb(stop_reason)
+                if isinstance(raw_detail, dict):
+                    stop_detail = raw_detail
+            except Exception:
+                pass
+
+        # Close open browser slot tabs off the lock so standalone board servers also halt active pages.
+        backend_close_error = ""
+
+        def _close_backend_slots() -> None:
+            nonlocal backend_close_error
+            try:
+                self._backend.close_all()
+            except Exception as exc:
+                backend_close_error = str(exc)
+
+        close_thread = threading.Thread(
+            target=_close_backend_slots,
+            name="sg-board-stop-close",
+            daemon=True,
+        )
+        close_thread.start()
+        close_thread.join(timeout=0.5)
+        backend_cleanup = "pending" if close_thread.is_alive() else ("error" if backend_close_error else "completed")
+
+        self._broadcast()
+        out: dict[str, Any] = {
+            "ok": True,
+            "stopped": True,
+            "reason": stop_reason,
+            "backend_cleanup": backend_cleanup,
+        }
+        if backend_close_error:
+            out["backend_error"] = backend_close_error
+        if stop_detail is not None:
+            if "state" in stop_detail:
+                out["orchestrator_state"] = stop_detail["state"]
+            if "cleanup_status" in stop_detail:
+                out["cleanup_status"] = stop_detail["cleanup_status"]
+            if "pending_actions" in stop_detail:
+                out["pending_actions"] = stop_detail["pending_actions"]
+        return out
+
+    def ingest_prompt(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Ingest a Japanese prompt from popup/Shigaraki, running 0ms instant grammar first."""
+        raw_text = str(body.get("text") or "").strip()
+        if not raw_text:
+            raise ValueError("text must be a non-empty string")
+        text = raw_text[:2000]
+        source = str(body.get("source") or "api").strip()[:40] or "api"
+        platform = str(body.get("platform") or "macos").strip().lower() or "macos"
+
+        t0 = time.perf_counter()
+        with self._lock:
+            last_scroll = self._last_scroll
+        match = parse_ja_instant(text, platform=platform, last_scroll=last_scroll)
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+
+        matched = match is not None
+        kind = match.kind if match is not None else ""
+        intent = match.intent if match is not None else ""
+        commands = list(match.commands) if match is not None else []
+        needs_conf = bool(match.needs_confirmation) if match is not None else False
+        thought_line = _sanitize_thought(match.thought_line) if match is not None else ""
+
+        if match is not None and match.kind == "stop":
+            self.trigger_stop(reason=f"prompt:{source}")
+        elif match is not None and match.kind == "standby_all":
+            self.set_all_standby()
+        elif match is not None and match.kind == "tile":
+            with self._lock:
+                region = str(match.meta.get("region") or self.session["tile_region"])
+                layout = str(match.meta.get("layout") or "auto")
+                self.session["tile_region"] = region
+                self.session["layout"] = layout
+                self.session["query"] = text
+                self.session["phase_label"] = f"整列: {region}"
+                if self._last_tile_display is not None:
+                    count = int(match.meta.get("count") or self._last_tile_params.get("count", SLOT_COUNT))
+                    gap = float(self._last_tile_params.get("gap", 8.0))
+                    padding = float(self._last_tile_params.get("padding", 8.0))
+                    inset_top = float(self._last_tile_params.get("content_inset_top", 0.0))
+                    rects = compute_tile_rects(
+                        self._last_tile_display,
+                        count=count,
+                        region=region,
+                        layout=layout,
+                        gap=gap,
+                        padding=padding,
+                    )
+                    self._last_tile_params["count"] = count
+                    self._window_bindings = {
+                        sid: SlotWindowBinding(slot_id=sid, rect=rect, content_inset_top=inset_top)
+                        for sid, rect in rects.items()
+                    }
+                    self.session["overlay_mode"] = "tiled_windows"
+                    for sid in range(1, SLOT_COUNT + 1):
+                        self._sync_slot_screen_coords(sid)
+            self._broadcast()
+        else:
+            with self._lock:
+                if match is not None and match.kind == "dsl":
+                    for cmd in match.commands:
+                        parts = cmd.split()
+                        if len(parts) == 3 and parts[0] == "scroll":
+                            try:
+                                self._last_scroll = (int(parts[1]), int(parts[2]))
+                            except ValueError:
+                                pass
+                    self.session["query"] = text
+                    self.session["phase_label"] = f"即応: {intent}"
+                else:
+                    self.session["query"] = text
+                    if self.session["phase"] == "standby":
+                        self.session["phase"] = "running"
+                        self.session["started_at"] = self.session["started_at"] or time.time()
+                        self.session["finished_at"] = None
+                    self.session["phase_label"] = f"受信 ({source})"
+            self._broadcast()
+
+        with self._lock:
+            self._prompt_seq += 1
+            entry: dict[str, Any] = {
+                "seq": self._prompt_seq,
+                "source": source,
+                "text": text,
+                "timestamp": time.time(),
+                "matched_instant": matched,
+                "kind": kind,
+                "intent": intent,
+                "commands": commands,
+                "needs_confirmation": needs_conf,
+                "thought_line": thought_line,
+                "latency_ms": latency_ms,
+            }
+            self._prompts.append(entry)
+            if len(self._prompts) > 50:
+                del self._prompts[:-50]
+            return {"ok": True, **entry}
+
+    def list_prompts(self, since_seq: int = 0) -> list[dict[str, Any]]:
+        threshold = max(0, int(since_seq))
+        with self._lock:
+            return [dict(p) for p in self._prompts if int(p["seq"]) > threshold]
 
     def browse_slot(self, slot_id: int, body: dict[str, Any]) -> dict[str, Any]:
         sid = validate_slot_id(slot_id)
@@ -948,6 +1246,7 @@ class BoardHub:
                 self.session["phase_label"] = "並列調査中"
                 self.session["started_at"] = self.session["started_at"] or time.time()
             slot["updated_at"] = time.time()
+            self._sync_slot_screen_coords(sid)
         self._broadcast()
 
         focus_arg = body.get("focus_text") if body.get("focus_text") not in (None, "") else body.get("target_text")
@@ -986,6 +1285,7 @@ class BoardHub:
             self._frame_counter += 1
             slot["frame_seq"] = self._frame_counter
             slot["updated_at"] = time.time()
+            self._sync_slot_screen_coords(sid)
             out = json.loads(json.dumps(slot))
         self._broadcast()
         out["matched_text"] = capture.matched_text
@@ -1017,6 +1317,7 @@ class BoardHub:
             self._frame_counter += 1
             slot["frame_seq"] = self._frame_counter
             slot["updated_at"] = time.time()
+            self._sync_slot_screen_coords(sid)
             out = json.loads(json.dumps(slot))
         self._broadcast()
         out["matched_text"] = capture.matched_text
@@ -1168,6 +1469,17 @@ def make_board_handler(hub: BoardHub):
                 self.wfile.write(frame)
                 return
 
+            if path == "/api/prompts":
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                raw_since = (qs.get("since_seq") or ["0"])[0]
+                try:
+                    since_seq = int(raw_since)
+                except ValueError:
+                    self._send_json({"ok": False, "error": "invalid since_seq"}, 400)
+                    return
+                self._send_json({"ok": True, "prompts": hub.list_prompts(since_seq=since_seq)})
+                return
+
             self._send_json({"error": "not found"}, 404)
 
         def do_POST(self) -> None:
@@ -1184,6 +1496,42 @@ def make_board_handler(hub: BoardHub):
             if path == "/api/session":
                 try:
                     self._send_json({"ok": True, "state": hub.update_session(body)})
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, 500)
+                return
+
+            if path == "/api/tiles":
+                try:
+                    self._send_json({"ok": True, "state": hub.configure_tiles(body)})
+                except ValueError as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, 400)
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, 500)
+                return
+
+            if path == "/api/prompt":
+                try:
+                    self._send_json(hub.ingest_prompt(body))
+                except ValueError as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, 400)
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, 500)
+                return
+
+            if path == "/api/stop":
+                try:
+                    self._send_json(hub.trigger_stop(str(body.get("reason") or "http_stop")))
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, 500)
+                return
+
+            if path == "/api/demo":
+                try:
+                    raw_delay = body.get("step_delay_s", 0.35)
+                    delay_s = min(1.5, max(0.0, float(raw_delay)))
+                    self._send_json(run_overlay_demo(hub, steps_delay_s=delay_s))
+                except (TypeError, ValueError) as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, 400)
                 except Exception as exc:
                     self._send_json({"ok": False, "error": str(exc)}, 500)
                 return
@@ -1247,6 +1595,7 @@ class LiveBoardServer:
         port: int = 8787,
         backend: str = "cdp",
         allow_non_loopback: bool = False,
+        on_stop: Callable[[str], Any] | None = None,
     ) -> None:
         if not allow_non_loopback and not _is_loopback_host(host):
             raise ValueError(
@@ -1254,7 +1603,12 @@ class LiveBoardServer:
             )
         self.host = host
         self.requested_port = int(port)
-        self.hub = hub if hub is not None else BoardHub(backend=_create_backend(backend))
+        if hub is not None:
+            self.hub = hub
+            if on_stop is not None:
+                self.hub._on_stop_callback = on_stop
+        else:
+            self.hub = BoardHub(backend=_create_backend(backend), on_stop=on_stop)
         self._server = _ReuseThreadingHTTPServer((self.host, self.requested_port), make_board_handler(self.hub))
         self.port = int(self._server.server_address[1])
         self._thread: threading.Thread | None = None
@@ -1331,6 +1685,134 @@ def board_http_request(
         return json.loads(resp.read().decode("utf-8"))
 
 
+def run_overlay_demo(hub: BoardHub, *, steps_delay_s: float = 0.0) -> dict[str, Any]:
+    """Play a self-contained Japanese multi-cursor overlay demo on `hub` without API keys or browser launch."""
+    delay = min(1.5, max(0.0, float(steps_delay_s)))
+    hub.update_session(
+        {
+            "query": "SkyGravity v0.3 日本語オーバーレイ デモ",
+            "layout": "auto",
+            "phase": "running",
+            "phase_label": "並列調査デモ中",
+            "reset": True,
+        }
+    )
+    steps: list[tuple[int, dict[str, Any]]] = [
+        (
+            1,
+            {
+                "mode": "web",
+                "label": "公式ドキュメント",
+                "site_label": "developer.apple.com",
+                "status": "調査中",
+                "thought_line": "透明クリックスルーの仕様を確認中…",
+                "x": 0.34,
+                "y": 0.32,
+                "highlight": {"x": 0.14, "y": 0.24, "w": 0.56, "h": 0.14},
+                "click": True,
+            },
+        ),
+        (
+            2,
+            {
+                "mode": "web",
+                "label": "AX ウィンドウ整列",
+                "site_label": "ax-tiler",
+                "status": "調査中",
+                "thought_line": "Chrome 6画面を右半分に並べてみるね！",
+                "x": 0.52,
+                "y": 0.44,
+                "highlight": {"x": 0.20, "y": 0.36, "w": 0.62, "h": 0.16},
+                "click": True,
+            },
+        ),
+        (
+            3,
+            {
+                "mode": "web",
+                "label": "日本語0ms文法",
+                "site_label": "ja-instant",
+                "status": "検証中",
+                "thought_line": "「メモ開いて」「もう少し下に」は0ms即応だよ",
+                "x": 0.46,
+                "y": 0.58,
+                "highlight": {"x": 0.12, "y": 0.50, "w": 0.72, "h": 0.15},
+                "click": True,
+            },
+        ),
+        (
+            4,
+            {
+                "mode": "web",
+                "label": "信楽 音声連携",
+                "site_label": "shigaraki-api",
+                "status": "待機確認",
+                "thought_line": "POST /api/prompt なら音声側と疎結合！",
+                "x": 0.60,
+                "y": 0.38,
+                "highlight": {"x": 0.24, "y": 0.30, "w": 0.58, "h": 0.14},
+                "click": True,
+            },
+        ),
+        (
+            5,
+            {
+                "mode": "web",
+                "label": "安全停止機構",
+                "site_label": "kill-switch",
+                "status": "検証中",
+                "thought_line": "Esc×2 緊急停止と NSWindowSharingNone 確認OK",
+                "x": 0.38,
+                "y": 0.66,
+                "highlight": {"x": 0.16, "y": 0.58, "w": 0.64, "h": 0.14},
+                "click": True,
+            },
+        ),
+    ]
+    for sid, payload in steps:
+        hub.set_slot_say(sid, payload)
+        if delay > 0.0:
+            time.sleep(delay)
+
+    hub.update_slot_report(
+        6,
+        {
+            "heading": "SkyGravity v0.3 デモ統合",
+            "label": "Lead 統合",
+            "clear_cards": True,
+            "cards": [
+                {"tag": "Overlay", "color": "#38bdf8", "text": "macOS 透明パネル上に複数カーソルと吹き出しを 60fps 表示"},
+                {"tag": "0ms JA", "color": "#34d399", "text": "定型日本語コマンドを LLM 往復なしで即座に判定"},
+                {"tag": "信楽", "color": "#a78bfa", "text": "HTTP /api/prompt 経由で音声入力と疎結合連携"},
+            ],
+            "table_headers": ["スロット", "担当", "状態"],
+            "table_rows": [
+                ["1", "透明レイヤー", "OK"],
+                ["2", "AX整列", "OK"],
+                ["3", "日本語0ms文法", "OK"],
+                ["4", "信楽連携", "OK"],
+                ["5", "Esc×2安全停止", "OK"],
+            ],
+            "hint": "デモ再生中 — 確認して完了へ遷移します",
+            "confirm_label": "デモ結果を確認",
+            "confirm_state": "awaiting_confirm",
+            "thought_line": "5スロットのデモ情報が揃ったよ！",
+        },
+    )
+    if delay > 0.0:
+        time.sleep(delay)
+    hub.update_slot_report(
+        6,
+        {
+            "confirm_state": "done",
+            "hint": "デモ完了 — Ctrl+Space で日本語コマンドを試せます",
+            "thought_line": "デモ完了！いつでも呼んでね〜",
+        },
+    )
+    hub.update_session({"phase": "done", "phase_label": "デモ完了"})
+    return {"ok": True, "demo": "overlay_ja", "slots_updated": [1, 2, 3, 4, 5, 6], "state": hub.compact_snapshot()}
+
+
 def run_board_ctl(
     base_url: str,
     cmd: str,
@@ -1362,6 +1844,18 @@ def run_board_ctl(
     confirm_label: str = "",
     confirm_state: str = "",
     clear_cards: bool = False,
+    display_json: str = "",
+    region: str = "right_half",
+    count: int = 6,
+    content_inset_top: float = 0.0,
+    rects_json: str = "",
+    clear_tiles: bool = False,
+    text: str = "",
+    source: str = "cli",
+    platform: str = "macos",
+    since_seq: int = 0,
+    reason: str = "cli_stop",
+    step_delay_s: float = 0.35,
     timeout: float = 40.0,
 ) -> dict[str, Any]:
     """Execute a CLI control action against a running LiveBoardServer."""
@@ -1458,6 +1952,33 @@ def run_board_ctl(
     if cmd == "standby":
         sid = validate_slot_id(slot)
         return board_http_request(base_url, f"/api/slot/{sid}/standby", {}, timeout=timeout)
+    if cmd == "tiles":
+        if clear_tiles:
+            return board_http_request(base_url, "/api/tiles", {"clear": True}, timeout=timeout)
+        payload = {
+            "region": region,
+            "layout": layout,
+            "count": int(count),
+            "content_inset_top": float(content_inset_top),
+        }
+        if display_json:
+            payload["display"] = json.loads(display_json)
+        if rects_json:
+            payload["rects"] = json.loads(rects_json)
+        return board_http_request(base_url, "/api/tiles", payload, timeout=timeout)
+    if cmd == "prompt":
+        return board_http_request(
+            base_url,
+            "/api/prompt",
+            {"text": text, "source": source, "platform": platform},
+            timeout=timeout,
+        )
+    if cmd == "prompts":
+        return board_http_request(base_url, f"/api/prompts?since_seq={max(0, int(since_seq))}", timeout=timeout)
+    if cmd == "stop":
+        return board_http_request(base_url, "/api/stop", {"reason": reason}, timeout=timeout)
+    if cmd == "demo":
+        return board_http_request(base_url, "/api/demo", {"step_delay_s": float(step_delay_s)}, timeout=timeout)
     raise ValueError(f"Unknown board ctl command: {cmd!r}")
 
 
@@ -1480,6 +2001,7 @@ __all__ = [
     "board_http_request",
     "make_board_handler",
     "run_board_ctl",
+    "run_overlay_demo",
     "validate_board_url",
     "validate_slot_id",
 ]
